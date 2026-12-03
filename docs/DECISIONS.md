@@ -1,0 +1,33 @@
+# Decisions log
+
+Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decision — why`.
+
+## Locked by the user
+
+- 2026-12-03 — identity — name is `pgx`; personal use only — user choice.
+- 2026-12-03 — platform — glibc, Arch Linux only, x86_64 and aarch64 — user choice; static musl and `.deb` are not wanted.
+
+## Prototype exploration (not committed to v1 scope)
+
+- 2026-12-03 — prototype — plan view stays in-page as a results-pane tab — user preferred it to a full-screen tab.
+- 2026-12-03 — prototype — schema diagram is an ~80% modal, not a full-screen app-wide tab — user wanted it large but dismissible; avoids inventing a tab manager.
+- 2026-12-03 — prototype — app-wide tabs rejected — M8 already owns editor buffers; a second tab system is unnecessary.
+- 2026-12-03 — prototype — ER diagram remains a v1 non-goal — prototype is exploration only; no change to the master plan.
+- 2026-12-03 — prototype — palette uses elephant blue and role-specific amber/violet instead of near-black plus acid green — avoids the generic generated-UI look.
+- 2026-12-03 — prototype — one monospace family instead of display serif plus mono — mono is the TUI's vernacular, not a label trick.
+- 2026-12-03 — prototype — muted dot grid in the schema canvas — spatial reference for panning, not decoration.
+
+## M0 — scaffold
+
+- 2026-12-03 — toolchain — Rust edition 2024, MSRV pinned to 1.100.1 via `rust-toolchain.toml` — matches the installed Arch toolchain.
+- 2026-12-03 — CI — GitHub Actions: native x86_64 build/test, cross build for aarch64 glibc via `actions-rust-cross` — no new project dependencies.
+- 2026-12-03 — lint — clippy is invoked as `cargo clippy -- -D warnings` — the separator is required by cargo.
+- 2026-12-03 — test DB — `postgres:16-alpine` in docker-compose, smoke test gated on `PGX_TEST_URL` — keeps plain `cargo test` Docker-free.
+- 2026-12-03 — dependencies — ratatui 0.29, crossterm 0.28, tokio 1, tokio-postgres 0.7 — lowest versions compatible with the locked stack.
+- 2026-12-03 — license — personal project, no public LICENSE file — user choice.
+- 2026-12-03 — terminal hygiene — M0 restores raw mode, alt screen, and mouse capture on normal exit; panic hook deferred to M1 — matches milestone scope.
+
+## Open
+
+- Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).
+- Theme importer vs built-in themes (§11 item 4).
