@@ -1,0 +1,5 @@
+---
+source: pgx-ui/src/status.rs
+expression: rendered
+---
+ normal   editor   idle

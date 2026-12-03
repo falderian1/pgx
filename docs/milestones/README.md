@@ -22,7 +22,7 @@ Remaining §11 items still open: run keys (blocks M2), theme importer vs built-i
 | Cycle | Milestone | Goal | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | 1 | [M0](M0-scaffold.md) | Workspace, CI, docs, test Postgres, hello-world TUI | — | Done — local checks pass |
-| 2 | [M1](M1-terminal-shell.md) | Event loop, actions, panes, status/command line, config, themes | M0 | Not started |
+| 2 | [M1](M1-terminal-shell.md) | Event loop, actions, panes, status/command line, config, themes | M0 | Done — local checks pass |
 | 3 | [M2](M2-editor-engine.md) | Rope editor: modes, motions, operators, undo, keymap | M1 | Not started |
 | 4 | [M3](M3-connect-run.md) | Connect, split, run, cancel, transactions, errors | M1, M2 | Not started |
 | 5 | [M4](M4-results-grid.md) | Virtualized result grid and inspector | M3 | Not started |

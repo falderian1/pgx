@@ -27,6 +27,15 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-03 — license — personal project, no public LICENSE file — user choice.
 - 2026-12-03 — terminal hygiene — M0 restores raw mode, alt screen, and mouse capture on normal exit; panic hook deferred to M1 — matches milestone scope.
 
+## M1 — terminal shell
+
+- 2026-12-03 — deps — `serde`/`toml` for optional config, `insta` for widget snapshots — all locked by the plan's testing/config decisions.
+- 2026-12-03 — dependency — `signal-hook` added for SIGTERM handling — required by M1 terminal hygiene; the handler only sets an atomic flag, terminal restore stays on the main thread.
+- 2026-12-03 — architecture — `Action` enum + pure reducer in `pgx/src/action.rs`, event translation in `pgx/src/event.rs` — matches the locked event-loop design.
+- 2026-12-03 — layout — pane sizes stored as ratios and clamped in the reducer — survives terminal resizes without extra state.
+- 2026-12-03 — debug key — `F12` forces a panic to verify terminal restore — hidden test hook required by M1 acceptance criteria.
+- 2026-12-03 — themes — hex strings in TOML converted to ratatui colors at render time — avoids enabling ratatui serde features.
+
 ## Open
 
 - Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).

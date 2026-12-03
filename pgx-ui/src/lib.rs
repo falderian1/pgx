@@ -1,22 +1,30 @@
 //! ratatui widgets for pgx.
 
-/// Placeholder used by the scaffold's widget test.
-pub fn empty_line() -> &'static str {
-    ""
-}
-
-/// Built-in accent used until the theme struct lands in M1.
-pub fn accent_color() -> ratatui::style::Color {
-    ratatui::style::Color::Yellow
-}
+pub mod command;
+pub mod layout;
+pub mod status;
+pub mod theme;
 
 #[cfg(test)]
-mod tests {
-    use super::{accent_color, empty_line};
+pub(crate) mod testing {
+    use ratatui::{Frame, Terminal, backend::TestBackend, buffer::Buffer};
 
-    #[test]
-    fn workspace_is_testable() {
-        assert_eq!(empty_line(), "");
-        assert_eq!(accent_color(), ratatui::style::Color::Yellow);
+    pub fn render_to_string(width: u16, height: u16, draw: impl FnOnce(&mut Frame<'_>)) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        terminal.draw(draw).expect("test draw");
+        buffer_to_string(terminal.backend().buffer())
+    }
+
+    pub fn buffer_to_string(buffer: &Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let index = y as usize * buffer.area.width as usize + x as usize;
+                out.push_str(buffer.content[index].symbol());
+            }
+            out.push('\n');
+        }
+        out
     }
 }
