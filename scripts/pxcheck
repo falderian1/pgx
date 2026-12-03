@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+#
+# pxcheck — validate one proxy against Google's own signals.
+#
+# pxhunt tells you a proxy is alive and what country Cloudflare thinks it is.
+# That is not the same as "Google will let this IP buy something". This script
+# probes the things Google actually keys on: the country redirect, the consent
+# interstitial, the anti-bot wall, and whether accounts.google.com is reachable
+# without a challenge.
+#
+# usage:
+#   pxcheck socks5://1.2.3.4:1080
+#   pxcheck http://1.2.3.4:3128
+#   pxcheck socks5://1.2.3.4:1080 -v      # also dump the first 40 lines of /search
+#
+# Verdict is advisory. A clean run means "worth trying", not "safe".
+#
+set -uo pipefail
+P=${1:-}
+[ -n "$P" ] || { sed -n '2,18p' "$0" | sed 's/^# \?//'; exit 2; }
+
+C="curl -sS --proxy $P --connect-timeout 6 --max-time 25"
+say() { printf '%-22s %s\n' "$1" "$2"; }
+
+echo "proxy: $P"
+echo
+
+# 1. is it alive, and what does cloudflare see
+tr=$($C https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null) || { echo "DEAD: no HTTPS through proxy"; exit 1; }
+ip=$(sed -n 's/^ip=//p' <<<"$tr"); loc=$(sed -n 's/^loc=//p' <<<"$tr")
+say "exit ip" "${ip:-?}"
+say "cloudflare geo" "${loc:-?}"
+
+# 2. latency to google itself
+t0=$(date +%s%N)
+code=$($C -o /dev/null -w '%{http_code}' https://www.google.com 2>/dev/null)
+t1=$(date +%s%N)
+say "google.com" "${code:-000}  $(( (t1-t0)/1000000 ))ms"
+
+# 3. which country google redirects you to (its own geo view)
+red=$($C -o /dev/null -w '%{redirect_url}' https://www.google.com 2>/dev/null)
+say "google redirect" "${red:-(none)}"
+case "$red" in
+  *google.com/*|'') say "google country" "generic .com (unusual, often datacenter)" ;;
+  *) say "google country" "$(sed -E 's#https?://(www\.)?([^/]+).*#\2#' <<<"$red")" ;;
+esac
+
+# 4. consent / anti-bot interstitial on a search
+srch=$($C -A 'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0' \
+        'https://www.google.com/search?q=weather' 2>/dev/null)
+if grep -qi 'consent.google.com\|Before you continue' <<<"${srch:-}"; then
+  say "search page" "CONSENT WALL (EU-style, still usable)"
+elif grep -qi 'unusual traffic\|/sorry/\|automated queries' <<<"${srch:-}"; then
+  say "search page" "BOT WALL — Google flagged this IP"
+elif [ -z "${srch:-}" ]; then
+  say "search page" "empty response"
+else
+  say "search page" "clean"
+fi
+
+# 5. can a login page be reached without a challenge
+acc=$($C -o /dev/null -w '%{http_code} %{redirect_url}' https://accounts.google.com/ServiceLogin 2>/dev/null)
+say "accounts.google" "${acc:-000}"
+
+# 6. would a purchase page even render (play store = same infra as subs)
+play=$($C -o /dev/null -w '%{http_code}' https://play.google.com/store 2>/dev/null)
+say "play.google.com" "${play:-000}"
+
+[ "${2:-}" = "-v" ] && { echo; echo "--- /search head ---"; head -c 1200 <<<"${srch:-}"; echo; }
+
+echo
+echo "note: this says nothing about whether the *payment* will pass."
+echo "      datacenter exits, rotating pools and shared IPs are still risky."

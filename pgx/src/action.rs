@@ -1,3 +1,10 @@
+use pgx_edit::{
+    command::{self, AwaitChar, Command},
+    editor::EditorState,
+    keymap::{Key, Keymap},
+    mode::Mode as EditorMode,
+    motion::Motion,
+};
 use pgx_ui::layout::{LayoutState, Pane};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +33,9 @@ pub enum Action {
     CommandSubmit,
     ResizeTree(f32),
     ResizeEditor(f32),
+    EditorKey(Key),
+    EditorScroll(i16),
+    EditorCommand(Command),
     Redraw,
     Tick,
     ForcePanic,

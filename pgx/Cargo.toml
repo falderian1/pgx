@@ -6,7 +6,9 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arboard.workspace = true
 crossterm.workspace = true
+pgx-edit = { path = "../pgx-edit" }
 pgx-ui = { path = "../pgx-ui" }
 ratatui.workspace = true
 serde.workspace = true

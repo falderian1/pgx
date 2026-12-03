@@ -1,0 +1,3 @@
+bin.name = "pgx"
+args = ["-f", "missing.sql"]
+status.code = 1

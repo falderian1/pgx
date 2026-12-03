@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+pgx-edit = { path = "../pgx-edit" }
 ratatui.workspace = true
 serde.workspace = true
 

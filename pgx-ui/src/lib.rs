@@ -1,9 +1,11 @@
 //! ratatui widgets for pgx.
 
 pub mod command;
+pub mod editor;
 pub mod layout;
 pub mod status;
 pub mod theme;
+pub mod which_key;
 
 #[cfg(test)]
 pub(crate) mod testing {
