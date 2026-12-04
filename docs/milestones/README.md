@@ -25,7 +25,7 @@ Remaining §11 items still open: run keys (blocks M2), theme importer vs built-i
 | 2 | [M1](M1-terminal-shell.md) | Event loop, actions, panes, status/command line, config, themes | M0 | Done — local checks pass |
 | 3 | [M2](M2-editor-engine.md) | Rope editor: modes, motions, operators, undo, keymap | M1 | Done — local checks pass |
 | 4 | [M3](M3-connect-run.md) | Connect, split, run, cancel, transactions, errors | M1, M2 | Done — local checks pass, live DB test pending |
-| 5 | [M4](M4-results-grid.md) | Virtualized result grid and inspector | M3 | Not started |
+| 5 | [M4](M4-results-grid.md) | Virtualized result grid and inspector | M3 | Done — local checks pass |
 | 6 | [M5](M5-schema-browser.md) | Catalog tree, filter, detail, quick SELECT | M3 | Not started |
 | 7 | [M6](M6-psql-tier1.md) | Tier 1 backslash commands, `:var`, `-c`/`-f` | M3, M5 | Not started |
 | 8 | [M7](M7-autocomplete.md) | Catalog cache + context-aware completion | M2, M5 | Not started |

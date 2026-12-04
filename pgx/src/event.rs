@@ -48,6 +48,47 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         };
     }
 
+    if state.grid_searching {
+        return match key.code {
+            KeyCode::Enter => vec![Action::GridSearchSubmit],
+            KeyCode::Esc => vec![Action::GridCancel],
+            KeyCode::Backspace => vec![Action::GridSearchBackspace],
+            KeyCode::Char(ch) => vec![Action::GridSearchChar(ch)],
+            _ => vec![Action::Tick],
+        };
+    }
+
+    if state.focus == Pane::Results {
+        if state.grid_prefix {
+            return match key.code {
+                KeyCode::Char('g') => vec![Action::GridPrefix, Action::GridGoto(false)],
+                _ => vec![Action::GridPrefix],
+            };
+        }
+        let grid_action = match key.code {
+            KeyCode::Char('j') => Some(Action::GridMove { drow: 1, dcol: 0 }),
+            KeyCode::Char('k') => Some(Action::GridMove { drow: -1, dcol: 0 }),
+            KeyCode::Char('h') => Some(Action::GridMove { drow: 0, dcol: -1 }),
+            KeyCode::Char('l') => Some(Action::GridMove { drow: 0, dcol: 1 }),
+            KeyCode::Char('g') => Some(Action::GridPrefix),
+            KeyCode::Char('G') => Some(Action::GridGoto(true)),
+            KeyCode::Char('0') => Some(Action::GridColumn(false)),
+            KeyCode::Char('$') => Some(Action::GridColumn(true)),
+            KeyCode::Char('s') => Some(Action::GridSort),
+            KeyCode::Char('x') => Some(Action::GridToggleExpanded),
+            KeyCode::Char('f') => Some(Action::GridToggleFreeze),
+            KeyCode::Char('y') => Some(Action::GridCopyCell),
+            KeyCode::Char('Y') => Some(Action::GridCopyRow),
+            KeyCode::Enter => Some(Action::GridInspect(true)),
+            KeyCode::Char('/') => Some(Action::GridSearchStart),
+            KeyCode::Esc => Some(Action::GridCancel),
+            _ => None,
+        };
+        if let Some(action) = grid_action {
+            return vec![action];
+        }
+    }
+
     if key.code == KeyCode::Char(' ') {
         return vec![Action::SpacePrefix];
     }
@@ -136,6 +177,23 @@ fn mouse_actions(
                     index,
                     extend: mouse.kind == MouseEventKind::Drag(MouseButton::Left),
                 }]
+            } else if in_rect(rects.results, mouse.column, mouse.row) {
+                if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
+                    && let Some(col) =
+                        state
+                            .grid
+                            .border_at_point(rects.results, mouse.column, mouse.row)
+                {
+                    vec![Action::GridResize { col, delta: 1 }]
+                } else if let Some((row, col)) =
+                    state
+                        .grid
+                        .cell_at_point(rects.results, mouse.column, mouse.row)
+                {
+                    vec![Action::GridPointer { row, col }]
+                } else {
+                    vec![Action::Tick]
+                }
             } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 pane_at(rects, mouse.column, mouse.row)
                     .map(Action::Focus)
@@ -150,6 +208,12 @@ fn mouse_actions(
         }
         MouseEventKind::ScrollDown if in_rect(rects.editor, mouse.column, mouse.row) => {
             vec![Action::EditorScroll(1)]
+        }
+        MouseEventKind::ScrollUp if in_rect(rects.results, mouse.column, mouse.row) => {
+            vec![Action::GridMove { drow: -1, dcol: 0 }]
+        }
+        MouseEventKind::ScrollDown if in_rect(rects.results, mouse.column, mouse.row) => {
+            vec![Action::GridMove { drow: 1, dcol: 0 }]
         }
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => vec![Action::Redraw],
         _ => vec![Action::Tick],

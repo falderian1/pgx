@@ -57,6 +57,13 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-04 — txn — tracked from SQL verbs and query outcomes because `simple_query` exposes no status method — approximates `ReadyForQuery` for the status line.
 - 2026-12-04 — run keys — `Alt-Enter`, `Ctrl-Enter`, `<space>r`, `<space>R` — as locked in §4.
 
+## M4 — results grid
+
+- 2026-12-04 — dep — `serde_json` for JSON cell pretty-printing — locked by the inspector requirement.
+- 2026-12-04 — grid model — sort/search/numeric detection live in `pgx-db::grid`; rendering stays thin in `pgx-ui` — matches the crate boundary rule.
+- 2026-12-04 — virtualization — only visible rows render; numeric column detection is computed once per frame, not per row — keeps 100k-row scrolling within budget.
+- 2026-12-04 — tags — `simple_query` exposes row counts, not command tag text; grid header uses synthesized tag — revisit with typed protocol if needed.
+
 ## Open
 
 - Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).

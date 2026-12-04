@@ -1,4 +1,4 @@
-use pgx_db::{exec::DbEvent, result::ResultSet, splitter};
+use pgx_db::{exec::DbEvent, grid, result::ResultSet, splitter};
 use pgx_edit::{
     command::{self, AwaitChar, Command},
     editor::EditorState,
@@ -7,6 +7,7 @@ use pgx_edit::{
     motion::Motion,
 };
 use pgx_ui::layout::{LayoutState, Pane};
+use pgx_ui::results::GridState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -49,6 +50,23 @@ pub enum Action {
     CancelQuery,
     Reconnect,
     DbEvent(DbEvent),
+    GridMove { drow: i32, dcol: i32 },
+    GridGoto(bool),
+    GridColumn(bool),
+    GridSort,
+    GridPrefix,
+    GridSearchStart,
+    GridSearchChar(char),
+    GridSearchBackspace,
+    GridSearchSubmit,
+    GridCancel,
+    GridToggleExpanded,
+    GridToggleFreeze,
+    GridPointer { row: usize, col: usize },
+    GridResize { col: usize, delta: i16 },
+    GridCopyCell,
+    GridCopyRow,
+    GridInspect(bool),
     Redraw,
     Tick,
     ForcePanic,
@@ -74,6 +92,10 @@ pub struct AppState {
     pub txn: String,
     pub status_message: String,
     pub results: Vec<ResultSet>,
+    pub grid: GridState,
+    pub grid_prefix: bool,
+    pub grid_searching: bool,
+    pub pending_clipboard: Option<String>,
     pub error_caret: Option<usize>,
     pub pending_run: Option<RunRequest>,
     pub pending_connect: Option<String>,
@@ -101,6 +123,10 @@ impl Default for AppState {
             txn: "idle".into(),
             status_message: "ready".into(),
             results: Vec::new(),
+            grid: GridState::default(),
+            grid_prefix: false,
+            grid_searching: false,
+            pending_clipboard: None,
             error_caret: None,
             pending_run: None,
             pending_connect: None,
@@ -167,6 +193,123 @@ impl AppState {
                 self.layout.editor_height = height.clamp(0.20, 0.70);
                 self.dirty = true;
             }
+            Action::GridMove { drow, dcol } => {
+                self.grid.row = (self.grid.row as i32 + drow).max(0) as usize;
+                self.grid.col = (self.grid.col as i32 + dcol).max(0) as usize;
+                self.clamp_grid();
+                self.dirty = true;
+            }
+            Action::GridGoto(end) => {
+                let rows = self.first_set().map_or(0, |set| set.rows.len());
+                self.grid.row = if end { rows.saturating_sub(1) } else { 0 };
+                self.grid.top = self.grid.row;
+                self.dirty = true;
+            }
+            Action::GridColumn(end) => {
+                let columns = self.first_set().map_or(0, |set| set.columns.len());
+                self.grid.col = if end { columns.saturating_sub(1) } else { 0 };
+                self.dirty = true;
+            }
+            Action::GridSort => {
+                let columns = self.first_set().map_or(0, |set| set.columns.len());
+                if columns > 0 {
+                    let descending = self
+                        .grid
+                        .sort
+                        .is_some_and(|(column, desc)| column == self.grid.col && desc);
+                    self.grid.sort = Some((self.grid.col, !descending));
+                    if let Some(set) = self.results.first_mut() {
+                        grid::sort_rows(&mut set.rows, self.grid.col, !descending);
+                    }
+                    self.status_message = "sorted".into();
+                    self.dirty = true;
+                }
+            }
+            Action::GridPrefix => {
+                self.grid_prefix = !self.grid_prefix;
+                self.dirty = true;
+            }
+            Action::GridSearchStart => {
+                self.grid_searching = true;
+                self.dirty = true;
+            }
+            Action::GridSearchChar(ch) => {
+                if self.grid_searching {
+                    self.grid.query.push(ch);
+                    self.dirty = true;
+                }
+            }
+            Action::GridSearchBackspace => {
+                if self.grid_searching {
+                    self.grid.query.pop();
+                    self.dirty = true;
+                }
+            }
+            Action::GridSearchSubmit => {
+                self.grid_searching = false;
+                let matches = self
+                    .first_set()
+                    .map(|set| grid::matching_rows(&set.rows, &self.grid.query))
+                    .unwrap_or_default();
+                if let Some(first) = matches.first() {
+                    self.grid.row = *first;
+                    self.grid.top = *first;
+                }
+                self.status_message = format!("{} matches", matches.len());
+                self.dirty = true;
+            }
+            Action::GridCancel => {
+                self.grid_searching = false;
+                self.grid_prefix = false;
+                self.grid.inspecting = false;
+                self.grid.query.clear();
+                self.dirty = true;
+            }
+            Action::GridToggleExpanded => {
+                self.grid.expanded = !self.grid.expanded;
+                self.grid.inspecting = false;
+                self.dirty = true;
+            }
+            Action::GridToggleFreeze => {
+                self.grid.frozen = !self.grid.frozen;
+                self.dirty = true;
+            }
+            Action::GridPointer { row, col } => {
+                self.grid.row = row;
+                self.grid.col = col;
+                self.clamp_grid();
+                self.dirty = true;
+            }
+            Action::GridResize { col, delta } => {
+                if let Some(width) = self.grid.widths.get_mut(col) {
+                    *width = (*width as i32 + delta as i32).clamp(6, 80) as usize;
+                    self.dirty = true;
+                }
+            }
+            Action::GridCopyCell => {
+                if let Some(value) = self.grid_cell() {
+                    self.pending_clipboard = Some(value);
+                    self.status_message = "cell copied".into();
+                    self.dirty = true;
+                }
+            }
+            Action::GridCopyRow => {
+                if let Some(set) = self.first_set() {
+                    let row = &set.rows[self.grid.row.min(set.rows.len().saturating_sub(1))];
+                    let joined = row
+                        .iter()
+                        .map(|value| value.clone().unwrap_or_else(|| "null".into()))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    self.pending_clipboard = Some(joined);
+                    self.status_message = "row copied".into();
+                    self.dirty = true;
+                }
+            }
+            Action::GridInspect(open) => {
+                self.grid.inspecting = open;
+                self.dirty = true;
+            }
             Action::SpacePrefix => {
                 self.space_prefix = !self.space_prefix;
                 self.dirty = true;
@@ -219,6 +362,25 @@ impl AppState {
         }
     }
 
+    fn first_set(&self) -> Option<&ResultSet> {
+        self.results.first()
+    }
+
+    fn clamp_grid(&mut self) {
+        let rows = self.first_set().map_or(0, |set| set.rows.len());
+        let columns = self.first_set().map_or(0, |set| set.columns.len());
+        self.grid.clamp(rows, columns, 20);
+    }
+
+    fn grid_cell(&self) -> Option<String> {
+        self.first_set().and_then(|set| {
+            set.rows
+                .get(self.grid.row)
+                .and_then(|row| row.get(self.grid.col))
+                .and_then(|cell| cell.clone())
+        })
+    }
+
     fn run_request(&self, whole: bool) -> RunRequest {
         let text = self.editor.buffer.text();
         if whole {
@@ -264,6 +426,10 @@ impl AppState {
             }
             DbEvent::Results { sets, elapsed, txn } => {
                 self.results = sets;
+                if let Some(set) = self.results.first() {
+                    self.grid.ensure_widths(set.columns.len());
+                    self.clamp_grid();
+                }
                 self.error_caret = None;
                 self.txn = txn;
                 self.status_message = format!("{} ms", elapsed.as_millis());

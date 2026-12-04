@@ -147,8 +147,12 @@ async fn main() -> Result<()> {
                     }
                     state.reduce(action);
                 }
+                let clipboard_text = state
+                    .pending_clipboard
+                    .take()
+                    .unwrap_or_else(|| state.editor.register.get().to_owned());
                 if let Some(clip) = clipboard.as_mut() {
-                    let _ = clip.set_text(state.editor.register.get().to_owned());
+                    let _ = clip.set_text(clipboard_text);
                 }
             }
         }
@@ -219,7 +223,18 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let rects = compute(frame.area(), &state.layout);
 
     editor::render(frame, rects.editor, &state.editor, theme, state.error_caret);
-    results::render(frame, rects.results, &state.results, theme);
+    results::render(frame, rects.results, &state.results, &state.grid, theme);
+    if state.grid.inspecting
+        && let Some(set) = state.results.first()
+    {
+        let popup = Rect {
+            x: rects.results.x + 2,
+            y: rects.results.y + 2,
+            width: rects.results.width.saturating_sub(4).min(70),
+            height: rects.results.height.saturating_sub(4).min(16),
+        };
+        results::render_inspector(frame, popup, set, &state.grid, theme);
+    }
 
     let block = Block::default()
         .borders(Borders::ALL)
