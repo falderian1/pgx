@@ -2,6 +2,7 @@ use crate::action::{Action, AppState, Mode};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use pgx_edit::{command::Command, keymap::Key as EditKey};
 use pgx_ui::layout::{LayoutRects, Pane, pane_at};
 
 /// Translate one terminal event into zero or more reducer actions.
@@ -13,8 +14,9 @@ pub fn from_event(
 ) -> Vec<Action> {
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => key_actions(key, state),
-        Event::Mouse(mouse) => mouse_actions(mouse, rects, size),
+        Event::Mouse(mouse) => mouse_actions(mouse, state, rects, size),
         Event::Resize(_, _) => vec![Action::Redraw],
+        Event::Paste(text) => vec![Action::EditorCommand(Command::InsertText(text))],
         _ => vec![Action::Tick],
     }
 }
@@ -51,11 +53,39 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         KeyCode::Char('q') | KeyCode::Esc => vec![Action::Quit],
         KeyCode::Char('c') if ctrl => vec![Action::Quit],
         KeyCode::Char(':') => vec![Action::SetMode(Mode::Command), Action::CommandClear],
-        _ => vec![Action::Tick],
+        _ => to_edit_key(key)
+            .map(|mapped| vec![Action::EditorKey(mapped)])
+            .unwrap_or_else(|| vec![Action::Tick]),
     }
 }
 
-fn mouse_actions(mouse: MouseEvent, rects: &LayoutRects, size: (u16, u16)) -> Vec<Action> {
+fn to_edit_key(key: KeyEvent) -> Option<EditKey> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    Some(match key.code {
+        KeyCode::Char(ch) if ctrl => EditKey::Ctrl(ch),
+        KeyCode::Char(ch) if alt => EditKey::Alt(ch),
+        KeyCode::Char(ch) => EditKey::Char(ch),
+        KeyCode::Enter => EditKey::Enter,
+        KeyCode::Tab => EditKey::Tab,
+        KeyCode::Backspace => EditKey::Backspace,
+        KeyCode::Esc => EditKey::Esc,
+        KeyCode::Up => EditKey::Up,
+        KeyCode::Down => EditKey::Down,
+        KeyCode::Left => EditKey::Left,
+        KeyCode::Right => EditKey::Right,
+        KeyCode::Home => EditKey::Home,
+        KeyCode::End => EditKey::End,
+        _ => return None,
+    })
+}
+
+fn mouse_actions(
+    mouse: MouseEvent,
+    state: &AppState,
+    rects: &LayoutRects,
+    size: (u16, u16),
+) -> Vec<Action> {
     let border_x = rects.tree.x + rects.tree.width;
     let border_y = rects.editor.y + rects.editor.height;
 
@@ -73,6 +103,18 @@ fn mouse_actions(mouse: MouseEvent, rects: &LayoutRects, size: (u16, u16)) -> Ve
                     f32::from(rects.results.y + rects.results.height) - f32::from(rects.editor.y);
                 let height = (f32::from(mouse.row) - top) / span.max(1.0);
                 vec![Action::ResizeEditor(height)]
+            } else if in_rect(rects.editor, mouse.column, mouse.row) {
+                let index = pgx_ui::editor::char_at_point(
+                    &state.editor,
+                    rects.editor,
+                    mouse.column,
+                    mouse.row,
+                    state.editor.scroll,
+                );
+                vec![Action::EditorPointer {
+                    index,
+                    extend: mouse.kind == MouseEventKind::Drag(MouseButton::Left),
+                }]
             } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 pane_at(rects, mouse.column, mouse.row)
                     .map(Action::Focus)
@@ -82,9 +124,19 @@ fn mouse_actions(mouse: MouseEvent, rects: &LayoutRects, size: (u16, u16)) -> Ve
                 vec![Action::Tick]
             }
         }
+        MouseEventKind::ScrollUp if in_rect(rects.editor, mouse.column, mouse.row) => {
+            vec![Action::EditorScroll(-1)]
+        }
+        MouseEventKind::ScrollDown if in_rect(rects.editor, mouse.column, mouse.row) => {
+            vec![Action::EditorScroll(1)]
+        }
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => vec![Action::Redraw],
         _ => vec![Action::Tick],
     }
+}
+
+fn in_rect(rect: ratatui::layout::Rect, x: u16, y: u16) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
 
 #[cfg(test)]

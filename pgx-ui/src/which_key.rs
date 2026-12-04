@@ -4,20 +4,14 @@ use pgx_edit::{
     keymap::{Key, Keymap},
 };
 use ratatui::{
+    Frame,
     layout::Rect,
     style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
-    Frame,
 };
 
-pub fn render(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    prefix: &[Key],
-    keymap: &Keymap,
-    theme: &Theme,
-) {
+pub fn render(frame: &mut Frame<'_>, area: Rect, prefix: &[Key], keymap: &Keymap, theme: &Theme) {
     let mut lines = Vec::new();
     for key in keymap.next_keys(prefix) {
         let mut sequence = prefix.to_vec();
@@ -72,7 +66,11 @@ pub fn key_label(key: Key) -> String {
 }
 
 fn key_sequence_label(keys: &[Key]) -> String {
-    keys.iter().copied().map(key_label).collect::<Vec<_>>().join(" ")
+    keys.iter()
+        .copied()
+        .map(key_label)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn command_label(command: Command) -> String {
@@ -132,6 +130,7 @@ fn command_label(command: Command) -> String {
         }
         .to_owned(),
         Command::InsertText(_) => "insert".into(),
+        Command::DeleteBackward => "delete back".into(),
     }
 }
 
@@ -144,6 +143,9 @@ mod tests {
     fn labels_keys_and_commands() {
         assert_eq!(key_label(Key::Char('g')), "g");
         assert_eq!(key_label(Key::Ctrl('w')), "C-w");
-        assert_eq!(command_label(Command::Motion(Motion::WordForward)), "next word");
+        assert_eq!(
+            command_label(Command::Motion(Motion::WordForward)),
+            "next word"
+        );
     }
 }

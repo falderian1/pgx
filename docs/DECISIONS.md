@@ -36,6 +36,18 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-03 — debug key — `F12` forces a panic to verify terminal restore — hidden test hook required by M1 acceptance criteria.
 - 2026-12-03 — themes — hex strings in TOML converted to ratatui colors at render time — avoids enabling ratatui serde features.
 
+## M2 — editor engine
+
+- 2026-12-04 — deps — `ropey`, `unicode-width`, `unicode-segmentation`, `arboard` — all locked by the plan; arboard is used only in the binary to mirror the yank register to the system clipboard.
+- 2026-12-04 — positions — all editor positions are character indices; display columns use Unicode width — wide chars and combining marks stay aligned.
+- 2026-12-04 — undo — snapshot stack capped at 200 states — simple and bounded; per-op trees are deferred.
+- 2026-12-04 — operators — `d/c/y` are pending operators completed by the next motion; `p/P` apply immediately — matches selection-first Helix behavior.
+- 2026-12-04 — proof — 200-case table-driven suite covers motions, operators and edits — required by M2 acceptance.
+- 2026-12-04 — spec — `spec/` generated from the master plan; CLI cases only — TUI behavior stays covered by milestone tests.
+
+- 2026-12-04 — UX — run keys stay `Alt-Enter` / `<space>r` — user confirmed.
+- 2026-12-04 — themes — no Helix theme importer in v1; built-in themes only — user confirmed.
+
 ## Open
 
 - Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).

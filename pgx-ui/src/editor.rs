@@ -1,14 +1,14 @@
 use crate::theme::Theme;
 use pgx_edit::{
     editor::EditorState,
-    highlight::{lex, TokenKind},
+    highlight::{TokenKind, lex},
 };
 use ratatui::{
+    Frame,
     layout::Rect,
     style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
-    Frame,
 };
 
 /// Render the editor with line numbers, selection, cursor, and SQL highlighting.
@@ -21,9 +21,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &EditorState, theme: &Th
         .style(Style::new().fg(theme.foreground()));
     frame.render_widget(block, area);
 
-    let inner = Block::default()
-        .borders(Borders::ALL)
-        .inner(area);
+    let inner = Block::default().borders(Borders::ALL).inner(area);
     let text = state.buffer.text();
     let tokens: Vec<(usize, usize, TokenKind)> = lex(&text)
         .into_iter()

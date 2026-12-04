@@ -38,7 +38,10 @@ pub fn apply(buffer: &Buffer, selection: Selection, mode: Mode, motion: Motion) 
         } else {
             buffer.len_chars()
         };
-        return Selection { anchor: start, head: end };
+        return Selection {
+            anchor: start,
+            head: end,
+        };
     }
     if matches!(motion, Motion::Collapse) {
         return selection.collapse_to_head();
@@ -50,15 +53,13 @@ pub fn apply(buffer: &Buffer, selection: Selection, mode: Mode, motion: Motion) 
         Motion::Right => (head + 1).min(buffer.len_chars()),
         Motion::Up | Motion::Down => {
             let line = buffer.line_of(head);
-            let column = buffer.column(head);
+            let column = buffer.visual_column(head);
             let next_line = if motion == Motion::Up {
                 line.saturating_sub(1)
             } else {
                 (line + 1).min(buffer.line_count().saturating_sub(1))
             };
-            let start = buffer.line_start(next_line);
-            let end = buffer.line_end(next_line);
-            (start + column).min(end)
+            buffer.char_at_visual_column(next_line, column)
         }
         Motion::WordForward => buffer.word_forward(head),
         Motion::WordBackward => buffer.word_backward(head),
@@ -74,9 +75,7 @@ pub fn apply(buffer: &Buffer, selection: Selection, mode: Mode, motion: Motion) 
             .find_char(head + 1, ch)
             .map(|found| found.saturating_sub(1))
             .unwrap_or_else(|| buffer.len_chars()),
-        Motion::FindBack(ch) => buffer
-            .find_char_backward(head, ch)
-            .unwrap_or(0),
+        Motion::FindBack(ch) => buffer.find_char_backward(head, ch).unwrap_or(0),
         Motion::TillBack(ch) => buffer
             .find_char_backward(head, ch)
             .map(|found| (found + 1).min(buffer.len_chars()))
@@ -94,7 +93,7 @@ pub fn apply(buffer: &Buffer, selection: Selection, mode: Mode, motion: Motion) 
 
 #[cfg(test)]
 mod tests {
-    use super::{apply, Motion};
+    use super::{Motion, apply};
     use crate::{buffer::Buffer, mode::Mode, selection::Selection};
 
     #[test]
@@ -112,12 +111,7 @@ mod tests {
     #[test]
     fn select_mode_keeps_anchor() {
         let buffer = Buffer::new("abcdef");
-        let selection = apply(
-            &buffer,
-            Selection::point(2),
-            Mode::Select,
-            Motion::Right,
-        );
+        let selection = apply(&buffer, Selection::point(2), Mode::Select, Motion::Right);
         assert_eq!(selection.range(), (2, 3));
     }
 }

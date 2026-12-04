@@ -18,11 +18,49 @@ pub struct Token {
 }
 
 const KEYWORDS: &[&str] = &[
-    "select", "from", "where", "join", "left", "right", "inner", "outer", "on", "group",
-    "by", "order", "having", "limit", "offset", "insert", "into", "values", "update", "set",
-    "delete", "create", "table", "drop", "alter", "as", "and", "or", "not", "null", "is",
-    "in", "distinct", "case", "when", "then", "else", "end", "with", "interval", "asc",
-    "desc", "returning",
+    "select",
+    "from",
+    "where",
+    "join",
+    "left",
+    "right",
+    "inner",
+    "outer",
+    "on",
+    "group",
+    "by",
+    "order",
+    "having",
+    "limit",
+    "offset",
+    "insert",
+    "into",
+    "values",
+    "update",
+    "set",
+    "delete",
+    "create",
+    "table",
+    "drop",
+    "alter",
+    "as",
+    "and",
+    "or",
+    "not",
+    "null",
+    "is",
+    "in",
+    "distinct",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    "with",
+    "interval",
+    "asc",
+    "desc",
+    "returning",
 ];
 
 /// Small SQL lexer. Byte offsets are used so callers can slice the source directly.
@@ -40,7 +78,11 @@ pub fn lex(source: &str) -> Vec<Token> {
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            tokens.push(Token { start, end: i, kind: TokenKind::Whitespace });
+            tokens.push(Token {
+                start,
+                end: i,
+                kind: TokenKind::Whitespace,
+            });
             continue;
         }
 
@@ -49,7 +91,11 @@ pub fn lex(source: &str) -> Vec<Token> {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
-            tokens.push(Token { start, end: i, kind: TokenKind::Comment });
+            tokens.push(Token {
+                start,
+                end: i,
+                kind: TokenKind::Comment,
+            });
             continue;
         }
 
@@ -59,7 +105,11 @@ pub fn lex(source: &str) -> Vec<Token> {
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
-            tokens.push(Token { start, end: i, kind: TokenKind::Comment });
+            tokens.push(Token {
+                start,
+                end: i,
+                kind: TokenKind::Comment,
+            });
             continue;
         }
 
@@ -78,26 +128,30 @@ pub fn lex(source: &str) -> Vec<Token> {
                     i += 1;
                 }
             }
-            tokens.push(Token { start, end: i, kind: TokenKind::String });
+            tokens.push(Token {
+                start,
+                end: i,
+                kind: TokenKind::String,
+            });
             continue;
         }
 
         if ch.is_ascii_digit() || (ch == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
             i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_digit() || bytes[i] == b'.')
-            {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
-            tokens.push(Token { start, end: i, kind: TokenKind::Number });
+            tokens.push(Token {
+                start,
+                end: i,
+                kind: TokenKind::Number,
+            });
             continue;
         }
 
         if ch.is_ascii_alphabetic() || ch == b'_' {
             i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-            {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let word = source[start..i].to_ascii_lowercase();
@@ -108,12 +162,20 @@ pub fn lex(source: &str) -> Vec<Token> {
             } else {
                 TokenKind::Identifier
             };
-            tokens.push(Token { start, end: i, kind });
+            tokens.push(Token {
+                start,
+                end: i,
+                kind,
+            });
             continue;
         }
 
         i += 1;
-        tokens.push(Token { start, end: i, kind: TokenKind::Punctuation });
+        tokens.push(Token {
+            start,
+            end: i,
+            kind: TokenKind::Punctuation,
+        });
     }
 
     tokens
@@ -121,7 +183,7 @@ pub fn lex(source: &str) -> Vec<Token> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lex, TokenKind};
+    use super::{TokenKind, lex};
 
     #[test]
     fn highlights_sql_tokens() {

@@ -1,9 +1,5 @@
 use crate::{
-    buffer::Buffer,
-    mode::Mode,
-    operator::Operator,
-    register::Register,
-    selection::Selection,
+    buffer::Buffer, mode::Mode, operator::Operator, register::Register, selection::Selection,
     undo::UndoStack,
 };
 

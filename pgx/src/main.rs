@@ -7,11 +7,14 @@ use anyhow::Result;
 use config::Config;
 use crossterm::{
     cursor::Show,
-    event::{self as ct_event, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    event::{
+        self as ct_event, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+        EnableMouseCapture, Event, KeyEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use pgx_ui::{command, layout::compute, status, theme::Theme};
+use pgx_ui::{command, editor, layout::compute, status, theme::Theme, which_key};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -40,6 +43,7 @@ impl Drop for TerminalGuard {
             io::stdout(),
             LeaveAlternateScreen,
             DisableMouseCapture,
+            DisableBracketedPaste,
             Show
         );
     }
@@ -57,10 +61,16 @@ fn main() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = TerminalBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let _guard = TerminalGuard;
+    let mut clipboard = arboard::Clipboard::new().ok();
 
     while !terminated.load(Ordering::SeqCst) && !state.quit {
         if state.dirty {
@@ -73,8 +83,10 @@ fn main() -> Result<()> {
             if matches!(
                 &event,
                 Event::Key(key) if key.kind == KeyEventKind::Press
-            ) || matches!(&event, Event::Mouse(_) | Event::Resize(_, _))
-            {
+            ) || matches!(
+                &event,
+                Event::Mouse(_) | Event::Resize(_, _) | Event::Paste(_)
+            ) {
                 let size = terminal.size()?;
                 let area = Rect::new(0, 0, size.width, size.height);
                 let rects = compute(area, &state.layout);
@@ -83,6 +95,9 @@ fn main() -> Result<()> {
                         panic!("forced panic test");
                     }
                     state.reduce(action);
+                }
+                if let Some(clip) = clipboard.as_mut() {
+                    let _ = clip.set_text(state.editor.register.get().to_owned());
                 }
             }
         }
@@ -95,9 +110,10 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let rects = compute(frame.area(), &state.layout);
     let focused = state.focus;
 
+    editor::render(frame, rects.editor, &state.editor, theme);
+
     for (pane, rect, label) in [
         (pgx_ui::layout::Pane::Tree, rects.tree, "schema"),
-        (pgx_ui::layout::Pane::Editor, rects.editor, "editor"),
         (pgx_ui::layout::Pane::Results, rects.results, "results"),
     ] {
         let color = if pane == focused {
@@ -113,13 +129,12 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         frame.render_widget(block, rect);
     }
 
-    status::render(
-        frame,
-        rects.status,
-        state.focus.label(),
-        state.mode.label(),
-        theme,
-    );
+    let mode = if state.mode == action::Mode::Command {
+        state.mode.label()
+    } else {
+        state.editor.mode.label()
+    };
+    status::render(frame, rects.status, state.focus.label(), mode, theme);
     command::render(
         frame,
         rects.command,
@@ -127,6 +142,17 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         &state.command,
         theme,
     );
+
+    if !state.key_prefix.is_empty() {
+        let height = 8.min(rects.editor.height);
+        let popup = Rect {
+            x: rects.editor.x + 1,
+            y: rects.editor.y + rects.editor.height.saturating_sub(height + 1),
+            width: 42.min(rects.editor.width.saturating_sub(2)),
+            height,
+        };
+        which_key::render(frame, popup, &state.key_prefix, &state.keymap, theme);
+    }
 }
 
 fn install_panic_hook() {
@@ -137,6 +163,7 @@ fn install_panic_hook() {
             io::stdout(),
             LeaveAlternateScreen,
             DisableMouseCapture,
+            DisableBracketedPaste,
             Show
         );
         default_hook(info);

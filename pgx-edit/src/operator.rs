@@ -110,13 +110,16 @@ fn swap_case(state: &mut EditorState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply, Operator};
+    use super::{Operator, apply};
     use crate::{editor::EditorState, mode::Mode, selection::Selection};
 
     #[test]
     fn delete_yanks_and_clears_selection() {
         let mut editor = EditorState::new("hello world");
-        editor.set_selection(Selection { anchor: 6, head: 11 });
+        editor.set_selection(Selection {
+            anchor: 6,
+            head: 11,
+        });
         apply(&mut editor, Operator::Delete);
         assert_eq!(editor.buffer.text(), "hello ");
         assert_eq!(editor.register.get(), "world");
@@ -126,9 +129,13 @@ mod tests {
     #[test]
     fn indent_and_outdent_lines() {
         let mut editor = EditorState::new("a\nb");
-        editor.set_selection(Selection { anchor: 0, head: 2 });
+        editor.set_selection(Selection { anchor: 0, head: 3 });
         apply(&mut editor, Operator::Indent);
         assert_eq!(editor.buffer.text(), "  a\n  b");
+        editor.set_selection(Selection {
+            anchor: 0,
+            head: editor.buffer.len_chars(),
+        });
         apply(&mut editor, Operator::Outdent);
         assert_eq!(editor.buffer.text(), "a\nb");
     }

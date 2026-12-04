@@ -1,4 +1,6 @@
 use ropey::Rope;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthChar;
 
 /// Rope-backed text buffer. All positions are character indices, not bytes.
 #[derive(Debug, Clone)]
@@ -34,7 +36,7 @@ impl Buffer {
             return String::new();
         }
         let end = end.min(self.len_chars());
-        self.rope.slice_chars(start, end).to_string()
+        self.rope.slice(start..end).to_string()
     }
 
     pub fn insert_str(&mut self, index: usize, text: &str) {
@@ -58,7 +60,8 @@ impl Buffer {
     }
 
     pub fn line_start(&self, line: usize) -> usize {
-        self.rope.line_to_char(line.min(self.line_count().saturating_sub(1)))
+        self.rope
+            .line_to_char(line.min(self.line_count().saturating_sub(1)))
     }
 
     /// Character index of the newline terminating `line`, or EOF for the last line.
@@ -78,6 +81,37 @@ impl Buffer {
 
     pub fn column(&self, index: usize) -> usize {
         index.saturating_sub(self.line_start(self.line_of(index)))
+    }
+
+    /// Character index at or after `column` display cells on a line.
+    pub fn char_at_visual_column(&self, line: usize, column: usize) -> usize {
+        let start = self.line_start(line);
+        let end = self.line_end(line);
+        let mut width = 0;
+        for index in start..end {
+            if width >= column {
+                return index;
+            }
+            width += self
+                .char_at(index)
+                .and_then(UnicodeWidthChar::width)
+                .unwrap_or(0);
+        }
+        end
+    }
+
+    /// Display-cell column of a character index on its line.
+    pub fn visual_column(&self, index: usize) -> usize {
+        let start = self.line_start(self.line_of(index));
+        (start..index.min(self.len_chars()))
+            .filter_map(|i| self.char_at(i))
+            .map(|ch| ch.width().unwrap_or(0))
+            .sum()
+    }
+
+    /// Grapheme count, used by tests that check combining marks stay intact.
+    pub fn grapheme_count(&self, start: usize, end: usize) -> usize {
+        self.slice(start, end).graphemes(true).count()
     }
 
     pub fn word_forward(&self, from: usize) -> usize {
@@ -130,7 +164,9 @@ impl Buffer {
     }
 
     pub fn find_char_backward(&self, from: usize, ch: char) -> Option<usize> {
-        (0..from.min(self.len_chars())).rev().find(|&i| self.rope.char(i) == ch)
+        (0..from.min(self.len_chars()))
+            .rev()
+            .find(|&i| self.rope.char(i) == ch)
     }
 }
 

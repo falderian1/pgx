@@ -1,0 +1,4 @@
+bin.name = "pgx"
+args = ["-f", "query.sql"]
+status.code = 0
+fs.sandbox = true

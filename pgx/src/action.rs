@@ -35,6 +35,7 @@ pub enum Action {
     ResizeEditor(f32),
     EditorKey(Key),
     EditorScroll(i16),
+    EditorPointer { index: usize, extend: bool },
     EditorCommand(Command),
     Redraw,
     Tick,
@@ -48,6 +49,10 @@ pub struct AppState {
     pub mode: Mode,
     pub command: String,
     pub layout: LayoutState,
+    pub editor: EditorState,
+    pub keymap: Keymap,
+    pub key_prefix: Vec<Key>,
+    pub await_char: Option<AwaitChar>,
     pub pane_prefix: bool,
     pub dirty: bool,
     pub quit: bool,
@@ -60,6 +65,10 @@ impl Default for AppState {
             mode: Mode::Normal,
             command: String::new(),
             layout: LayoutState::default(),
+            editor: EditorState::new("-- pgx\nselect 1;\n"),
+            keymap: Keymap::normal(),
+            key_prefix: Vec::new(),
+            await_char: None,
             pane_prefix: false,
             dirty: true,
             quit: false,
@@ -121,10 +130,80 @@ impl AppState {
                 self.layout.editor_height = height.clamp(0.20, 0.70);
                 self.dirty = true;
             }
+            Action::EditorKey(key) => self.editor_key(key),
+            Action::EditorScroll(delta) => {
+                let scroll = (self.editor.scroll as i32 + delta as i32).max(0) as usize;
+                self.editor.scroll = scroll.min(self.editor.buffer.line_count());
+                self.dirty = true;
+            }
+            Action::EditorPointer { index, extend } => {
+                let selection = if extend {
+                    self.editor.selection.with_head(index)
+                } else {
+                    pgx_edit::selection::Selection::point(index)
+                };
+                self.editor.set_selection(selection);
+                self.editor.set_mode(EditorMode::Normal);
+                self.dirty = true;
+            }
+            Action::EditorCommand(command) => {
+                command::apply(&mut self.editor, command);
+                self.dirty = true;
+            }
             Action::Redraw | Action::Tick => self.dirty = true,
             Action::ForcePanic => self.dirty = true,
             Action::Quit => self.quit = true,
         }
+    }
+
+    fn editor_key(&mut self, key: Key) {
+        if self.editor.mode == EditorMode::Insert {
+            match key {
+                Key::Char(ch) => {
+                    command::apply(&mut self.editor, Command::InsertText(ch.to_string()));
+                }
+                Key::Tab => {
+                    command::apply(&mut self.editor, Command::InsertText("  ".into()));
+                }
+                Key::Enter => {
+                    command::apply(&mut self.editor, Command::InsertText("\n".into()));
+                }
+                Key::Backspace => {
+                    command::apply(&mut self.editor, Command::DeleteBackward);
+                }
+                Key::Esc => self.editor.set_mode(EditorMode::Normal),
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
+
+        if let Some(kind) = self.await_char.take() {
+            if let Key::Char(ch) = key {
+                let motion = match kind {
+                    AwaitChar::Find => Motion::Find(ch),
+                    AwaitChar::Till => Motion::Till(ch),
+                    AwaitChar::FindBack => Motion::FindBack(ch),
+                    AwaitChar::TillBack => Motion::TillBack(ch),
+                };
+                command::apply(&mut self.editor, Command::Motion(motion));
+            }
+            self.dirty = true;
+            return;
+        }
+
+        self.key_prefix.push(key);
+        if let Some(command) = self.keymap.lookup(&self.key_prefix) {
+            self.key_prefix.clear();
+            if let Command::AwaitChar(kind) = command {
+                self.await_char = Some(kind);
+            } else {
+                command::apply(&mut self.editor, command);
+            }
+        } else if !self.keymap.is_prefix(&self.key_prefix) {
+            self.key_prefix.clear();
+        }
+        self.dirty = true;
     }
 }
 

@@ -46,17 +46,39 @@ impl Keymap {
             (vec![Key::Char('j')], Command::Motion(Motion::Down)),
             (vec![Key::Char('k')], Command::Motion(Motion::Up)),
             (vec![Key::Char('l')], Command::Motion(Motion::Right)),
+            (vec![Key::Left], Command::Motion(Motion::Left)),
+            (vec![Key::Down], Command::Motion(Motion::Down)),
+            (vec![Key::Up], Command::Motion(Motion::Up)),
+            (vec![Key::Right], Command::Motion(Motion::Right)),
             (vec![Key::Char('w')], Command::Motion(Motion::WordForward)),
             (vec![Key::Char('b')], Command::Motion(Motion::WordBackward)),
             (vec![Key::Char('e')], Command::Motion(Motion::WordEnd)),
-            (vec![Key::Char('g'), Key::Char('h')], Command::Motion(Motion::LineStart)),
-            (vec![Key::Char('g'), Key::Char('l')], Command::Motion(Motion::LineEnd)),
-            (vec![Key::Char('g'), Key::Char('g')], Command::Motion(Motion::DocStart)),
-            (vec![Key::Char('g'), Key::Char('e')], Command::Motion(Motion::DocEnd)),
+            (
+                vec![Key::Char('g'), Key::Char('h')],
+                Command::Motion(Motion::LineStart),
+            ),
+            (
+                vec![Key::Char('g'), Key::Char('l')],
+                Command::Motion(Motion::LineEnd),
+            ),
+            (
+                vec![Key::Char('g'), Key::Char('g')],
+                Command::Motion(Motion::DocStart),
+            ),
+            (
+                vec![Key::Char('g'), Key::Char('e')],
+                Command::Motion(Motion::DocEnd),
+            ),
             (vec![Key::Char('f')], Command::AwaitChar(AwaitChar::Find)),
             (vec![Key::Char('t')], Command::AwaitChar(AwaitChar::Till)),
-            (vec![Key::Char('F')], Command::AwaitChar(AwaitChar::FindBack)),
-            (vec![Key::Char('T')], Command::AwaitChar(AwaitChar::TillBack)),
+            (
+                vec![Key::Char('F')],
+                Command::AwaitChar(AwaitChar::FindBack),
+            ),
+            (
+                vec![Key::Char('T')],
+                Command::AwaitChar(AwaitChar::TillBack),
+            ),
             (vec![Key::Char('%')], Command::Motion(Motion::SelectAll)),
             (vec![Key::Char('x')], Command::Motion(Motion::SelectLine)),
             (vec![Key::Char(';')], Command::Motion(Motion::Collapse)),
@@ -71,7 +93,10 @@ impl Keymap {
             (vec![Key::Char('c')], Command::Operator(Operator::Change)),
             (vec![Key::Char('y')], Command::Operator(Operator::Yank)),
             (vec![Key::Char('p')], Command::Operator(Operator::Paste)),
-            (vec![Key::Char('P')], Command::Operator(Operator::PasteBefore)),
+            (
+                vec![Key::Char('P')],
+                Command::Operator(Operator::PasteBefore),
+            ),
             (vec![Key::Char('u')], Command::Undo),
             (vec![Key::Char('U')], Command::Redo),
             (vec![Key::Char('>')], Command::Operator(Operator::Indent)),
@@ -165,7 +190,11 @@ mod tests {
         let keymap = Keymap::normal();
         assert!(keymap.is_prefix(&[Key::Char('g')]));
         assert!(!keymap.is_prefix(&[Key::Char('g'), Key::Char('g')]));
-        assert!(keymap.next_keys(&[Key::Char('g')]).contains(&Key::Char('g')));
+        assert!(
+            keymap
+                .next_keys(&[Key::Char('g')])
+                .contains(&Key::Char('g'))
+        );
     }
 
     #[test]

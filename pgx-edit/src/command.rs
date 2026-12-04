@@ -14,7 +14,7 @@ pub enum AwaitChar {
     TillBack,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Motion(Motion),
     Operator(Operator),
@@ -140,12 +140,13 @@ fn apply_operator(state: &mut EditorState, operator: Operator) {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply, Command};
+    use super::{Command, apply};
     use crate::{editor::EditorState, mode::Mode, motion::Motion, operator::Operator};
 
     #[test]
     fn delete_word_motion() {
         let mut editor = EditorState::new("one two three");
+        editor.set_selection(crate::selection::Selection::point(0));
         apply(&mut editor, Command::Operator(Operator::Delete));
         apply(&mut editor, Command::Motion(Motion::WordForward));
         assert_eq!(editor.buffer.text(), "two three");

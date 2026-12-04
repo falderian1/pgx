@@ -94,7 +94,11 @@ mod tests {
             let len = chars.len();
             let motions = [
                 ("right", Motion::Right, 1.min(len)),
-                ("word_forward", Motion::WordForward, naive_word_forward(&chars, 0)),
+                (
+                    "word_forward",
+                    Motion::WordForward,
+                    naive_word_forward(&chars, 0),
+                ),
                 ("line_end", Motion::LineEnd, text.find('\n').unwrap_or(len)),
                 ("doc_end", Motion::DocEnd, len),
                 ("left_from_end", Motion::Left, len.saturating_sub(1)),
@@ -110,24 +114,23 @@ mod tests {
 
         for text in SAMPLES {
             let mut chars: Vec<char> = text.chars().collect();
-            let first = chars.first().copied().unwrap_or('a').to_string();
-            let deleted: String = chars.drain(..1).collect();
+            let _removed: Vec<char> = chars.drain(..1).collect();
+            let remaining: String = chars.into_iter().collect();
             cases.push(Case {
                 name: "operator:delete".into(),
                 text,
-                kind: Kind::Operator(Operator::Delete, deleted),
+                kind: Kind::Operator(Operator::Delete, remaining),
             });
             cases.push(Case {
                 name: "operator:yank".into(),
                 text,
-                kind: Kind::Operator(Operator::Yank, text.to_owned()),
+                kind: Kind::Operator(Operator::Yank, text.to_string()),
             });
             cases.push(Case {
                 name: "operator:swap_case".into(),
                 text,
                 kind: Kind::Operator(Operator::SwapCase, naive_swap_case(text)),
             });
-            let _ = first;
         }
 
         for text in SAMPLES {
@@ -156,6 +159,12 @@ mod tests {
             let mut editor = EditorState::new(case.text);
             match case.kind {
                 Kind::Motion(motion, expected) => {
+                    let start = if motion == Motion::Left {
+                        case.text.chars().count()
+                    } else {
+                        0
+                    };
+                    editor.set_selection(Selection::point(start));
                     crate::command::apply(&mut editor, Command::Motion(motion));
                     assert_eq!(
                         editor.selection.head(),
@@ -173,10 +182,7 @@ mod tests {
                             head: editor.buffer.len_chars(),
                         });
                     }
-                    crate::command::apply(&mut editor, Command::Operator(operator));
-                    if operator == Operator::Delete {
-                        crate::command::apply(&mut editor, Command::Motion(Motion::Right));
-                    }
+                    crate::operator::apply(&mut editor, operator);
                     assert_eq!(
                         editor.buffer.text(),
                         expected,
@@ -203,8 +209,8 @@ mod tests {
     fn keymap_table_covers_all_document_keys() {
         let keymap = Keymap::normal();
         let keys = [
-            'h', 'j', 'k', 'l', 'w', 'b', 'e', 'g', 'f', 't', 'F', 'T', '%', 'x', ';', 'v',
-            'i', 'a', 'I', 'A', 'o', 'O', 'd', 'c', 'y', 'p', 'P', 'u', 'U', '>', '<', '~',
+            'h', 'j', 'k', 'l', 'w', 'b', 'e', 'g', 'f', 't', 'F', 'T', '%', 'x', ';', 'v', 'i',
+            'a', 'I', 'A', 'o', 'O', 'd', 'c', 'y', 'p', 'P', 'u', 'U', '>', '<', '~',
         ];
         for key in keys {
             assert!(
