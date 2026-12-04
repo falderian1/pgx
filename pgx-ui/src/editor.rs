@@ -6,13 +6,19 @@ use pgx_edit::{
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Style, Stylize},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
 
 /// Render the editor with line numbers, selection, cursor, and SQL highlighting.
-pub fn render(frame: &mut Frame<'_>, area: Rect, state: &EditorState, theme: &Theme) {
+pub fn render(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &EditorState,
+    theme: &Theme,
+    error_pos: Option<usize>,
+) {
     let focused_border = theme.accent();
     let block = Block::default()
         .borders(Borders::ALL)
@@ -59,6 +65,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &EditorState, theme: &Th
             let mut style = token_style(kind, theme);
             if index >= sel_start && index < sel_end {
                 style = style.bg(theme.accent()).fg(theme.background());
+            }
+            if error_pos == Some(index) {
+                style = style.fg(theme.color("#D97062")).underlined();
             }
             if index == head {
                 style = style.bg(theme.accent()).fg(theme.background());

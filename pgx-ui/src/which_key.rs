@@ -47,6 +47,37 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, prefix: &[Key], keymap: &Keymap
     frame.render_widget(widget, area);
 }
 
+/// Space menu from §4 of the master plan.
+pub fn render_space(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+    let entries = [
+        ("r", "run selection"),
+        ("R", "run buffer"),
+        ("t", "tables"),
+        ("h", "history"),
+        ("e", "export"),
+        ("c", "connections"),
+        ("s", "snippets"),
+        ("x", "toggle expanded"),
+    ];
+    let lines: Vec<Line<'static>> = entries
+        .iter()
+        .map(|(key, label)| {
+            Line::from(vec![
+                Span::styled(format!(" {key:3} "), Style::new().fg(theme.accent())),
+                Span::styled((*label).to_owned(), Style::new().fg(theme.foreground())),
+            ])
+        })
+        .collect();
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("space")
+            .style(Style::new().fg(theme.foreground()))
+            .border_style(Style::new().fg(theme.accent())),
+    );
+    frame.render_widget(widget, area);
+}
+
 pub fn key_label(key: Key) -> String {
     match key {
         Key::Char(ch) => ch.to_string(),

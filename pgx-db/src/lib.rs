@@ -1,9 +1,7 @@
-//! Connection handling, execution, and result model for pgx.
+//! Connection handling, execution, cancellation, and result model for pgx.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn workspace_is_testable() {
-        assert_eq!(2 * 3, 6);
-    }
-}
+pub mod config;
+pub mod error;
+pub mod exec;
+pub mod result;
+pub mod splitter;

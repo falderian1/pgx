@@ -48,6 +48,15 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-04 — UX — run keys stay `Alt-Enter` / `<space>r` — user confirmed.
 - 2026-12-04 — themes — no Helix theme importer in v1; built-in themes only — user confirmed.
 
+## M3 — connect and run
+
+- 2026-12-04 — deps — `tokio` with full features, `rustls`, `rustls-native-certs`, `tokio-postgres-rustls`, `thiserror` — required by the locked TLS/async/error decisions.
+- 2026-12-04 — TLS — native root store, `sslmode=disable` uses NoTls; all other modes use rustls — honours the URL setting without adding a new root bundle.
+- 2026-12-04 — statements — hand-written splitter handles quotes, `E''`, dollar tags and nested block comments; no regex — required by R1.
+- 2026-12-04 — tags — `simple_query` yields row counts, not tag text; the tag is synthesized as `N rows` — M4 can refine with typed protocol later.
+- 2026-12-04 — txn — tracked from SQL verbs and query outcomes because `simple_query` exposes no status method — approximates `ReadyForQuery` for the status line.
+- 2026-12-04 — run keys — `Alt-Enter`, `Ctrl-Enter`, `<space>r`, `<space>R` — as locked in §4.
+
 ## Open
 
 - Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).

@@ -48,10 +48,31 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         };
     }
 
+    if key.code == KeyCode::Char(' ') {
+        return vec![Action::SpacePrefix];
+    }
+    if state.space_prefix {
+        return match key.code {
+            KeyCode::Char('r') => vec![Action::SpacePrefix, Action::Run(false)],
+            KeyCode::Char('R') => vec![Action::SpacePrefix, Action::Run(true)],
+            _ => vec![Action::SpacePrefix],
+        };
+    }
+
     match key.code {
         KeyCode::F(12) => vec![Action::ForcePanic],
+        KeyCode::Enter if state.connection_lost => vec![Action::Reconnect],
+        KeyCode::Enter if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
+            vec![Action::Run(false)]
+        }
         KeyCode::Char('q') | KeyCode::Esc => vec![Action::Quit],
-        KeyCode::Char('c') if ctrl => vec![Action::Quit],
+        KeyCode::Char('c') if ctrl => {
+            if state.running {
+                vec![Action::CancelQuery]
+            } else {
+                vec![Action::Quit]
+            }
+        }
         KeyCode::Char(':') => vec![Action::SetMode(Mode::Command), Action::CommandClear],
         _ => to_edit_key(key)
             .map(|mapped| vec![Action::EditorKey(mapped)])

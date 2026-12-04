@@ -14,7 +14,11 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use pgx_ui::{command, editor, layout::compute, status, theme::Theme, which_key};
+use pgx_db::{
+    config::ConnectionConfig,
+    exec::{DbConnection, DbEvent},
+};
+use pgx_ui::{command, editor, layout::compute, results, status, theme::Theme, which_key};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -24,13 +28,14 @@ use ratatui::{
 };
 use signal_hook::{consts::SIGTERM, iterator::Signals};
 use std::{
-    io,
+    env, io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+use tokio::sync::mpsc;
 
 type TerminalBackend = CrosstermBackend<io::Stdout>;
 
@@ -49,14 +54,37 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     install_panic_hook();
     let terminated = install_signal_hook();
     let config = Config::load();
 
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut connection_config = match args.first() {
+        Some(url) => ConnectionConfig::from_url(url)?,
+        None => ConnectionConfig::from_env(),
+    };
+    let label = connection_config.masked();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<DbEvent>();
+    let mut db = match DbConnection::connect(&connection_config).await {
+        Ok(connection) => {
+            let _ = tx.send(DbEvent::Connected(label.clone()));
+            Some(connection)
+        }
+        Err(error) => {
+            eprintln!("connect failed: {error}");
+            None
+        }
+    };
+
     let mut state = AppState::default();
     state.layout.tree_width = config.tree_width;
     state.layout.editor_height = config.editor_height;
+    if db.is_none() {
+        state.status_message = "connection failed — :connect <url>".into();
+    }
     let theme = Theme::builtin(&config.theme);
 
     enable_raw_mode()?;
@@ -73,6 +101,10 @@ fn main() -> Result<()> {
     let mut clipboard = arboard::Clipboard::new().ok();
 
     while !terminated.load(Ordering::SeqCst) && !state.quit {
+        while let Ok(event) = rx.try_recv() {
+            state.reduce(Action::DbEvent(event));
+        }
+
         if state.dirty {
             terminal.draw(|frame| draw(frame, &state, &theme))?;
             state.dirty = false;
@@ -90,15 +122,92 @@ fn main() -> Result<()> {
                 let size = terminal.size()?;
                 let area = Rect::new(0, 0, size.width, size.height);
                 let rects = compute(area, &state.layout);
-                for action in event::from_event(event, &state, &rects, (size.width, size.height)) {
+                let actions = event::from_event(event, &state, &rects, (size.width, size.height));
+                for action in actions {
                     if matches!(action, Action::ForcePanic) {
                         panic!("forced panic test");
+                    }
+                    if matches!(action, Action::CancelQuery)
+                        && let Some(connection) = db.as_ref()
+                    {
+                        connection.cancel();
+                    }
+                    if matches!(action, Action::Reconnect) {
+                        match DbConnection::connect(&connection_config).await {
+                            Ok(connection) => {
+                                db = Some(connection);
+                                let _ = tx.send(DbEvent::Connected(label.clone()));
+                            }
+                            Err(error) => {
+                                state.status_message = format!("reconnect failed: {error}");
+                                state.dirty = true;
+                            }
+                        }
+                        continue;
                     }
                     state.reduce(action);
                 }
                 if let Some(clip) = clipboard.as_mut() {
                     let _ = clip.set_text(state.editor.register.get().to_owned());
                 }
+            }
+        }
+
+        if let Some(url) = state.pending_connect.take() {
+            match ConnectionConfig::from_url(&url) {
+                Ok(parsed) => {
+                    connection_config = parsed;
+                    match DbConnection::connect(&connection_config).await {
+                        Ok(connection) => {
+                            db = Some(connection);
+                            let label = connection_config.masked();
+                            state.reduce(Action::DbEvent(DbEvent::Connected(label)));
+                        }
+                        Err(error) => {
+                            state.status_message = format!("connect failed: {error}");
+                            state.dirty = true;
+                        }
+                    }
+                }
+                Err(error) => {
+                    state.status_message = format!("invalid connection string: {error}");
+                    state.dirty = true;
+                }
+            }
+        }
+
+        if let Some(request) = state.pending_run.take() {
+            if let Some(connection) = db.as_ref() {
+                let connection = connection.clone();
+                let sender = tx.clone();
+                tokio::spawn(async move {
+                    let started = Instant::now();
+                    match connection.run(&request.sql, 50_000).await {
+                        Ok(sets) => {
+                            let elapsed = started.elapsed();
+                            let txn = connection.transaction_status();
+                            let _ = sender.send(DbEvent::Results { sets, elapsed, txn });
+                        }
+                        Err(error) => {
+                            let position = error.position();
+                            let message = error.message();
+                            let lower = message.to_ascii_lowercase();
+                            if lower.contains("closed") || lower.contains("connection") {
+                                let _ = sender.send(DbEvent::Disconnected);
+                            } else {
+                                let _ = sender.send(DbEvent::Error {
+                                    message,
+                                    position,
+                                    buffer_start: request.start,
+                                });
+                            }
+                        }
+                    }
+                });
+            } else {
+                state.status_message = "not connected".into();
+                state.running = false;
+                state.dirty = true;
             }
         }
     }
@@ -108,33 +217,35 @@ fn main() -> Result<()> {
 
 fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let rects = compute(frame.area(), &state.layout);
-    let focused = state.focus;
 
-    editor::render(frame, rects.editor, &state.editor, theme);
+    editor::render(frame, rects.editor, &state.editor, theme, state.error_caret);
+    results::render(frame, rects.results, &state.results, theme);
 
-    for (pane, rect, label) in [
-        (pgx_ui::layout::Pane::Tree, rects.tree, "schema"),
-        (pgx_ui::layout::Pane::Results, rects.results, "results"),
-    ] {
-        let color = if pane == focused {
-            theme.accent()
-        } else {
-            theme.muted()
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::new().fg(color))
-            .title(label)
-            .style(Style::new().fg(theme.foreground()));
-        frame.render_widget(block, rect);
-    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title("schema")
+        .border_style(Style::new().fg(theme.muted()))
+        .style(Style::new().fg(theme.foreground()));
+    frame.render_widget(block, rects.tree);
 
     let mode = if state.mode == action::Mode::Command {
         state.mode.label()
     } else {
         state.editor.mode.label()
     };
-    status::render(frame, rects.status, state.focus.label(), mode, theme);
+    let details = [
+        state.txn.as_str(),
+        state.connection_label.as_str(),
+        state.status_message.as_str(),
+    ];
+    status::render(
+        frame,
+        rects.status,
+        state.focus.label(),
+        mode,
+        theme,
+        &details,
+    );
     command::render(
         frame,
         rects.command,
@@ -143,7 +254,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         theme,
     );
 
-    if !state.key_prefix.is_empty() {
+    if !state.key_prefix.is_empty() || state.space_prefix {
         let height = 8.min(rects.editor.height);
         let popup = Rect {
             x: rects.editor.x + 1,
@@ -151,7 +262,11 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             width: 42.min(rects.editor.width.saturating_sub(2)),
             height,
         };
-        which_key::render(frame, popup, &state.key_prefix, &state.keymap, theme);
+        if state.space_prefix {
+            which_key::render_space(frame, popup, theme);
+        } else {
+            which_key::render(frame, popup, &state.key_prefix, &state.keymap, theme);
+        }
     }
 }
 

@@ -8,13 +8,14 @@ rust-version.workspace = true
 anyhow.workspace = true
 arboard.workspace = true
 crossterm.workspace = true
+pgx-db = { path = "../pgx-db" }
 pgx-edit = { path = "../pgx-edit" }
 pgx-ui = { path = "../pgx-ui" }
 ratatui.workspace = true
 serde.workspace = true
 signal-hook.workspace = true
+tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 tokio-postgres.workspace = true
