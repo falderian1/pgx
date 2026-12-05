@@ -1,4 +1,5 @@
 mod action;
+mod cli;
 mod config;
 mod event;
 
@@ -17,6 +18,8 @@ use crossterm::{
 use pgx_db::{
     config::ConnectionConfig,
     exec::{DbConnection, DbEvent},
+    meta,
+    result::ResultSet,
 };
 use pgx_ui::{command, editor, layout::compute, results, status, theme::Theme, tree, which_key};
 use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect};
@@ -49,12 +52,26 @@ impl Drop for TerminalGuard {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match real_main().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pgx: {error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn real_main() -> Result<()> {
     install_panic_hook();
     let terminated = install_signal_hook();
     let config = Config::load();
 
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(cli_run) = cli::parse_args(&args).map_err(anyhow::Error::msg)? {
+        cli::run(cli_run).await?;
+        return Ok(());
+    }
     let mut connection_config = match args.first() {
         Some(url) => ConnectionConfig::from_url(url)?,
         None => ConnectionConfig::from_env(),
@@ -269,29 +286,86 @@ async fn main() -> Result<()> {
             if let Some(connection) = db.as_ref() {
                 let connection = connection.clone();
                 let sender = tx.clone();
+                let config = connection_config.clone();
+                let vars = state.vars.clone();
                 tokio::spawn(async move {
                     let started = Instant::now();
-                    match connection.run(&request.sql, 50_000).await {
-                        Ok(sets) => {
-                            let elapsed = started.elapsed();
-                            let txn = connection.transaction_status();
-                            let _ = sender.send(DbEvent::Results { sets, elapsed, txn });
-                        }
-                        Err(error) => {
-                            let position = error.position();
-                            let message = error.message();
-                            let lower = message.to_ascii_lowercase();
-                            if lower.contains("closed") || lower.contains("connection") {
-                                let _ = sender.send(DbEvent::Disconnected);
-                            } else {
-                                let _ = sender.send(DbEvent::Error {
-                                    message,
-                                    position,
-                                    buffer_start: request.start,
-                                });
+                    let lines = meta::parse_with_vars(&request.sql, &vars.as_map());
+                    let has_meta = lines.iter().any(|line| matches!(line, meta::Line::Meta(_)));
+                    if !has_meta {
+                        // Plain SQL path, but keep `:var` interpolation from
+                        // the parsed lines (there is exactly one SQL run).
+                        let text = match lines.as_slice() {
+                            [meta::Line::Sql(sql)] => sql.clone(),
+                            _ => request.sql.clone(),
+                        };
+                        match connection.run(&text, 50_000).await {
+                            Ok(sets) => {
+                                let elapsed = started.elapsed();
+                                let txn = connection.transaction_status();
+                                let _ = sender.send(DbEvent::Results { sets, elapsed, txn });
+                            }
+                            Err(error) => {
+                                let position = error.position();
+                                let message = error.message();
+                                let lower = message.to_ascii_lowercase();
+                                if lower.contains("closed") || lower.contains("connection") {
+                                    let _ = sender.send(DbEvent::Disconnected);
+                                } else {
+                                    let _ = sender.send(DbEvent::Error {
+                                        message,
+                                        position,
+                                        buffer_start: request.start,
+                                    });
+                                }
                             }
                         }
+                        return;
                     }
+                    let mut vars = vars;
+                    let mut last_sets: Vec<ResultSet> = Vec::new();
+                    let mut last_error: Option<String> = None;
+                    for line in &lines {
+                        let outcome = meta::commands::execute(
+                            Some(&connection),
+                            line,
+                            Some(&config),
+                            &mut vars,
+                        )
+                        .await;
+                        match outcome {
+                            meta::commands::Outcome::Quit => {
+                                let _ = sender.send(DbEvent::Quit);
+                                return;
+                            }
+                            meta::commands::Outcome::Rows(sets) => last_sets = sets,
+                            meta::commands::Outcome::Text(text) => {
+                                let mut set = ResultSet::new(
+                                    "meta".into(),
+                                    std::time::Duration::from_secs(0),
+                                );
+                                set.columns = vec!["meta".into()];
+                                for line in text.lines() {
+                                    set.rows.push(vec![Some(line.to_owned())]);
+                                }
+                                last_sets = vec![set];
+                            }
+                            meta::commands::Outcome::Expanded(value) => {
+                                let _ = sender.send(DbEvent::SetExpanded(value));
+                            }
+                            meta::commands::Outcome::Error(message) => last_error = Some(message),
+                            meta::commands::Outcome::Silent => {}
+                        }
+                    }
+                    let elapsed = started.elapsed();
+                    let txn = connection.transaction_status();
+                    let _ = sender.send(DbEvent::BatchDone {
+                        sets: last_sets,
+                        elapsed,
+                        txn,
+                        vars,
+                        error: last_error,
+                    });
                 });
             } else {
                 state.status_message = "not connected".into();

@@ -12,9 +12,16 @@ pub enum DbError {
     Query(#[source] tokio_postgres::Error, Option<usize>),
     #[error("task failed: {0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error("{0}")]
+    Message(String),
 }
 
 impl DbError {
+    /// Build a plain-text error.
+    pub fn msg(message: impl Into<String>) -> Self {
+        Self::Message(message.into())
+    }
+
     /// Character offset reported by Postgres, if any.
     pub fn position(&self) -> Option<usize> {
         match self {
@@ -25,7 +32,15 @@ impl DbError {
 
     pub fn message(&self) -> String {
         match self {
-            DbError::Query(error, _) => error.to_string(),
+            DbError::Query(error, _) => {
+                // tokio_postgres::Error's Display is just "db error"; the
+                // server's text lives in the DB error.
+                match error.as_db_error() {
+                    Some(db) => db.message().to_owned(),
+                    None => error.to_string(),
+                }
+            }
+            DbError::Message(message) => message.clone(),
             other => other.to_string(),
         }
     }

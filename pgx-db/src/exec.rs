@@ -2,6 +2,7 @@ use crate::{
     catalog::CatalogNode,
     config::{ConnectionConfig, SslMode},
     error::DbError,
+    meta::Vars,
     result::ResultSet,
 };
 use std::{
@@ -55,6 +56,19 @@ pub enum DbEvent {
         id: String,
         text: String,
     },
+    /// Batch of meta commands finished; carries the updated variables and the
+    /// last client-side error, if any.
+    BatchDone {
+        sets: Vec<ResultSet>,
+        elapsed: std::time::Duration,
+        txn: String,
+        vars: Vars,
+        error: Option<String>,
+    },
+    /// `\x`: toggle expanded output, or set it explicitly.
+    SetExpanded(Option<bool>),
+    /// `\q` in a meta batch.
+    Quit,
 }
 
 pub type DbEventSender = UnboundedSender<DbEvent>;

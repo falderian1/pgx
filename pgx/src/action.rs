@@ -1,4 +1,4 @@
-use pgx_db::{catalog::CatalogNode, exec::DbEvent, grid, result::ResultSet, splitter};
+use pgx_db::{catalog::CatalogNode, exec::DbEvent, grid, meta::Vars, result::ResultSet, splitter};
 use pgx_edit::{
     command::{self, AwaitChar, Command},
     editor::EditorState,
@@ -114,6 +114,7 @@ pub struct AppState {
     pub error_caret: Option<usize>,
     pub pending_run: Option<RunRequest>,
     pub pending_connect: Option<String>,
+    pub vars: Vars,
     pub tree: TreeState,
     pub tree_filtering: bool,
     pub tree_prefix: bool,
@@ -152,6 +153,7 @@ impl Default for AppState {
             error_caret: None,
             pending_run: None,
             pending_connect: None,
+            vars: Vars::default(),
             tree: TreeState::default(),
             tree_filtering: false,
             tree_prefix: false,
@@ -626,6 +628,34 @@ impl AppState {
                 self.grid.col = 0;
                 self.grid.top = 0;
                 self.status_message = "detail loaded".into();
+            }
+            DbEvent::BatchDone {
+                sets,
+                elapsed,
+                txn,
+                vars,
+                error,
+            } => {
+                self.vars = vars;
+                if !sets.is_empty() {
+                    self.results = sets;
+                    if let Some(set) = self.results.first() {
+                        self.grid.ensure_widths(set.columns.len());
+                        self.clamp_grid();
+                    }
+                }
+                self.error_caret = None;
+                self.txn = txn;
+                self.status_message = match error {
+                    Some(message) => format!("query failed: {message}"),
+                    None => format!("{} ms", elapsed.as_millis()),
+                };
+            }
+            DbEvent::SetExpanded(value) => {
+                self.grid.expanded = value.unwrap_or(!self.grid.expanded);
+            }
+            DbEvent::Quit => {
+                self.quit = true;
             }
         }
         self.running = false;
