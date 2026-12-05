@@ -1,0 +1,115 @@
+//! Read-only live checks for the schema browser. Gated on `PGX_TEST_URL`.
+//!
+//! Run with: `PGX_TEST_URL=postgres://... cargo test -p pgx-db --test catalog_live`
+
+use pgx_db::{
+    catalog::{CatalogNode, NodeKind},
+    config::ConnectionConfig,
+    exec::DbConnection,
+};
+use std::{env, time::Duration};
+
+async fn connection() -> Option<DbConnection> {
+    let url = env::var("PGX_TEST_URL").ok()?;
+    let config = ConnectionConfig::from_url(&url).ok()?;
+    DbConnection::connect(&config).await.ok()
+}
+
+#[tokio::test]
+async fn lists_schemas_children_and_detail() {
+    let Some(connection) = connection().await else {
+        return;
+    };
+
+    let schemas = connection.list_schemas().await.expect("list schemas");
+    assert!(!schemas.is_empty());
+    assert!(schemas.iter().all(|node| node.kind == NodeKind::Schema));
+    assert!(
+        schemas
+            .iter()
+            .all(|node| !node.id.starts_with("pg_") && node.id != "information_schema"),
+        "system schemas must be filtered"
+    );
+
+    let public = schemas
+        .iter()
+        .find(|node| node.label == "public")
+        .unwrap_or(&schemas[0]);
+    let children = connection
+        .list_children(public)
+        .await
+        .expect("list schema children");
+    assert!(
+        children
+            .iter()
+            .all(|node| node.parent.as_deref() == Some(public.id.as_str())),
+        "children must point at their parent"
+    );
+
+    // Exercise relation detail against a guaranteed-present relation.
+    let pg_class = CatalogNode {
+        id: "pg_catalog.pg_class".into(),
+        parent: Some("pg_catalog".into()),
+        kind: NodeKind::Table,
+        label: "pg_class".into(),
+        has_children: true,
+    };
+    let detail = connection.detail(&pg_class).await.expect("relation detail");
+    assert!(detail.contains("Column"), "detail was:\n{detail}");
+    assert!(detail.contains("Total size"), "detail was:\n{detail}");
+
+    let relation_children = connection
+        .list_children(&pg_class)
+        .await
+        .expect("relation children");
+    assert!(
+        relation_children
+            .iter()
+            .any(|node| node.kind == NodeKind::Column),
+        "expected columns under pg_class"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a `bench` schema with 5000 tables"]
+async fn bench_schema_lists_five_thousand_tables_fast() {
+    let Some(connection) = connection().await else {
+        return;
+    };
+    let schemas = connection.list_schemas().await.expect("list schemas");
+    let bench = schemas
+        .iter()
+        .find(|node| node.label == "bench")
+        .expect("bench schema exists");
+
+    let started = std::time::Instant::now();
+    let children = connection
+        .list_children(bench)
+        .await
+        .expect("list bench children");
+    let elapsed = started.elapsed();
+
+    let tables = children
+        .iter()
+        .filter(|node| node.kind == NodeKind::Table)
+        .count();
+    assert_eq!(tables, 5000, "expected 5000 tables, got {tables}");
+    assert_eq!(
+        children.len(),
+        5000,
+        "table row types must not duplicate tables"
+    );
+    let unique: std::collections::HashSet<&str> =
+        children.iter().map(|node| node.id.as_str()).collect();
+    assert_eq!(unique.len(), children.len(), "node ids must be unique");
+    assert!(elapsed < Duration::from_secs(2), "listing took {elapsed:?}");
+
+    let first = children
+        .iter()
+        .find(|node| node.kind == NodeKind::Table)
+        .expect("a table exists");
+    let detail = connection.detail(first).await.expect("table detail");
+    assert!(detail.starts_with("Table bench."), "detail was:\n{detail}");
+    assert!(detail.contains("Column"), "detail was:\n{detail}");
+    assert!(detail.contains("Total size"), "detail was:\n{detail}");
+}

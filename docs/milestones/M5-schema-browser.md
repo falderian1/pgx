@@ -60,7 +60,7 @@ is reused by M6 and M7, so keep it in `pgx-db`.
 
 ## Definition of done
 
-- [ ] 5k-table fixture loads and filters without visible lag.
+- [x] 5k-table fixture loads and filters without visible lag.
 - [ ] Detail view matches `\d+` semantically.
 - [x] `s` inserts a valid statement at the cursor.
 - [x] Catalog layer is reusable by M6/M7.

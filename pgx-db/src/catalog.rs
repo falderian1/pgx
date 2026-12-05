@@ -97,6 +97,7 @@ fn parse_children(
     col: &str,
 ) -> Vec<CatalogNode> {
     let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for row in rows {
         let name = match cell_str(row, columns, "name") {
             Some(n) => n,
@@ -121,6 +122,9 @@ fn parse_children(
             }
         };
         let has_children = matches!(kind, NodeKind::Table | NodeKind::View | NodeKind::MatView);
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         nodes.push(make_node(
             id,
             Some(parent.id.clone()),
@@ -190,8 +194,10 @@ impl DbConnection {
             "SELECT t.typname AS name, 't' AS kind, {schema} AS ns \
              FROM pg_catalog.pg_type t \
              JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+             JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
              WHERE n.nspname = {schema} \
                AND t.typtype = 'c' \
+               AND c.relkind = 'c' \
              ORDER BY t.typname"
         );
 
@@ -365,22 +371,7 @@ impl DbConnection {
         );
         let sets = self.run(&con_sql, CATALOG_CAP).await?;
         if let Some(set) = sets.first() {
-            let mut fks = Vec::new();
-            for row in &set.rows {
-                let typ = cell_str(row, &set.columns, "typ").unwrap_or_default();
-                let def = cell_str(row, &set.columns, "def").unwrap_or_default();
-                if typ == "f" {
-                    fks.push(def);
-                } else {
-                    out.push_str(&format!("    {def}\n"));
-                }
-            }
-            if !fks.is_empty() {
-                out.push_str("Foreign-key constraints:\n");
-                for def in fks {
-                    out.push_str(&format!("    {def}\n"));
-                }
-            }
+            append_constraints(&mut out, &set.rows, &set.columns);
         }
 
         // Total relation size.
@@ -402,6 +393,34 @@ impl DbConnection {
         }
 
         Ok(out)
+    }
+}
+
+/// Append non-FK constraints under `Constraints:` and FKs under
+/// `Foreign-key constraints:`.
+fn append_constraints(out: &mut String, rows: &[Vec<Option<String>>], columns: &[String]) {
+    let mut others = Vec::new();
+    let mut foreign = Vec::new();
+    for row in rows {
+        let kind = cell_str(row, columns, "typ").unwrap_or_default();
+        let def = cell_str(row, columns, "def").unwrap_or_default();
+        if kind == "f" {
+            foreign.push(def);
+        } else {
+            others.push(def);
+        }
+    }
+    if !others.is_empty() {
+        out.push_str("Constraints:\n");
+        for def in others {
+            out.push_str(&format!("    {def}\n"));
+        }
+    }
+    if !foreign.is_empty() {
+        out.push_str("Foreign-key constraints:\n");
+        for def in foreign {
+            out.push_str(&format!("    {def}\n"));
+        }
     }
 }
 
@@ -545,6 +564,27 @@ mod tests {
         sort_nodes(&mut nodes);
         assert_eq!(nodes[0].id, "a");
         assert_eq!(nodes[1].id, "b");
+    }
+
+    #[test]
+    fn constraints_are_grouped_by_heading() {
+        let columns = cols(&["name", "typ", "def"]);
+        let rows = vec![
+            row(&["passes_pkey", "p", "PRIMARY KEY (id)"]),
+            row(&[
+                "passes_owner_fkey",
+                "f",
+                "FOREIGN KEY (owner) REFERENCES users(id)",
+            ]),
+            row(&["passes_status_check", "c", "CHECK (status <> '')"]),
+        ];
+        let mut out = String::new();
+        append_constraints(&mut out, &rows, &columns);
+        assert!(out.starts_with("Constraints:\n"));
+        assert!(out.contains("    PRIMARY KEY (id)\n"));
+        assert!(out.contains("    CHECK (status <> '')\n"));
+        let fk_at = out.find("Foreign-key constraints:").expect("fk heading");
+        assert!(fk_at > out.find("Constraints:").expect("constraints heading"));
     }
 
     #[test]

@@ -134,6 +134,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         return match key.code {
             KeyCode::Char('r') => vec![Action::SpacePrefix, Action::Run(false)],
             KeyCode::Char('R') => vec![Action::SpacePrefix, Action::Run(true)],
+            KeyCode::Char('t') => vec![Action::SpacePrefix, Action::Focus(Pane::Tree)],
             _ => vec![Action::SpacePrefix],
         };
     }
