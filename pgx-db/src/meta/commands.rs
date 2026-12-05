@@ -25,11 +25,6 @@ pub enum Outcome {
     Silent,
 }
 
-/// Double-quote an identifier and escape embedded quotes.
-fn ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
 fn table(command_tag: &str, columns: &[&str], rows: Vec<Vec<Option<String>>>) -> ResultSet {
     let mut set = ResultSet::new(command_tag.to_owned(), Duration::from_secs(0));
     set.columns = columns.iter().map(|c| (*c).to_owned()).collect();
@@ -71,7 +66,7 @@ async fn run_meta(
                 Some("off") | Some("false")
             );
             vars.set_timing(enabled);
-            Outcome::Silent
+            Outcome::Text(format!("Timing is {}.", if enabled { "on" } else { "off" }))
         }
         "conninfo" => match config {
             Some(config) => Outcome::Text(format!(
@@ -223,45 +218,20 @@ async fn list_roles(connection: Option<&DbConnection>) -> Outcome {
     }
 }
 
-/// `\d [name]` / `\d+ name`: list or detail for a relation.
+/// `\d [name]` / `\d+ name`: list relations, or reuse the catalog detail text.
 async fn describe(connection: Option<&DbConnection>, args: &[String], plus: bool) -> Outcome {
     let Some(connection) = connection else {
         return Outcome::Error("not connected".into());
     };
     match args.first() {
-        None => match list_relations(Some(connection), "t").await {
-            Outcome::Rows(sets) => Outcome::Rows(sets),
-            other => other,
-        },
+        None => list_relations(Some(connection), "t").await,
         Some(name) => {
             let (schema, relname) = split_name(name);
-            let sql = if plus {
-                format!(
-                    "SELECT a.attnum AS \"Column\", \
-                     pg_catalog.format_type(a.atttypid, a.atttypmod) AS \"Type\", \
-                     CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS \"Nullable\", \
-                     pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS \"Default\" \
-                     FROM pg_catalog.pg_attribute a \
-                     LEFT JOIN pg_catalog.pg_attrdef d \
-                       ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-                     WHERE a.attrelid = {rel}::regclass \
-                       AND a.attnum > 0 AND NOT a.attisdropped \
-                     ORDER BY a.attnum",
-                    rel = rel_literal(&schema, &relname)
-                )
-            } else {
-                format!(
-                    "SELECT a.attname AS \"Column\", \
-                     pg_catalog.format_type(a.atttypid, a.atttypmod) AS \"Type\" \
-                     FROM pg_catalog.pg_attribute a \
-                     WHERE a.attrelid = {rel}::regclass \
-                       AND a.attnum > 0 AND NOT a.attisdropped \
-                     ORDER BY a.attnum",
-                    rel = rel_literal(&schema, &relname)
-                )
-            };
-            match query(Some(connection), &sql).await {
-                Ok(set) => Outcome::Rows(vec![set]),
+            match connection
+                .detail_by_name(schema.as_deref(), &relname, plus)
+                .await
+            {
+                Ok(text) => Outcome::Text(text),
                 Err(error) => Outcome::Error(error.message()),
             }
         }
@@ -276,15 +246,6 @@ fn split_name(name: &str) -> (Option<String>, String) {
     }
 }
 
-/// regclass literal for a relation, quoted so injections stay inert.
-fn rel_literal(schema: &Option<String>, relname: &str) -> String {
-    let name = match schema {
-        Some(schema) => format!("{}.{}", ident(schema), ident(relname)),
-        None => ident(relname),
-    };
-    format!("'{}'", name.replace('\'', "''"))
-}
-
 pub fn help_text() -> String {
     [
         "\\l list databases        :connect <url> switch connection",
@@ -296,4 +257,111 @@ pub fn help_text() -> String {
         "SQL lines run normally; :var interpolates in SQL and backslash commands.",
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Outcome, run_meta, split_name};
+    use crate::meta::{MetaCommand, Vars};
+
+    fn command(name: &str, args: &[&str]) -> MetaCommand {
+        MetaCommand {
+            name: name.to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        }
+    }
+
+    async fn run(name: &str, args: &[&str]) -> (Outcome, Vars) {
+        let mut vars = Vars::default();
+        let outcome = run_meta(None, None, &mut vars, &command(name, args)).await;
+        (outcome, vars)
+    }
+
+    #[test]
+    fn split_name_uses_first_dot() {
+        assert_eq!(split_name("users"), (None, "users".to_owned()));
+        assert_eq!(
+            split_name("public.users"),
+            (Some("public".to_owned()), "users".to_owned())
+        );
+        assert_eq!(
+            split_name("a.b.c"),
+            (Some("a".to_owned()), "b.c".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn quit_is_reported() {
+        assert!(matches!(run("q", &[]).await.0, Outcome::Quit));
+        assert!(matches!(run("quit", &[]).await.0, Outcome::Quit));
+    }
+
+    #[tokio::test]
+    async fn echo_joins_arguments() {
+        match run("echo", &["hello", "world"]).await.0 {
+            Outcome::Text(text) => assert_eq!(text, "hello world"),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_command_is_a_clear_error() {
+        match run("nope", &[]).await.0 {
+            Outcome::Error(message) => assert!(message.contains("unsupported")),
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn set_and_unset_require_a_name() {
+        assert!(matches!(run("set", &[]).await.0, Outcome::Error(_)));
+        assert!(matches!(run("unset", &[]).await.0, Outcome::Error(_)));
+        let (outcome, vars) = run("set", &["rel", "users"]).await;
+        assert!(matches!(outcome, Outcome::Silent));
+        assert_eq!(vars.get("rel"), Some("users"));
+    }
+
+    #[tokio::test]
+    async fn x_maps_arguments_to_expanded_state() {
+        assert!(matches!(run("x", &[]).await.0, Outcome::Expanded(None)));
+        assert!(matches!(
+            run("x", &["on"]).await.0,
+            Outcome::Expanded(Some(true))
+        ));
+        assert!(matches!(
+            run("x", &["false"]).await.0,
+            Outcome::Expanded(Some(false))
+        ));
+        assert!(matches!(run("x", &["bogus"]).await.0, Outcome::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn timing_reports_and_stores_the_flag() {
+        let (outcome, vars) = run("timing", &[]).await;
+        assert!(matches!(outcome, Outcome::Text(text) if text == "Timing is on."));
+        assert!(vars.timing());
+        let (outcome, vars) = run("timing", &["off"]).await;
+        assert!(matches!(outcome, Outcome::Text(text) if text == "Timing is off."));
+        assert!(!vars.timing());
+    }
+
+    #[tokio::test]
+    async fn catalog_commands_need_a_connection() {
+        for name in ["l", "dt", "dv", "dm", "di", "ds", "dn", "df", "du"] {
+            match run(name, &[]).await.0 {
+                Outcome::Error(message) => assert_eq!(message, "not connected"),
+                other => panic!("\\{name}: expected not connected, got {other:?}"),
+            }
+        }
+        assert!(matches!(run("d", &["users"]).await.0, Outcome::Error(_)));
+        assert!(matches!(run("conninfo", &[]).await.0, Outcome::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn help_lists_commands() {
+        match run("?", &[]).await.0 {
+            Outcome::Text(text) => assert!(text.contains("\\dt")),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
 }

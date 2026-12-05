@@ -519,6 +519,17 @@ impl AppState {
         self.results.first()
     }
 
+    /// Status text after a run: row count, plus elapsed time when `\timing`
+    /// is on (psql is silent about timing by default).
+    fn run_status(&self, elapsed: std::time::Duration) -> String {
+        let rows = self.first_set().map_or(0, |set| set.rows.len());
+        if self.vars.timing() {
+            format!("{rows} rows · {} ms", elapsed.as_millis())
+        } else {
+            format!("{rows} rows")
+        }
+    }
+
     fn clamp_grid(&mut self) {
         let rows = self.first_set().map_or(0, |set| set.rows.len());
         let columns = self.first_set().map_or(0, |set| set.columns.len());
@@ -586,7 +597,7 @@ impl AppState {
                 }
                 self.error_caret = None;
                 self.txn = txn;
-                self.status_message = format!("{} ms", elapsed.as_millis());
+                self.status_message = self.run_status(elapsed);
             }
             DbEvent::Error {
                 message,
@@ -648,7 +659,7 @@ impl AppState {
                 self.txn = txn;
                 self.status_message = match error {
                     Some(message) => format!("query failed: {message}"),
-                    None => format!("{} ms", elapsed.as_millis()),
+                    None => self.run_status(elapsed),
                 };
             }
             DbEvent::SetExpanded(value) => {

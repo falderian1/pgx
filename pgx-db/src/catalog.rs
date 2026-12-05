@@ -288,13 +288,55 @@ impl DbConnection {
     pub async fn detail(&self, node: &CatalogNode) -> Result<String, DbError> {
         match node.kind {
             NodeKind::Table | NodeKind::View | NodeKind::MatView => {
-                self.relation_detail(node).await
+                self.relation_detail(node, true).await
             }
             _ => Ok(format!("{} {}", node.label, kind_word(&node.kind))),
         }
     }
 
-    async fn relation_detail(&self, node: &CatalogNode) -> Result<String, DbError> {
+    /// `\d [name]` / `\d+ [name]`: detail for a possibly schema-qualified
+    /// relation name, resolving `search_path` when the schema is omitted.
+    pub async fn detail_by_name(
+        &self,
+        schema: Option<&str>,
+        relname: &str,
+        plus: bool,
+    ) -> Result<String, DbError> {
+        let (schema, relname) = match schema {
+            Some(schema) => (schema.to_owned(), relname.to_owned()),
+            None => self.resolve_relation(relname).await?,
+        };
+        let node = make_node(
+            format!("{schema}.{relname}"),
+            None,
+            NodeKind::Table,
+            relname,
+            false,
+        );
+        self.relation_detail(&node, plus).await
+    }
+
+    /// Resolve an unqualified relation name through `search_path`.
+    async fn resolve_relation(&self, relname: &str) -> Result<(String, String), DbError> {
+        let sql = format!(
+            "SELECT n.nspname AS schema, c.relname AS name \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.oid = {}::regclass",
+            quote(relname)
+        );
+        let sets = self.run(&sql, CATALOG_CAP).await?;
+        let found = sets.first().and_then(|set| {
+            let row = set.rows.first()?;
+            Some((
+                cell_str(row, &set.columns, "schema").unwrap_or_default(),
+                cell_str(row, &set.columns, "name").unwrap_or_default(),
+            ))
+        });
+        found.ok_or_else(|| DbError::msg(format!("relation \"{relname}\" not found")))
+    }
+
+    async fn relation_detail(&self, node: &CatalogNode, plus: bool) -> Result<String, DbError> {
         let schema = quote(parent_id_schema(&node.id));
         let relname = quote(&node.label);
         let mut out = String::new();
@@ -374,22 +416,24 @@ impl DbConnection {
             append_constraints(&mut out, &set.rows, &set.columns);
         }
 
-        // Total relation size.
-        let size_sql = format!(
-            "SELECT pg_catalog.pg_size_pretty( \
-                    pg_catalog.pg_total_relation_size(c.oid)) AS total \
-             FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relname = {relname} AND n.nspname = {schema}",
-            relname = relname,
-            schema = schema,
-        );
-        let sets = self.run(&size_sql, CATALOG_CAP).await?;
-        if let Some(set) = sets.first()
-            && let Some(row) = set.rows.first()
-            && let Some(total) = cell_str(row, &set.columns, "total")
-        {
-            out.push_str(&format!("Total size: {total}\n"));
+        // Total relation size (psql shows it for `\d+` only).
+        if plus {
+            let size_sql = format!(
+                "SELECT pg_catalog.pg_size_pretty( \
+                        pg_catalog.pg_total_relation_size(c.oid)) AS total \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relname = {relname} AND n.nspname = {schema}",
+                relname = relname,
+                schema = schema,
+            );
+            let sets = self.run(&size_sql, CATALOG_CAP).await?;
+            if let Some(set) = sets.first()
+                && let Some(row) = set.rows.first()
+                && let Some(total) = cell_str(row, &set.columns, "total")
+            {
+                out.push_str(&format!("Total size: {total}\n"));
+            }
         }
 
         Ok(out)

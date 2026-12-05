@@ -25,6 +25,12 @@ Deferred work. Nothing here goes into the current milestone.
 - Run keys: keep `Alt-Enter` / `<space>r` or choose another.
 - Theme importer vs built-in themes only.
 
+## psql compatibility (M6 gaps)
+
+- `\c [dbname]` — switch database or user on the live connection; needs reconnect plumbing through `Action::Reconnect`.
+- `\g` / `\gx` — re-run the previous SQL chunk, optionally expanded; needs a query-buffer model the editor does not have yet.
+- Fixture database plus `tests/fixtures/expected/*.txt` to assert `\d` / `\dt` semantic equivalence (M6 definition-of-done item).
+
 ## Packaging notes
 
 - `.deb` and static musl builds are out of scope; Arch Linux glibc only.

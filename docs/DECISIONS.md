@@ -71,6 +71,14 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-05 — cache — tree loads on connect and on manual `r`; children load lazily on first expand and stay for the session — no DDL invalidation in M5.
 - 2026-12-05 — detail — `\d+`-style text is assembled from four catalog queries and rendered in the results pane as single-column rows — reuses the existing pane, no new widget.
 
+## M6 — psql Tier 1
+
+- 2026-12-05 — parser — line-based, one `\` command per line; `#` comments outside single quotes; SQL lines between meta commands run as one batch — matches psql's line model without a full SQL lexer.
+- 2026-12-05 — variables — `Vars` travels back to the UI as one snapshot in `DbEvent::BatchDone` — a per-key diff lost `\timing` and turned a bare `\set x` into `\unset x`.
+- 2026-12-05 — relation detail — `\d`/`\d+` call `DbConnection::detail_by_name`, the same four-query builder the tree uses; only `\d+` adds total size — one implementation, no drift between tree and meta output.
+- 2026-12-05 — expanded output — `\x` returns an `Outcome::Expanded` signal and the grid flag lives in UI state, applied via `DbEvent::SetExpanded` — keeps `pgx-db` free of UI state.
+- 2026-12-05 — deferral — `\c`, `\g`, `\gx` go to the backlog — `\c` needs reconnect plumbing and `\g`/`\gx` need a query-buffer model the editor does not have yet.
+
 ## Open
 
 - Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).
