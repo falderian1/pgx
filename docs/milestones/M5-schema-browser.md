@@ -33,9 +33,9 @@ is reused by M6 and M7, so keep it in `pgx-db`.
 
 | Crate | Files |
 | --- | --- |
-| `pgx-db` | `src/catalog.rs`, `src/catalog_queries.sql` (embedded) |
-| `pgx-ui` | `src/tree.rs`, `src/detail.rs` |
-| `pgx` | tree state/actions in `src/app.rs`, `src/action.rs` |
+| `pgx-db` | `src/catalog.rs` |
+| `pgx-ui` | `src/tree.rs` |
+| `pgx` | tree state/actions in `src/action.rs`, `src/event.rs`, `src/main.rs` |
 
 ## Acceptance criteria
 
@@ -62,9 +62,9 @@ is reused by M6 and M7, so keep it in `pgx-db`.
 
 - [ ] 5k-table fixture loads and filters without visible lag.
 - [ ] Detail view matches `\d+` semantically.
-- [ ] `s` inserts a valid statement at the cursor.
-- [ ] Catalog layer is reusable by M6/M7.
-- [ ] Deferred schema features in `docs/BACKLOG.md`.
+- [x] `s` inserts a valid statement at the cursor.
+- [x] Catalog layer is reusable by M6/M7.
+- [x] Deferred schema features in `docs/BACKLOG.md`.
 
 ## Prompt
 

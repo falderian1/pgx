@@ -18,14 +18,8 @@ use pgx_db::{
     config::ConnectionConfig,
     exec::{DbConnection, DbEvent},
 };
-use pgx_ui::{command, editor, layout::compute, results, status, theme::Theme, which_key};
-use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
-    layout::Rect,
-    style::Style,
-    widgets::{Block, Borders},
-};
+use pgx_ui::{command, editor, layout::compute, results, status, theme::Theme, tree, which_key};
+use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect};
 use signal_hook::{consts::SIGTERM, iterator::Signals};
 use std::{
     env, io,
@@ -84,6 +78,8 @@ async fn main() -> Result<()> {
     state.layout.editor_height = config.editor_height;
     if db.is_none() {
         state.status_message = "connection failed — :connect <url>".into();
+    } else {
+        state.pending_tree_refresh = true;
     }
     let theme = Theme::builtin(&config.theme);
 
@@ -180,6 +176,95 @@ async fn main() -> Result<()> {
             }
         }
 
+        if state.pending_tree_refresh {
+            state.pending_tree_refresh = false;
+            if let Some(connection) = db.as_ref() {
+                let connection = connection.clone();
+                let sender = tx.clone();
+                tokio::spawn(async move {
+                    match connection.list_schemas().await {
+                        Ok(nodes) => {
+                            let _ = sender.send(DbEvent::CatalogSchemas(nodes));
+                        }
+                        Err(error) => {
+                            let _ = sender.send(DbEvent::Error {
+                                message: error.message(),
+                                position: error.position(),
+                                buffer_start: 0,
+                            });
+                        }
+                    }
+                });
+            } else {
+                state.status_message = "not connected".into();
+                state.dirty = true;
+            }
+        }
+
+        if let Some(parent_id) = state.pending_tree_detail.take() {
+            if let Some(node) = state.tree_nodes.get(&parent_id).cloned() {
+                if let Some(connection) = db.as_ref() {
+                    let connection = connection.clone();
+                    let sender = tx.clone();
+                    tokio::spawn(async move {
+                        match connection.detail(&node).await {
+                            Ok(text) => {
+                                let _ = sender.send(DbEvent::CatalogDetail {
+                                    id: node.id.clone(),
+                                    text,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = sender.send(DbEvent::Error {
+                                    message: error.message(),
+                                    position: error.position(),
+                                    buffer_start: 0,
+                                });
+                            }
+                        }
+                    });
+                } else {
+                    state.status_message = "not connected".into();
+                    state.dirty = true;
+                }
+            } else {
+                state.status_message = "unknown node".into();
+                state.dirty = true;
+            }
+        }
+
+        if let Some(parent_id) = state.pending_tree_children.take() {
+            if let Some(node) = state.tree_nodes.get(&parent_id).cloned() {
+                if let Some(connection) = db.as_ref() {
+                    let connection = connection.clone();
+                    let sender = tx.clone();
+                    tokio::spawn(async move {
+                        match connection.list_children(&node).await {
+                            Ok(nodes) => {
+                                let _ = sender.send(DbEvent::CatalogChildren {
+                                    parent_id: node.id.clone(),
+                                    nodes,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = sender.send(DbEvent::Error {
+                                    message: error.message(),
+                                    position: error.position(),
+                                    buffer_start: 0,
+                                });
+                            }
+                        }
+                    });
+                } else {
+                    state.status_message = "not connected".into();
+                    state.dirty = true;
+                }
+            } else {
+                state.status_message = "unknown node".into();
+                state.dirty = true;
+            }
+        }
+
         if let Some(request) = state.pending_run.take() {
             if let Some(connection) = db.as_ref() {
                 let connection = connection.clone();
@@ -236,12 +321,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         results::render_inspector(frame, popup, set, &state.grid, theme);
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title("schema")
-        .border_style(Style::new().fg(theme.muted()))
-        .style(Style::new().fg(theme.foreground()));
-    frame.render_widget(block, rects.tree);
+    tree::render(frame, rects.tree, &state.tree, theme);
 
     let mode = if state.mode == action::Mode::Command {
         state.mode.label()

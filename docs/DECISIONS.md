@@ -64,6 +64,13 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-04 — virtualization — only visible rows render; numeric column detection is computed once per frame, not per row — keeps 100k-row scrolling within budget.
 - 2026-12-04 — tags — `simple_query` exposes row counts, not command tag text; grid header uses synthesized tag — revisit with typed protocol if needed.
 
+## M5 — schema browser
+
+- 2026-12-05 — dep — `nucleo-matcher` for the tree filter — locked by the plan; same matcher as Helix.
+- 2026-12-05 — catalog — SQL lives inline in `pgx-db::catalog` with a `quote` helper instead of an embedded `.sql` file or a query builder — the simple-query path has no parameter binding; one file keeps queries and parsers together.
+- 2026-12-05 — cache — tree loads on connect and on manual `r`; children load lazily on first expand and stay for the session — no DDL invalidation in M5.
+- 2026-12-05 — detail — `\d+`-style text is assembled from four catalog queries and rendered in the results pane as single-column rows — reuses the existing pane, no new widget.
+
 ## Open
 
 - Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).

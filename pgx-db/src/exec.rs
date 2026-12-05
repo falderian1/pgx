@@ -1,4 +1,5 @@
 use crate::{
+    catalog::CatalogNode,
     config::{ConnectionConfig, SslMode},
     error::DbError,
     result::ResultSet,
@@ -45,6 +46,15 @@ pub enum DbEvent {
     },
     Cancelled,
     Disconnected,
+    CatalogSchemas(Vec<CatalogNode>),
+    CatalogChildren {
+        parent_id: String,
+        nodes: Vec<CatalogNode>,
+    },
+    CatalogDetail {
+        id: String,
+        text: String,
+    },
 }
 
 pub type DbEventSender = UnboundedSender<DbEvent>;

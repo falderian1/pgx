@@ -1,4 +1,4 @@
-use pgx_db::{exec::DbEvent, grid, result::ResultSet, splitter};
+use pgx_db::{catalog::CatalogNode, exec::DbEvent, grid, result::ResultSet, splitter};
 use pgx_edit::{
     command::{self, AwaitChar, Command},
     editor::EditorState,
@@ -8,6 +8,8 @@ use pgx_edit::{
 };
 use pgx_ui::layout::{LayoutState, Pane};
 use pgx_ui::results::GridState;
+use pgx_ui::tree::{TreeNode, TreeState};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -67,6 +69,19 @@ pub enum Action {
     GridCopyCell,
     GridCopyRow,
     GridInspect(bool),
+    TreeMove { down: bool },
+    TreeGoto { end: bool },
+    TreePrefix,
+    TreePointer { index: usize },
+    TreeToggle,
+    TreeFilterStart,
+    TreeFilterChar(char),
+    TreeFilterBackspace,
+    TreeFilterSubmit,
+    TreeFilterCancel,
+    TreeRefresh,
+    TreeInsertSelect,
+    TreeDetail,
     Redraw,
     Tick,
     ForcePanic,
@@ -99,6 +114,13 @@ pub struct AppState {
     pub error_caret: Option<usize>,
     pub pending_run: Option<RunRequest>,
     pub pending_connect: Option<String>,
+    pub tree: TreeState,
+    pub tree_filtering: bool,
+    pub tree_prefix: bool,
+    pub tree_nodes: HashMap<String, CatalogNode>,
+    pub pending_tree_refresh: bool,
+    pub pending_tree_detail: Option<String>,
+    pub pending_tree_children: Option<String>,
     pub dirty: bool,
     pub quit: bool,
 }
@@ -130,6 +152,13 @@ impl Default for AppState {
             error_caret: None,
             pending_run: None,
             pending_connect: None,
+            tree: TreeState::default(),
+            tree_filtering: false,
+            tree_prefix: false,
+            tree_nodes: HashMap::new(),
+            pending_tree_refresh: false,
+            pending_tree_detail: None,
+            pending_tree_children: None,
             dirty: true,
             quit: false,
         }
@@ -310,6 +339,128 @@ impl AppState {
                 self.grid.inspecting = open;
                 self.dirty = true;
             }
+            Action::TreeMove { down } => {
+                if down {
+                    self.tree.move_down();
+                } else {
+                    self.tree.move_up();
+                }
+                self.tree.clamp(20);
+                self.dirty = true;
+            }
+            Action::TreeGoto { end } => {
+                let rows = self.tree.visible();
+                if let Some((id, _)) = if end { rows.last() } else { rows.first() } {
+                    self.tree.selected = id.clone();
+                    self.tree.clamp(20);
+                    self.dirty = true;
+                }
+                self.tree_prefix = false;
+            }
+            Action::TreePrefix => {
+                self.tree_prefix = !self.tree_prefix;
+                self.dirty = true;
+            }
+            Action::TreePointer { index } => {
+                let rows = self.tree.visible();
+                if let Some((id, _)) = rows.get(index) {
+                    self.tree.selected = id.clone();
+                    let id = id.clone();
+                    if let Some(node) = self.tree.find_mut(&id)
+                        && !node.leaf
+                    {
+                        node.expanded = !node.expanded;
+                        if node.expanded && node.children.is_empty() && self.connected {
+                            self.pending_tree_children = Some(id);
+                            self.status_message = "loading...".into();
+                        }
+                    }
+                    self.tree.clamp(20);
+                    self.dirty = true;
+                }
+            }
+            Action::TreeToggle => {
+                let id = self.tree.selected.clone();
+                if let Some(node) = self.tree.find_mut(&id) {
+                    let will_expand = !node.expanded;
+                    node.expanded = will_expand;
+                    let needs_load = will_expand && node.children.is_empty() && !node.leaf;
+                    if needs_load && self.connected {
+                        self.pending_tree_children = Some(id.clone());
+                        self.status_message = "loading...".into();
+                    }
+                }
+                self.tree.clamp(20);
+                self.dirty = true;
+            }
+            Action::TreeFilterStart => {
+                self.tree_filtering = true;
+                self.tree.filter.clear();
+                self.dirty = true;
+            }
+            Action::TreeFilterChar(ch) => {
+                if self.tree_filtering {
+                    self.tree.filter.push(ch);
+                    self.tree.selected = self
+                        .tree
+                        .visible()
+                        .first()
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_default();
+                    self.tree.top = 0;
+                    self.dirty = true;
+                }
+            }
+            Action::TreeFilterBackspace => {
+                if self.tree_filtering {
+                    self.tree.filter.pop();
+                    self.tree.selected = self
+                        .tree
+                        .visible()
+                        .first()
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_default();
+                    self.tree.top = 0;
+                    self.dirty = true;
+                }
+            }
+            Action::TreeFilterSubmit => {
+                self.tree_filtering = false;
+                self.dirty = true;
+            }
+            Action::TreeFilterCancel => {
+                self.tree_filtering = false;
+                self.tree.filter.clear();
+                self.tree.selected = self
+                    .tree
+                    .visible()
+                    .first()
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_default();
+                self.tree.top = 0;
+                self.dirty = true;
+            }
+            Action::TreeRefresh => {
+                if self.connected {
+                    self.pending_tree_refresh = true;
+                    self.status_message = "refreshing schema".into();
+                    self.dirty = true;
+                }
+            }
+            Action::TreeInsertSelect => {
+                if let Some(sql) = self.tree.insert_select_sql(&self.tree.selected) {
+                    command::apply(&mut self.editor, Command::InsertText(sql));
+                    self.status_message = "SELECT inserted".into();
+                    self.dirty = true;
+                }
+            }
+            Action::TreeDetail => {
+                if self.connected && !self.tree.selected.is_empty() {
+                    self.pending_tree_detail = Some(self.tree.selected.clone());
+                    self.status_message = "loading detail".into();
+                    self.dirty = true;
+                }
+            }
             Action::SpacePrefix => {
                 self.space_prefix = !self.space_prefix;
                 self.dirty = true;
@@ -423,6 +574,7 @@ impl AppState {
                 self.connection_lost = false;
                 self.connection_label = label;
                 self.status_message = "connected".into();
+                self.pending_tree_refresh = true;
             }
             DbEvent::Results { sets, elapsed, txn } => {
                 self.results = sets;
@@ -451,9 +603,70 @@ impl AppState {
                 self.connection_lost = true;
                 self.status_message = "connection lost — Enter to reconnect".into();
             }
+            DbEvent::CatalogSchemas(nodes) => {
+                self.set_tree_roots(nodes);
+                self.status_message = "schema loaded".into();
+            }
+            DbEvent::CatalogChildren { parent_id, nodes } => {
+                self.apply_tree_children(&parent_id, nodes);
+                self.status_message = "schema expanded".into();
+            }
+            DbEvent::CatalogDetail { id: _, text } => {
+                let mut set = ResultSet::new("detail".into(), std::time::Duration::from_millis(0));
+                set.columns = vec!["detail".into()];
+                for line in text.lines() {
+                    set.rows.push(vec![Some(line.to_owned())]);
+                }
+                if set.rows.is_empty() {
+                    set.rows.push(vec![Some("(empty)".into())]);
+                }
+                self.results = vec![set];
+                self.grid.ensure_widths(1);
+                self.grid.row = 0;
+                self.grid.col = 0;
+                self.grid.top = 0;
+                self.status_message = "detail loaded".into();
+            }
         }
         self.running = false;
         self.dirty = true;
+    }
+
+    fn set_tree_roots(&mut self, nodes: Vec<CatalogNode>) {
+        self.tree_nodes.clear();
+        let mut roots = Vec::new();
+        for node in nodes {
+            roots.push(Self::catalog_to_tree(&node));
+            self.tree_nodes.insert(node.id.clone(), node);
+        }
+        self.tree.set_roots(roots);
+        if let Some(first) = self.tree.visible().first() {
+            self.tree.selected = first.0.clone();
+        }
+        self.tree.top = 0;
+    }
+
+    fn apply_tree_children(&mut self, parent_id: &str, nodes: Vec<CatalogNode>) {
+        let mut children = Vec::new();
+        for node in nodes {
+            children.push(Self::catalog_to_tree(&node));
+            self.tree_nodes.insert(node.id.clone(), node);
+        }
+        if let Some(parent) = self.tree.find_mut(parent_id) {
+            parent.children = children;
+            parent.expanded = true;
+        }
+        self.tree.clamp(20);
+    }
+
+    fn catalog_to_tree(node: &CatalogNode) -> TreeNode {
+        TreeNode {
+            id: node.id.clone(),
+            label: node.label.clone(),
+            leaf: !node.has_children,
+            expanded: false,
+            children: Vec::new(),
+        }
     }
 
     fn editor_key(&mut self, key: Key) {

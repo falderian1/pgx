@@ -6,6 +6,7 @@ pub mod layout;
 pub mod results;
 pub mod status;
 pub mod theme;
+pub mod tree;
 pub mod which_key;
 
 #[cfg(test)]

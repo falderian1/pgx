@@ -1,5 +1,6 @@
 //! Connection handling, execution, cancellation, and result model for pgx.
 
+pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod exec;

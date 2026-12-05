@@ -58,6 +58,16 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         };
     }
 
+    if state.tree_filtering {
+        return match key.code {
+            KeyCode::Enter => vec![Action::TreeFilterSubmit],
+            KeyCode::Esc => vec![Action::TreeFilterCancel],
+            KeyCode::Backspace => vec![Action::TreeFilterBackspace],
+            KeyCode::Char(ch) => vec![Action::TreeFilterChar(ch)],
+            _ => vec![Action::Tick],
+        };
+    }
+
     if state.focus == Pane::Results {
         if state.grid_prefix {
             return match key.code {
@@ -85,6 +95,34 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             _ => None,
         };
         if let Some(action) = grid_action {
+            return vec![action];
+        }
+    }
+
+    if state.focus == Pane::Tree {
+        if state.tree_prefix {
+            return match key.code {
+                KeyCode::Char('g') => vec![Action::TreeGoto { end: false }],
+                _ => vec![Action::TreePrefix],
+            };
+        }
+        let tree_action = match key.code {
+            KeyCode::Char('j') => Some(Action::TreeMove { down: true }),
+            KeyCode::Char('k') => Some(Action::TreeMove { down: false }),
+            KeyCode::Char('g') => Some(Action::TreePrefix),
+            KeyCode::Char('G') => Some(Action::TreeGoto { end: true }),
+            KeyCode::Char('l') | KeyCode::Char('h') | KeyCode::Char('x') => {
+                Some(Action::TreeToggle)
+            }
+            KeyCode::Enter => Some(Action::TreeDetail),
+            KeyCode::Char('/') => Some(Action::TreeFilterStart),
+            KeyCode::Char('r') => Some(Action::TreeRefresh),
+            KeyCode::Char('s') => Some(Action::TreeInsertSelect),
+            KeyCode::Char('d') => Some(Action::TreeDetail),
+            KeyCode::Esc => Some(Action::TreeFilterCancel),
+            _ => None,
+        };
+        if let Some(action) = tree_action {
             return vec![action];
         }
     }
@@ -194,6 +232,11 @@ fn mouse_actions(
                 } else {
                     vec![Action::Tick]
                 }
+            } else if in_rect(rects.tree, mouse.column, mouse.row)
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            {
+                let index = (mouse.row.saturating_sub(rects.tree.y + 1)) as usize + state.tree.top;
+                vec![Action::Focus(Pane::Tree), Action::TreePointer { index }]
             } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 pane_at(rects, mouse.column, mouse.row)
                     .map(Action::Focus)
@@ -214,6 +257,12 @@ fn mouse_actions(
         }
         MouseEventKind::ScrollDown if in_rect(rects.results, mouse.column, mouse.row) => {
             vec![Action::GridMove { drow: 1, dcol: 0 }]
+        }
+        MouseEventKind::ScrollUp if in_rect(rects.tree, mouse.column, mouse.row) => {
+            vec![Action::TreeMove { down: false }]
+        }
+        MouseEventKind::ScrollDown if in_rect(rects.tree, mouse.column, mouse.row) => {
+            vec![Action::TreeMove { down: true }]
         }
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => vec![Action::Redraw],
         _ => vec![Action::Tick],
@@ -292,6 +341,36 @@ mod tests {
             (100, 40),
         );
         assert!(matches!(actions[0], Action::ForcePanic));
+    }
+
+    #[test]
+    fn tree_gg_goes_top_and_enter_opens_detail() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::Focus(pgx_ui::layout::Pane::Tree));
+        let actions = from_event(
+            key(KeyCode::Char('g'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::TreePrefix));
+        state.reduce(Action::TreePrefix);
+        let actions = from_event(
+            key(KeyCode::Char('g'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::TreeGoto { end: false }));
+        state.reduce(actions[0].clone());
+        let actions = from_event(
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::TreeDetail));
     }
 
     #[test]
