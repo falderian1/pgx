@@ -64,11 +64,11 @@ fuzzy picker, and add pinned snippets plus multiple editor buffers.
 
 ## Definition of done
 
-- [ ] History survives a restart.
-- [ ] 100k-entry filter measured and interactive.
-- [ ] No password or secret in the history file.
-- [ ] Snippets load from `snippets.toml`.
-- [ ] Tabs create, switch, and close without losing buffers.
+- [x] History survives a restart. (`pgx-db/tests/history_live.rs` simulates first-process/restart; live check: two `pgx -c` runs append to one JSONL file, masked.)
+- [x] 100k-entry filter measured and interactive. (`picker::tests::hundred_thousand_filter_is_fast`: load < 500 ms, 7-keystroke filter < 500 ms in debug; substring pre-filter + capped fuzzy refinement.)
+- [x] No password or secret in the history file. (`mask_secrets` covers URL passwords and `PASSWORD`/`IDENTIFIED BY` clauses; `masked_sql_never_reaches_disk` proves it.)
+- [x] Snippets load from `snippets.toml`. (`pgx-db::snippets`, `$XDG_CONFIG_HOME/pgx/snippets.toml`.)
+- [x] Tabs create, switch, and close without losing buffers. (`pgx-ui::tabs`; `<space>n` create, `<space>1-9` switch, `<space>w` close; editor text and cursor sync per tab.)
 
 ## Prompt
 

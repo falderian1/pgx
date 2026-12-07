@@ -153,8 +153,12 @@ thread_local! {
 fn fuzzy_match(label: &str, needle: &str) -> bool {
     let mut haystack = Vec::new();
     let mut pattern = Vec::new();
-    let haystack = Utf32Str::new(label, &mut haystack);
-    let pattern = Utf32Str::new(needle, &mut pattern);
+    // Lowercase both sides: nucleo 0.3.1 asserts on mixed-case ASCII
+    // needles, and the filter is documented as case-insensitive.
+    let label_lower = label.to_lowercase();
+    let needle_lower = needle.to_lowercase();
+    let haystack = Utf32Str::new(&label_lower, &mut haystack);
+    let pattern = Utf32Str::new(&needle_lower, &mut pattern);
     MATCHER.with(|matcher| {
         matcher
             .borrow_mut()
@@ -189,11 +193,16 @@ fn find_mut_node<'a>(node: &'a mut TreeNode, id: &str) -> Option<&'a mut TreeNod
     None
 }
 
-pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Theme) {
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Theme, focused: bool) {
+    let border = if focused {
+        theme.accent()
+    } else {
+        theme.border()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .title("schema")
-        .border_style(Style::new().fg(theme.border()))
+        .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()));
     frame.render_widget(block, area);
     let inner = inner_area(area);
@@ -318,7 +327,7 @@ mod tests {
     fn empty_snapshot() {
         let state = TreeState::default();
         let rendered = render_to_string(40, 8, |frame| {
-            render(frame, frame.area(), &state, &Theme::default());
+            render(frame, frame.area(), &state, &Theme::default(), false);
         });
         insta::assert_snapshot!(rendered);
     }
@@ -329,7 +338,7 @@ mod tests {
         state.set_roots(sample());
         state.selected = "public.users.email".into();
         let rendered = render_to_string(40, 10, |frame| {
-            render(frame, frame.area(), &state, &Theme::default());
+            render(frame, frame.area(), &state, &Theme::default(), false);
         });
         insta::assert_snapshot!(rendered);
     }
@@ -341,7 +350,7 @@ mod tests {
         state.filter = "sessions".into();
         state.selected = "auth.sessions".into();
         let rendered = render_to_string(40, 10, |frame| {
-            render(frame, frame.area(), &state, &Theme::default());
+            render(frame, frame.area(), &state, &Theme::default(), false);
         });
         insta::assert_snapshot!(rendered);
     }
@@ -456,7 +465,7 @@ mod tests {
 
         let started = Instant::now();
         let rendered = render_to_string(80, 24, |frame| {
-            render(frame, frame.area(), &state, &Theme::default());
+            render(frame, frame.area(), &state, &Theme::default(), false);
         });
         let elapsed = started.elapsed();
         assert!(rendered.lines().count() <= 25);

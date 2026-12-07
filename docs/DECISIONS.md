@@ -79,6 +79,56 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-05 — expanded output — `\x` returns an `Outcome::Expanded` signal and the grid flag lives in UI state, applied via `DbEvent::SetExpanded` — keeps `pgx-db` free of UI state.
 - 2026-12-05 — deferral — `\c`, `\g`, `\gx` go to the backlog — `\c` needs reconnect plumbing and `\g`/`\gx` need a query-buffer model the editor does not have yet.
 
+## M6 — psql compatibility, Tier 1
+
+- 2026-12-05 — meta commands — `\`-line parsing, variables, and Tier 1 commands live in `pgx-db::meta` (parse/vars/commands); the binary stays a thin dispatcher — keeps pure logic testable and the UI non-blocking, per the locked architecture.
+- 2026-12-05 — `\d` detail — reuses the existing M5 `catalog::detail_by_name` text instead of new SQL; one detail implementation serves tree, `\d`, and `\d+`.
+- 2026-12-05 — unknown commands — fail with `unsupported command \x` and a pointer to `\?`; no fuzzy suggestions in M6 — R15 wants a clear message, suggestions can come later.
+- 2026-12-05 — listing visibility — `\dt`-family uses `pg_table_is_visible` plus explicit `pg_catalog`/`information_schema` exclusion, and a `*` name pattern, matching psql semantics (the argument is a pattern, not a schema).
+- 2026-12-05 — `:var` — interpolates in SQL lines and backslash lines alike, outside single quotes; unknown vars stay literal — matches psql and keeps `::` casts safe.
+- 2026-12-05 — error text — `DbError::message` unwraps `tokio_postgres::Error` to the server's DB error text; the default Display is just "db error" and useless to users.
+- 2026-12-05 — CLI — `-c`/`-f` run through the same meta pipeline as the TUI and exit non-zero on any failure; `--read-only` is rejected until M10 rather than silently ignored.
+- 2026-12-05 — Tier 2 deferred — `\copy`, `\o`, `\i`, `\watch`, `\pset`, `\e` stay out, as specified for M9.
+
+## M7 — autocomplete
+
+- 2026-12-05 — trigger — completion opens on typing in insert mode and `Ctrl-x`; `Tab`/`Enter` accept, `Esc`/other keys close — matches the master plan's "triggered on typing and Ctrl-x" without a debounce timer in v1.
+- 2026-12-05 — context — `pgx-edit::context` classifies the text before the cursor into General / Relation (after FROM/JOIN) / SchemaQualified (trailing dot); aliases come from a FROM/JOIN scan. No parser, per R15.
+- 2026-12-05 — snapshot — `CatalogSnapshot` in `pgx-db` indexes loaded `CatalogNode`s by schema and relation; rebuilt in the reducer when tree nodes arrive. Ranking is pure in-memory work, off the DB path (R4).
+- 2026-12-05 — ranking — nucleo fuzzy scores with a `catch_unwind` guard: nucleo 0.3.1 asserts on some valid mixed-case inputs (reproduced with `SERIALIZABLE` + `seLe`); a failed candidate drops out rather than crashing the popup.
+- 2026-12-05 — alias resolution — `alias.` completes columns of the alias's relation when the alias appears in a FROM/JOIN of the same statement; otherwise `schema.` completes that schema's relations.
+- 2026-12-05 — keywords — 457-entry v1 keyword list in `pgx-db::completion::KEYWORDS`; not exhaustive, enough for common SQL.
+
+## M8 — history and snippets
+
+- 2026-12-05 — history file — `$XDG_DATA_HOME/pgx/history.jsonl`, append-only, capped at 100k in-memory entries; dedupe by (sql, connection) replaces in place on load and record — JSONL keeps the file appendable and greppable; SQLite stays out per the plan.
+- 2026-12-05 — masking — `mask_secrets` covers `postgres://user:pass@` URLs and `PASSWORD '…'` / `IDENTIFIED BY '…'` clauses; applied before every record and append. SQL itself is assumed operator-clean; over-masking would corrupt recorded statements.
+- 2026-12-05 — picker — substring pre-filter over all items, then nucleo fuzzy refinement capped at 512 candidates: 100k entries filter interactively in debug builds; uncapped fuzzy over 11k matches took 1.9 s.
+- 2026-12-05 — tabs — buffers live in `pgx-ui::tabs` with per-tab text and cursor; the binary syncs the editor on switch/create/close. Names are `buffer N`; no file-backed buffers in v1.
+- 2026-12-05 — keys — `<space>h` history picker, `<space>s` snippets picker, `<space>n` new tab, `<space>w` close tab, `<space>1-9` switch; picker captures all keys while open.
+- 2026-12-05 — CLI records too — `-c`/`-f` runs append to the same history file, so one-shot use builds the picker's dataset.
+
+## M9 — export, pager, psql tier 2
+
+- 2026-12-05 — CSV dialect — RFC 4180: quote fields containing the separator, quote, CR or LF; double internal quotes; LF line endings. NULL is empty in text formats, `null` in JSON.
+- 2026-12-05 — streaming — `COPY (query) TO STDOUT` via `tokio_postgres::copy_out` streamed through a `BufWriter` to disk; measured 8 KB RSS growth over a 5M-row export. Client-side `\copy` feeds `copy_in` in 64 KB chunks.
+- 2026-12-05 — deps — `bytes` and `futures-util` added to `pgx-db`: both are tokio-postgres' own copy-API surface (`CopyOutStream`/`CopyInSink` are `!Unpin`, need `StreamExt`/`SinkExt`); no new functionality beyond the locked COPY decision.
+- 2026-12-05 — pager — full text held in memory, line count cached on open; scrolling walks only the visible window. 10 MB opens and scrolls within budget. Search highlights matches, `n`/`N` jump.
+- 2026-12-05 — clipboard — arboard for local sessions; when it fails (typical over SSH) an OSC 52 base64 escape goes to stdout instead. Unsupported terminals ignore it.
+- 2026-12-05 — tier 2 honesty — `\i`, `\o`, `\copy` fully implemented (CLI and TUI); `\watch N` repeats the last SQL line in the batch (no query-history model yet); `\e` and `\pset` rendering report backlog status instead of faking it.
+- 2026-12-05 — export keys — grid `E` and `<space>e` export the current result set as CSV next to the working directory; `<space>p` / grid `P` open the pager.
+
+## M10 — polish and release
+
+- 2026-12-05 — guards — `pgx/src/guard.rs`: light keyword scan (strings, quoted idents, comments skipped) flags UPDATE/DELETE without WHERE, DROP, TRUNCATE; first run prompts (status line), second Alt-Enter runs. Read-only mode rejects writes client-side and sets `default_transaction_read_only` server-side.
+- 2026-12-05 — theme importer — no: built-in themes only, per the locked §11 decision.
+- 2026-12-05 — run keys — stay `Alt-Enter` / `<space>r`, per the locked §11 decision.
+- 2026-12-05 — EXPLAIN viewer — line-scan builder over EXPLAIN text (indent depth, `actual time` end value); slowest node highlighted; renders full-screen when the result is a single-column plan.
+- 2026-12-05 — toasts — one-line transient messages, 180-frame lifetime; LISTEN/NOTIFY uses a dedicated connection driven by `poll_message` (simple_query cannot deliver async messages).
+- 2026-12-05 — help — generated from `keymap.all_bindings()` plus hardcoded app bindings; `?` opens, Esc/q closes.
+- 2026-12-05 — release — glibc tarballs for x86_64 + aarch64 via `release.yml` on `v*` tags; PKGBUILD installs binary, man page, and all three completions; musl and `.deb` stay out per the locked platform decision.
+- 2026-12-05 — AUR name — `pgx`, maintainer placeholder; publish is a user action.
+
 ## Open
 
 - Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).

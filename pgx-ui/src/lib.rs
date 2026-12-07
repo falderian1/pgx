@@ -1,11 +1,19 @@
 //! ratatui widgets for pgx.
 
 pub mod command;
+pub mod completion;
+pub mod context_menu;
 pub mod editor;
+pub mod explain;
+pub mod help;
 pub mod layout;
+pub mod pager;
+pub mod picker;
 pub mod results;
 pub mod status;
+pub mod tabs;
 pub mod theme;
+pub mod toast;
 pub mod tree;
 pub mod which_key;
 

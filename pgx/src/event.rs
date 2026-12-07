@@ -68,7 +68,66 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         };
     }
 
-    if state.focus == Pane::Results {
+    // Modal overlays capture keys before pane-specific keymaps so Esc/q
+    // always reach them regardless of the focused pane.
+    if state.help_open {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => vec![Action::HelpClose],
+            _ => vec![],
+        };
+    }
+
+    if state.pager.open {
+        if state.pager.searching {
+            return match key.code {
+                KeyCode::Enter => vec![Action::PagerSearchSubmit],
+                KeyCode::Esc => {
+                    vec![Action::PagerSearchSubmit]
+                }
+                KeyCode::Backspace => vec![Action::PagerSearchBackspace],
+                KeyCode::Char(ch) => vec![Action::PagerSearchChar(ch)],
+                _ => vec![],
+            };
+        }
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => vec![Action::PagerClose],
+            KeyCode::Char('j') | KeyCode::Down => vec![Action::PagerScroll(1)],
+            KeyCode::Char('k') | KeyCode::Up => vec![Action::PagerScroll(-1)],
+            KeyCode::Char('d') => vec![Action::PagerScroll(10)],
+            KeyCode::Char('u') => vec![Action::PagerScroll(-10)],
+            KeyCode::Char('g') => vec![Action::PagerGoto(false)],
+            KeyCode::Char('G') => vec![Action::PagerGoto(true)],
+            KeyCode::Char('w') => vec![Action::PagerWrap],
+            KeyCode::Char('/') => vec![Action::PagerSearchStart],
+            KeyCode::Char('n') => vec![Action::PagerNextMatch(true)],
+            KeyCode::Char('N') => vec![Action::PagerNextMatch(false)],
+            _ => vec![],
+        };
+    }
+
+    if state.context.open {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => vec![Action::ContextClose],
+            KeyCode::Enter => vec![Action::ContextAccept],
+            KeyCode::Char('j') | KeyCode::Down => vec![Action::ContextMove(true)],
+            KeyCode::Char('k') | KeyCode::Up => vec![Action::ContextMove(false)],
+            _ => vec![Action::ContextClose],
+        };
+    }
+
+    if state.picker.open {
+        return match key.code {
+            KeyCode::Esc => vec![Action::PickerCancel],
+            KeyCode::Enter | KeyCode::Tab => vec![Action::PickerAccept],
+            KeyCode::Backspace => vec![Action::PickerBackspace],
+            KeyCode::Down => vec![Action::PickerMove(true)],
+            KeyCode::Up => vec![Action::PickerMove(false)],
+            KeyCode::Char(ch) => vec![Action::PickerChar(ch)],
+            _ => vec![],
+        };
+    }
+
+    if state.focus == Pane::Results && !state.space_prefix {
         if state.grid_prefix {
             return match key.code {
                 KeyCode::Char('g') => vec![Action::GridPrefix, Action::GridGoto(false)],
@@ -85,10 +144,14 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('0') => Some(Action::GridColumn(false)),
             KeyCode::Char('$') => Some(Action::GridColumn(true)),
             KeyCode::Char('s') => Some(Action::GridSort),
+            KeyCode::Char('n') => Some(Action::GridNextMatch(true)),
+            KeyCode::Char('N') => Some(Action::GridNextMatch(false)),
             KeyCode::Char('x') => Some(Action::GridToggleExpanded),
             KeyCode::Char('f') => Some(Action::GridToggleFreeze),
             KeyCode::Char('y') => Some(Action::GridCopyCell),
             KeyCode::Char('Y') => Some(Action::GridCopyRow),
+            KeyCode::Char('E') => Some(Action::GridExport(pgx_db::export::Format::Csv)),
+            KeyCode::Char('P') => Some(Action::PagerOpen),
             KeyCode::Enter => Some(Action::GridInspect(true)),
             KeyCode::Char('/') => Some(Action::GridSearchStart),
             KeyCode::Esc => Some(Action::GridCancel),
@@ -99,7 +162,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         }
     }
 
-    if state.focus == Pane::Tree {
+    if state.focus == Pane::Tree && !state.space_prefix {
         if state.tree_prefix {
             return match key.code {
                 KeyCode::Char('g') => vec![Action::TreeGoto { end: false }],
@@ -127,7 +190,9 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         }
     }
 
-    if key.code == KeyCode::Char(' ') {
+    let editing = state.editor.mode == pgx_edit::mode::Mode::Insert;
+    let normal_mode = state.editor.mode == pgx_edit::mode::Mode::Normal;
+    if key.code == KeyCode::Char(' ') && !editing {
         return vec![Action::SpacePrefix];
     }
     if state.space_prefix {
@@ -135,6 +200,22 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('r') => vec![Action::SpacePrefix, Action::Run(false)],
             KeyCode::Char('R') => vec![Action::SpacePrefix, Action::Run(true)],
             KeyCode::Char('t') => vec![Action::SpacePrefix, Action::Focus(Pane::Tree)],
+            KeyCode::Char('h') => vec![Action::SpacePrefix, Action::PickerOpenHistory],
+            KeyCode::Char('s') => vec![Action::SpacePrefix, Action::PickerOpenSnippets],
+            KeyCode::Char('n') => vec![Action::SpacePrefix, Action::TabCreate],
+            KeyCode::Char('w') => vec![Action::SpacePrefix, Action::TabClose],
+            KeyCode::Char('e') => vec![
+                Action::SpacePrefix,
+                Action::GridExport(pgx_db::export::Format::Csv),
+            ],
+            KeyCode::Char('c') => vec![Action::SpacePrefix, Action::ConnInfo],
+            KeyCode::Char('x') => vec![Action::SpacePrefix, Action::GridToggleExpanded],
+            KeyCode::Char('?') => vec![Action::SpacePrefix, Action::HelpOpen],
+            KeyCode::Char('p') => vec![Action::SpacePrefix, Action::PagerOpen],
+            KeyCode::Char(ch @ '1'..='9') => {
+                let index = ch as usize - '1' as usize;
+                vec![Action::SpacePrefix, Action::TabSwitch(index)]
+            }
             _ => vec![Action::SpacePrefix],
         };
     }
@@ -143,9 +224,16 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         KeyCode::F(12) => vec![Action::ForcePanic],
         KeyCode::Enter if state.connection_lost => vec![Action::Reconnect],
         KeyCode::Enter if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
-            vec![Action::Run(false)]
+            if state.pending_confirm.is_some() {
+                vec![Action::RunConfirmed]
+            } else {
+                vec![Action::Run(false)]
+            }
         }
-        KeyCode::Char('q') | KeyCode::Esc => vec![Action::Quit],
+        KeyCode::Char('?') if state.editor.mode != pgx_edit::mode::Mode::Insert => {
+            vec![Action::HelpOpen]
+        }
+        KeyCode::Char('q') | KeyCode::Esc if normal_mode => vec![Action::Quit],
         KeyCode::Char('c') if ctrl => {
             if state.running {
                 vec![Action::CancelQuery]
@@ -154,9 +242,10 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             }
         }
         KeyCode::Char(':') => vec![Action::SetMode(Mode::Command), Action::CommandClear],
-        _ => to_edit_key(key)
+        _ if state.focus == Pane::Editor => to_edit_key(key)
             .map(|mapped| vec![Action::EditorKey(mapped)])
             .unwrap_or_else(|| vec![Action::Tick]),
+        _ => vec![Action::Tick],
     }
 }
 
@@ -170,6 +259,7 @@ fn to_edit_key(key: KeyEvent) -> Option<EditKey> {
         KeyCode::Enter => EditKey::Enter,
         KeyCode::Tab => EditKey::Tab,
         KeyCode::Backspace => EditKey::Backspace,
+        KeyCode::Delete => EditKey::Delete,
         KeyCode::Esc => EditKey::Esc,
         KeyCode::Up => EditKey::Up,
         KeyCode::Down => EditKey::Down,
@@ -189,8 +279,31 @@ fn mouse_actions(
 ) -> Vec<Action> {
     let border_x = rects.tree.x + rects.tree.width;
     let border_y = rects.editor.y + rects.editor.height;
+    // Second click on the same cell within 400 ms counts as a double click.
+    let double = state.last_click.is_some_and(|(at, x, y)| {
+        at.elapsed() < std::time::Duration::from_millis(400) && x == mouse.column && y == mouse.row
+    });
 
     match mouse.kind {
+        MouseEventKind::Down(MouseButton::Right)
+            if in_rect(rects.results, mouse.column, mouse.row) =>
+        {
+            let mut actions = vec![
+                Action::Focus(Pane::Results),
+                Action::ContextOpen {
+                    x: mouse.column,
+                    y: mouse.row,
+                },
+            ];
+            if let Some((row, col)) =
+                state
+                    .grid
+                    .cell_at_point(rects.results, mouse.column, mouse.row)
+            {
+                actions.insert(1, Action::GridPointer { row, col });
+            }
+            actions
+        }
         MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
             if mouse.column.abs_diff(border_x) <= 1 && mouse.row < rects.status.y {
                 let width = f32::from(mouse.column) / f32::from(size.0.max(1));
@@ -212,10 +325,17 @@ fn mouse_actions(
                     mouse.row,
                     state.editor.scroll,
                 );
-                vec![Action::EditorPointer {
-                    index,
-                    extend: mouse.kind == MouseEventKind::Drag(MouseButton::Left),
-                }]
+                vec![
+                    Action::Focus(Pane::Editor),
+                    if double {
+                        Action::EditorSelectWord(index)
+                    } else {
+                        Action::EditorPointer {
+                            index,
+                            extend: mouse.kind == MouseEventKind::Drag(MouseButton::Left),
+                        }
+                    },
+                ]
             } else if in_rect(rects.results, mouse.column, mouse.row) {
                 if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
                     && let Some(col) =
@@ -223,15 +343,25 @@ fn mouse_actions(
                             .grid
                             .border_at_point(rects.results, mouse.column, mouse.row)
                 {
-                    vec![Action::GridResize { col, delta: 1 }]
+                    vec![
+                        Action::Focus(Pane::Results),
+                        Action::GridResize { col, delta: 1 },
+                    ]
                 } else if let Some((row, col)) =
                     state
                         .grid
                         .cell_at_point(rects.results, mouse.column, mouse.row)
                 {
-                    vec![Action::GridPointer { row, col }]
+                    let mut actions = vec![
+                        Action::Focus(Pane::Results),
+                        Action::GridPointer { row, col },
+                    ];
+                    if double {
+                        actions.push(Action::GridInspect(true));
+                    }
+                    actions
                 } else {
-                    vec![Action::Tick]
+                    vec![Action::Focus(Pane::Results)]
                 }
             } else if in_rect(rects.tree, mouse.column, mouse.row)
                 && mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -392,6 +522,143 @@ mod tests {
         assert!(matches!(
             actions[0],
             Action::Focus(pgx_ui::layout::Pane::Tree)
+        ));
+    }
+
+    #[test]
+    fn click_focuses_editor() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let state = AppState::default();
+        let actions = from_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: rects.editor.x + 2,
+                row: rects.editor.y + 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::Focus(pgx_ui::layout::Pane::Editor)
+        ));
+    }
+
+    #[test]
+    fn click_focuses_results() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let state = AppState::default();
+        let actions = from_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: rects.results.x + 2,
+                row: rects.results.y + 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::Focus(pgx_ui::layout::Pane::Results)
+        ));
+    }
+
+    #[test]
+    fn ctrl_enter_runs_like_alt_enter() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let state = AppState::default();
+        let actions = from_event(
+            key(KeyCode::Enter, KeyModifiers::CONTROL),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::Run(false)));
+    }
+
+    #[test]
+    fn right_click_opens_the_context_menu() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let state = AppState::default();
+        let actions = from_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Right),
+                column: rects.results.x + 4,
+                row: rects.results.y + 3,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::Focus(pgx_ui::layout::Pane::Results)
+        ));
+        assert!(matches!(actions[1], Action::GridPointer { .. }));
+        assert!(matches!(actions[2], Action::ContextOpen { .. }));
+    }
+
+    #[test]
+    fn second_click_within_window_selects_a_word() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let state = AppState {
+            last_click: Some((
+                std::time::Instant::now(),
+                rects.editor.x + 6,
+                rects.editor.y + 1,
+            )),
+            ..AppState::default()
+        };
+        let actions = from_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: rects.editor.x + 6,
+                row: rects.editor.y + 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[1], Action::EditorSelectWord(_)));
+    }
+
+    #[test]
+    fn context_menu_keys_move_and_accept() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::ContextOpen { x: 5, y: 5 });
+        assert!(matches!(
+            from_event(
+                key(KeyCode::Char('j'), KeyModifiers::NONE),
+                &state,
+                &rects,
+                (100, 40)
+            )[0],
+            Action::ContextMove(true)
+        ));
+        assert!(matches!(
+            from_event(
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                &state,
+                &rects,
+                (100, 40)
+            )[0],
+            Action::ContextAccept
+        ));
+        assert!(matches!(
+            from_event(
+                key(KeyCode::Esc, KeyModifiers::NONE),
+                &state,
+                &rects,
+                (100, 40)
+            )[0],
+            Action::ContextClose
         ));
     }
 }

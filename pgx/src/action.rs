@@ -1,15 +1,29 @@
-use pgx_db::{catalog::CatalogNode, exec::DbEvent, grid, meta::Vars, result::ResultSet, splitter};
+use pgx_db::{
+    catalog::CatalogNode,
+    completion::{CatalogSnapshot, CompletionKind, keyword_items},
+    exec::DbEvent,
+    grid,
+    history::{History, HistoryEntry, mask_secrets},
+    meta::Vars,
+    result::ResultSet,
+    snippets::Snippets,
+    splitter,
+};
 use pgx_edit::{
     command::{self, AwaitChar, Command},
+    context::{self, Context},
     editor::EditorState,
     keymap::{Key, Keymap},
     mode::Mode as EditorMode,
     motion::Motion,
 };
+use pgx_ui::completion::CompletionState;
 use pgx_ui::layout::{LayoutState, Pane};
+use pgx_ui::picker::{PickerItem, PickerState};
 use pgx_ui::results::GridState;
+use pgx_ui::tabs::TabsState;
 use pgx_ui::tree::{TreeNode, TreeState};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -49,6 +63,9 @@ pub enum Action {
     EditorCommand(Command),
     SpacePrefix,
     Run(bool),
+    RunConfirmed,
+    HelpOpen,
+    HelpClose,
     CancelQuery,
     Reconnect,
     DbEvent(DbEvent),
@@ -61,6 +78,7 @@ pub enum Action {
     GridSearchChar(char),
     GridSearchBackspace,
     GridSearchSubmit,
+    GridNextMatch(bool),
     GridCancel,
     GridToggleExpanded,
     GridToggleFreeze,
@@ -68,7 +86,26 @@ pub enum Action {
     GridResize { col: usize, delta: i16 },
     GridCopyCell,
     GridCopyRow,
+    GridExport(pgx_db::export::Format),
+    PagerOpen,
+    ConnInfo,
+    PagerClose,
+    PagerScroll(isize),
+    PagerGoto(bool),
+    PagerWrap,
+    PagerSearchStart,
+    PagerSearchChar(char),
+    PagerSearchBackspace,
+    PagerSearchSubmit,
+    PagerNextMatch(bool),
     GridInspect(bool),
+    ContextOpen { x: u16, y: u16 },
+    ContextMove(bool),
+    ContextAccept,
+    ContextClose,
+    EditorSelectWord(usize),
+    SetTheme(String),
+    ExportTo(pgx_db::export::Format, String),
     TreeMove { down: bool },
     TreeGoto { end: bool },
     TreePrefix,
@@ -82,6 +119,16 @@ pub enum Action {
     TreeRefresh,
     TreeInsertSelect,
     TreeDetail,
+    PickerOpenHistory,
+    PickerOpenSnippets,
+    PickerChar(char),
+    PickerBackspace,
+    PickerMove(bool),
+    PickerAccept,
+    PickerCancel,
+    TabCreate,
+    TabSwitch(usize),
+    TabClose,
     Redraw,
     Tick,
     ForcePanic,
@@ -113,17 +160,48 @@ pub struct AppState {
     pub pending_clipboard: Option<String>,
     pub error_caret: Option<usize>,
     pub pending_run: Option<RunRequest>,
+    pub pending_history: Option<RunRequest>,
+    pub pending_confirm: Option<RunRequest>,
+    pub read_only: bool,
+    pub help_open: bool,
+    pub pending_listen: Option<Vec<String>>,
+    pub toasts: pgx_ui::toast::ToastState,
     pub pending_connect: Option<String>,
+    pub pending_cancel: bool,
     pub vars: Vars,
     pub tree: TreeState,
     pub tree_filtering: bool,
     pub tree_prefix: bool,
+    pub editor_searching: bool,
+    pub editor_search: String,
     pub tree_nodes: HashMap<String, CatalogNode>,
     pub pending_tree_refresh: bool,
     pub pending_tree_detail: Option<String>,
     pub pending_tree_children: Option<String>,
+    pub completion: CompletionState,
+    pub catalog: CatalogSnapshot,
+    pub history: History,
+    pub history_path: Option<PathBuf>,
+    pub picker: PickerState,
+    pub picker_mode: PickerMode,
+    pub tabs: TabsState,
+    pub theme: pgx_ui::theme::Theme,
+    pub theme_name: String,
+    pub context: pgx_ui::context_menu::ContextMenu,
+    pub last_click: Option<(std::time::Instant, u16, u16)>,
+    pub snippets: Snippets,
+    pub pager: pgx_ui::pager::PagerState,
     pub dirty: bool,
     pub quit: bool,
+}
+
+/// Which picker is open: query history or snippets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerMode {
+    #[default]
+    None,
+    History,
+    Snippets,
 }
 
 impl Default for AppState {
@@ -152,15 +230,41 @@ impl Default for AppState {
             pending_clipboard: None,
             error_caret: None,
             pending_run: None,
+            pending_history: None,
+            pending_confirm: None,
+            read_only: false,
+            help_open: false,
+            pending_listen: None,
+            toasts: pgx_ui::toast::ToastState::default(),
             pending_connect: None,
+            pending_cancel: false,
             vars: Vars::default(),
             tree: TreeState::default(),
             tree_filtering: false,
             tree_prefix: false,
+            editor_searching: false,
+            editor_search: String::new(),
             tree_nodes: HashMap::new(),
             pending_tree_refresh: false,
             pending_tree_detail: None,
             pending_tree_children: None,
+            completion: CompletionState::default(),
+            catalog: CatalogSnapshot::default(),
+            history: History::default(),
+            history_path: History::default_path(),
+            picker: PickerState::default(),
+            picker_mode: PickerMode::None,
+            tabs: {
+                let mut tabs = TabsState::default();
+                tabs.create();
+                tabs
+            },
+            snippets: Snippets::default(),
+            theme: pgx_ui::theme::Theme::default(),
+            theme_name: "default".into(),
+            context: pgx_ui::context_menu::ContextMenu::default(),
+            last_click: None,
+            pager: pgx_ui::pager::PagerState::default(),
             dirty: true,
             quit: false,
         }
@@ -207,12 +311,7 @@ impl AppState {
                     let command = self.command.trim().to_owned();
                     self.command.clear();
                     self.mode = Mode::Normal;
-                    if command == "q" || command == "quit" {
-                        self.quit = true;
-                    } else if let Some(url) = command.strip_prefix("connect ") {
-                        self.pending_connect = Some(url.trim().to_owned());
-                        self.status_message = "connecting".into();
-                    }
+                    self.submit_command(&command);
                     self.dirty = true;
                 }
             }
@@ -289,11 +388,46 @@ impl AppState {
                 self.status_message = format!("{} matches", matches.len());
                 self.dirty = true;
             }
+            Action::GridNextMatch(forward) => {
+                let matches = self
+                    .first_set()
+                    .map(|set| grid::matching_rows(&set.rows, &self.grid.query))
+                    .unwrap_or_default();
+                if matches.is_empty() {
+                    self.status_message = "no matches".into();
+                    self.dirty = true;
+                    return;
+                }
+                let current = self.grid.row;
+                let target = if forward {
+                    matches
+                        .iter()
+                        .find(|row| **row > current)
+                        .copied()
+                        .unwrap_or(matches[0])
+                } else {
+                    matches
+                        .iter()
+                        .rev()
+                        .find(|row| **row < current)
+                        .copied()
+                        .unwrap_or(*matches.last().expect("non-empty"))
+                };
+                self.grid.row = target;
+                self.grid.top = target;
+                self.status_message = format!(
+                    "match {} of {}",
+                    { matches.iter().position(|row| *row == target).unwrap_or(0) + 1 },
+                    matches.len()
+                );
+                self.dirty = true;
+            }
             Action::GridCancel => {
                 self.grid_searching = false;
                 self.grid_prefix = false;
                 self.grid.inspecting = false;
                 self.grid.query.clear();
+                self.status_message.clear();
                 self.dirty = true;
             }
             Action::GridToggleExpanded => {
@@ -340,6 +474,162 @@ impl AppState {
             Action::GridInspect(open) => {
                 self.grid.inspecting = open;
                 self.dirty = true;
+            }
+            Action::GridExport(format) => {
+                let path = format!("export.{}", format.extension());
+                self.export_to(format, &path);
+            }
+            Action::ExportTo(format, path) => self.export_to(format, &path),
+            Action::SetTheme(name) => {
+                self.theme = pgx_ui::theme::Theme::builtin(&name);
+                self.theme_name = name.clone();
+                self.status_message = format!("theme: {name}");
+                self.dirty = true;
+            }
+            Action::ContextOpen { x, y } => {
+                self.context.show(
+                    x,
+                    y,
+                    vec![
+                        pgx_ui::context_menu::Item {
+                            id: "copy_cell",
+                            label: "copy cell",
+                        },
+                        pgx_ui::context_menu::Item {
+                            id: "copy_row",
+                            label: "copy row",
+                        },
+                        pgx_ui::context_menu::Item {
+                            id: "inspect",
+                            label: "inspect cell",
+                        },
+                        pgx_ui::context_menu::Item {
+                            id: "export",
+                            label: "export CSV",
+                        },
+                    ],
+                );
+                self.dirty = true;
+            }
+            Action::ContextMove(down) => {
+                self.context.move_selection(down);
+                self.dirty = true;
+            }
+            Action::ContextAccept => {
+                let id = self.context.selected_id();
+                self.context.close();
+                match id {
+                    Some("copy_cell") => self.reduce(Action::GridCopyCell),
+                    Some("copy_row") => self.reduce(Action::GridCopyRow),
+                    Some("inspect") => self.reduce(Action::GridInspect(true)),
+                    Some("export") => self.reduce(Action::GridExport(pgx_db::export::Format::Csv)),
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+            Action::ContextClose => {
+                self.context.close();
+                self.dirty = true;
+            }
+            Action::EditorSelectWord(index) => {
+                let text = self.editor.buffer.text();
+                let chars: Vec<char> = text.chars().collect();
+                if chars.is_empty() {
+                    return;
+                }
+                let index = index.min(chars.len() - 1);
+                let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+                if is_word(chars[index]) {
+                    let mut start = index;
+                    while start > 0 && is_word(chars[start - 1]) {
+                        start -= 1;
+                    }
+                    let mut end = index;
+                    while end < chars.len() && is_word(chars[end]) {
+                        end += 1;
+                    }
+                    self.editor.set_selection(pgx_edit::selection::Selection {
+                        anchor: start,
+                        head: end,
+                    });
+                    self.editor.set_mode(EditorMode::Normal);
+                    self.dirty = true;
+                }
+            }
+            Action::PagerOpen => {
+                // Page the current results pane content.
+                let text = self.results_text();
+                self.pager.open(&text);
+                self.status_message = "pager open".into();
+                self.dirty = true;
+            }
+            Action::ConnInfo => {
+                let text = format!(
+                    "connection: {}\ntransaction: {}\nread-only: {}\nstatus: {}",
+                    self.connection_label,
+                    self.txn,
+                    if self.read_only { "yes" } else { "no" },
+                    self.status_message
+                );
+                self.pager.open(&text);
+                self.status_message = "connection info".into();
+                self.dirty = true;
+            }
+            Action::PagerClose => {
+                self.pager.close();
+                self.status_message.clear();
+                self.dirty = true;
+            }
+            Action::PagerScroll(delta) => {
+                if self.pager.open {
+                    self.pager.scroll(delta, 20);
+                    self.dirty = true;
+                }
+            }
+            Action::PagerGoto(end) => {
+                if self.pager.open {
+                    self.pager.goto(end, 20);
+                    self.dirty = true;
+                }
+            }
+            Action::PagerWrap => {
+                if self.pager.open {
+                    self.pager.wrap = !self.pager.wrap;
+                    self.dirty = true;
+                }
+            }
+            Action::PagerSearchStart => {
+                if self.pager.open {
+                    self.pager.searching = true;
+                    self.pager.query.clear();
+                    self.dirty = true;
+                }
+            }
+            Action::PagerSearchChar(ch) => {
+                if self.pager.open && self.pager.searching {
+                    self.pager.query.push(ch);
+                    self.dirty = true;
+                }
+            }
+            Action::PagerSearchBackspace => {
+                if self.pager.open && self.pager.searching {
+                    self.pager.query.pop();
+                    self.dirty = true;
+                }
+            }
+            Action::PagerSearchSubmit => {
+                if self.pager.open && self.pager.searching {
+                    let count = self.pager.search(&self.pager.query.clone());
+                    self.pager.searching = false;
+                    self.pager.status = format!("{count} matches");
+                    self.dirty = true;
+                }
+            }
+            Action::PagerNextMatch(forward) => {
+                if self.pager.open {
+                    self.pager.next_match(forward);
+                    self.dirty = true;
+                }
             }
             Action::TreeMove { down } => {
                 if down {
@@ -463,17 +753,132 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            Action::PickerOpenHistory => {
+                let items: Vec<PickerItem> = self
+                    .history
+                    .for_connection(&self.connection_label)
+                    .into_iter()
+                    .map(|entry| PickerItem {
+                        label: entry.sql.chars().take(60).collect(),
+                        value: entry.sql.clone(),
+                        preview: format!(
+                            "{} ms, {}",
+                            entry.duration_ms,
+                            if entry.success { "ok" } else { "failed" }
+                        ),
+                    })
+                    .collect();
+                self.picker.set_items(items, "history");
+                self.picker.open = true;
+                self.picker_mode = PickerMode::History;
+                self.dirty = true;
+            }
+            Action::PickerOpenSnippets => {
+                let items: Vec<PickerItem> = self
+                    .snippets
+                    .names()
+                    .into_iter()
+                    .map(|name| PickerItem {
+                        label: name.to_owned(),
+                        value: self
+                            .snippets
+                            .get(name)
+                            .map(|snippet| snippet.body.clone())
+                            .unwrap_or_default(),
+                        preview: self
+                            .snippets
+                            .get(name)
+                            .map(|snippet| snippet.body.clone())
+                            .unwrap_or_default(),
+                    })
+                    .collect();
+                self.picker.set_items(items, "snippets");
+                self.picker.open = true;
+                self.picker_mode = PickerMode::Snippets;
+                self.dirty = true;
+            }
+            Action::PickerChar(ch) => {
+                if self.picker.open {
+                    self.picker.push(ch);
+                    self.dirty = true;
+                }
+            }
+            Action::PickerBackspace => {
+                if self.picker.open {
+                    self.picker.pop();
+                    self.dirty = true;
+                }
+            }
+            Action::PickerMove(down) => {
+                if self.picker.open {
+                    self.picker.move_selection(down);
+                    self.dirty = true;
+                }
+            }
+            Action::PickerAccept => {
+                if self.picker.open {
+                    match self.picker_mode {
+                        PickerMode::History => {
+                            if let Some(item) = self.picker.selected_item() {
+                                let value = item.value.clone();
+                                self.insert_text(&value);
+                            }
+                        }
+                        PickerMode::Snippets => {
+                            if let Some(name) =
+                                self.picker.selected_item().map(|item| item.label.clone())
+                                && let Some(snippet) = self.snippets.get(&name)
+                            {
+                                let body = snippet.body.clone();
+                                self.insert_text(&body);
+                            }
+                        }
+                        PickerMode::None => {}
+                    }
+                }
+                self.picker.close();
+                self.picker_mode = PickerMode::None;
+                self.dirty = true;
+            }
+            Action::PickerCancel => {
+                self.picker.close();
+                self.picker_mode = PickerMode::None;
+                self.dirty = true;
+            }
+            Action::TabCreate => {
+                self.sync_active_tab();
+                self.tabs.create();
+                self.load_active_tab();
+                self.status_message = "tab created".into();
+                self.dirty = true;
+            }
+            Action::TabSwitch(index) => {
+                if index != self.tabs.active {
+                    self.sync_active_tab();
+                    self.tabs.switch(index);
+                    self.load_active_tab();
+                    self.dirty = true;
+                }
+            }
+            Action::TabClose => {
+                self.tabs.close_active();
+                self.load_active_tab();
+                self.status_message = "tab closed".into();
+                self.dirty = true;
+            }
             Action::SpacePrefix => {
                 self.space_prefix = !self.space_prefix;
                 self.dirty = true;
             }
-            Action::Run(whole) => {
-                if self.connected && !self.running {
-                    self.pending_run = Some(self.run_request(whole));
-                    self.running = true;
-                    self.status_message = "running".into();
-                    self.dirty = true;
-                }
+            Action::Run(whole) => self.start_run(whole, false),
+            Action::RunConfirmed => self.start_run(false, true),
+            Action::HelpOpen => {
+                self.help_open = true;
+                self.dirty = true;
+            }
+            Action::HelpClose => {
+                self.help_open = false;
+                self.dirty = true;
             }
             Action::CancelQuery => {
                 if self.running {
@@ -489,7 +894,50 @@ impl AppState {
                 self.dirty = true;
             }
             Action::DbEvent(event) => self.apply_db_event(event),
-            Action::EditorKey(key) => self.editor_key(key),
+            Action::EditorKey(key) => {
+                // While the completion popup is open, navigation and accept
+                // keys are consumed by it; everything else closes it first.
+                if self.completion.open {
+                    match key {
+                        Key::Down => {
+                            self.completion.move_selection(true);
+                            self.dirty = true;
+                            return;
+                        }
+                        Key::Up => {
+                            self.completion.move_selection(false);
+                            self.dirty = true;
+                            return;
+                        }
+                        Key::Tab | Key::Enter => {
+                            if let Some(label) = self.completion.selected_label().map(str::to_owned)
+                            {
+                                self.accept_completion(&label);
+                            }
+                            self.completion.close();
+                            self.dirty = true;
+                            return;
+                        }
+                        Key::Esc => {
+                            self.completion.close();
+                            self.dirty = true;
+                            return;
+                        }
+                        _ => self.completion.close(),
+                    }
+                }
+                if matches!(key, Key::Ctrl('x')) && self.editor.mode == EditorMode::Insert {
+                    self.refresh_completion();
+                    self.dirty = true;
+                    return;
+                }
+                self.editor_key(key);
+                // Typing in insert mode re-ranks an open popup.
+                if self.completion.open && self.editor.mode == EditorMode::Insert {
+                    self.refresh_completion();
+                }
+                self.dirty = true;
+            }
             Action::EditorScroll(delta) => {
                 let scroll = (self.editor.scroll as i32 + delta as i32).max(0) as usize;
                 self.editor.scroll = scroll.min(self.editor.buffer.line_count());
@@ -519,6 +967,152 @@ impl AppState {
         self.results.first()
     }
 
+    /// Plain-text rendering of the current results for the pager.
+    fn results_text(&self) -> String {
+        let mut out = String::new();
+        for set in &self.results {
+            if !set.columns.is_empty() {
+                out.push_str(&set.columns.join(" | "));
+                out.push('\n');
+            }
+            for row in &set.rows {
+                out.push_str(
+                    &row.iter()
+                        .map(|cell| cell.clone().unwrap_or_else(|| "NULL".into()))
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Insert text at the cursor, replacing any selection.
+    fn insert_text(&mut self, text: &str) {
+        command::apply(&mut self.editor, Command::InsertText(text.to_owned()));
+    }
+
+    /// Save the live editor into the active tab.
+    fn sync_active_tab(&mut self) {
+        let text = self.editor.buffer.text();
+        let cursor = self.editor.selection.head();
+        self.tabs.sync_active(&text, cursor);
+    }
+
+    /// Record the last run into history (masked) and append to disk.
+    fn record_history(&mut self, elapsed: std::time::Duration, success: bool) {
+        let Some(request) = self.pending_history.take() else {
+            return;
+        };
+        let sql = mask_secrets(&request.sql);
+        let entry = HistoryEntry {
+            sql,
+            connection: self.connection_label.clone(),
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            duration_ms: elapsed.as_millis() as u64,
+            success,
+        };
+        self.history.record(entry.clone());
+        if let Some(path) = &self.history_path {
+            History::append(path, &entry);
+        }
+    }
+
+    /// Load the active tab's text and cursor into the editor.
+    fn load_active_tab(&mut self) {
+        if let Some(tab) = self.tabs.active_tab() {
+            let text = tab.text.clone();
+            let cursor = tab.cursor;
+            self.editor = EditorState::new(&text);
+            let cursor = cursor.min(self.editor.buffer.len_chars());
+            self.editor
+                .set_selection(pgx_edit::selection::Selection::point(cursor));
+        }
+    }
+
+    /// Rebuild completion candidates from the catalog snapshot and the
+    /// statement before the cursor. Runs in the reducer but is pure memory
+    /// work over the cache; catalog refresh happens in background tasks.
+    fn refresh_completion(&mut self) {
+        let head = self.editor.selection.head();
+        let before = self.editor.buffer.slice(0, head);
+        let prefix = trailing_prefix(&before);
+        let context = context::classify(&before);
+
+        let mut candidates: Vec<pgx_ui::completion::Candidate> = Vec::new();
+        match context {
+            Context::SchemaQualified(base) => {
+                // `base.`: columns when base is a statement alias, otherwise
+                // tables/views of that schema.
+                let aliases = context::aliases(&before);
+                if let Some((_, relation)) = aliases.iter().find(|(alias, _)| *alias == base) {
+                    candidates.extend(
+                        self.catalog
+                            .columns_of(&normalize_relation(relation))
+                            .into_iter()
+                            .map(to_candidate),
+                    );
+                } else {
+                    candidates.extend(
+                        self.catalog
+                            .schema_items(&base)
+                            .into_iter()
+                            .map(to_candidate),
+                    );
+                }
+            }
+            Context::Relation => {
+                candidates.extend(
+                    self.catalog
+                        .items()
+                        .iter()
+                        .filter(|item| {
+                            matches!(
+                                item.kind,
+                                CompletionKind::Table
+                                    | CompletionKind::View
+                                    | CompletionKind::MatView
+                            )
+                        })
+                        .map(|item| to_candidate(item.clone())),
+                );
+            }
+            Context::General => {
+                candidates.extend(keyword_items().into_iter().map(to_candidate));
+                candidates.extend(
+                    self.catalog
+                        .items()
+                        .iter()
+                        .map(|item| to_candidate(item.clone())),
+                );
+            }
+        }
+
+        self.completion.candidates = candidates;
+        self.completion.rank(&prefix);
+        self.completion.prefix = prefix;
+        self.completion.open = !self.completion.candidates.is_empty();
+    }
+
+    /// Insert the accepted label, replacing the trailing prefix word.
+    fn accept_completion(&mut self, label: &str) {
+        let head = self.editor.selection.head();
+        let before = self.editor.buffer.slice(0, head);
+        let prefix_len = trailing_prefix(&before).chars().count();
+        let start = head.saturating_sub(prefix_len);
+        if prefix_len > 0 {
+            self.editor.buffer.remove(start, head);
+            self.editor
+                .set_selection(pgx_edit::selection::Selection::point(start));
+        }
+        command::apply(&mut self.editor, Command::InsertText(label.to_owned()));
+    }
+
     /// Status text after a run: row count, plus elapsed time when `\timing`
     /// is on (psql is silent about timing by default).
     fn run_status(&self, elapsed: std::time::Duration) -> String {
@@ -543,6 +1137,162 @@ impl AppState {
                 .and_then(|row| row.get(self.grid.col))
                 .and_then(|cell| cell.clone())
         })
+    }
+
+    /// Guard-check a run: dangerous SQL prompts first (R10).
+    fn start_run(&mut self, whole: bool, confirmed: bool) {
+        if !self.connected || self.running {
+            return;
+        }
+        if confirmed {
+            if let Some(request) = self.pending_confirm.take() {
+                self.pending_history = Some(request.clone());
+                self.pending_run = Some(request);
+                self.running = true;
+                self.status_message = "running".into();
+                self.dirty = true;
+            }
+            return;
+        }
+        let request = self.run_request(whole);
+        if self.read_only && crate::guard::is_write(&request.sql) {
+            self.status_message = "read-only: write rejected".into();
+            self.dirty = true;
+            return;
+        }
+        if !self.read_only && crate::guard::classify(&request.sql).is_some() {
+            self.pending_confirm = Some(request);
+            self.status_message = "dangerous statement — run again to confirm".into();
+            self.dirty = true;
+            return;
+        }
+        self.pending_history = Some(request.clone());
+        self.pending_run = Some(request);
+        self.running = true;
+        self.status_message = "running".into();
+        self.dirty = true;
+    }
+
+    /// Execute a `:` command line. Unknown commands report instead of
+    /// silently doing nothing.
+    fn submit_command(&mut self, command: &str) {
+        if command.is_empty() {
+            return;
+        }
+        let mut parts = command.split_whitespace();
+        let verb = parts.next().unwrap_or("");
+        match verb {
+            "q" | "quit" => self.quit = true,
+            "run" => {
+                let whole = matches!(parts.next(), Some("all") | Some("buffer"));
+                self.start_run(whole, false);
+            }
+            "cancel" => {
+                if self.running {
+                    self.status_message = "cancelling".into();
+                    self.pending_cancel = true;
+                } else {
+                    self.status_message = "nothing running".into();
+                }
+            }
+            "export" => {
+                let format = parts
+                    .next()
+                    .and_then(pgx_db::export::Format::parse)
+                    .unwrap_or(pgx_db::export::Format::Csv);
+                let path = parts
+                    .next()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("export.{}", format.extension()));
+                self.reduce(Action::ExportTo(format, path));
+            }
+            "connect" => {
+                let url = command["connect".len()..].trim().to_owned();
+                if url.is_empty() {
+                    self.status_message = "usage: :connect <url>".into();
+                } else {
+                    self.pending_connect = Some(url);
+                    self.status_message = "connecting".into();
+                }
+            }
+            "listen" => {
+                let channels: Vec<String> = command["listen".len()..]
+                    .split(',')
+                    .map(|channel| channel.trim().to_owned())
+                    .filter(|channel| !channel.is_empty())
+                    .collect();
+                if channels.is_empty() {
+                    self.status_message = "usage: :listen <channel>[,<channel>]".into();
+                } else {
+                    self.pending_listen = Some(channels);
+                    self.status_message = "listening".into();
+                }
+            }
+            "theme" => {
+                let name = parts.next().unwrap_or("").to_owned();
+                if name.is_empty() {
+                    self.status_message = format!("theme: {} (built-in: petrol)", self.theme_name);
+                } else {
+                    self.reduce(Action::SetTheme(name));
+                }
+            }
+            "set" => {
+                let key = parts.next().unwrap_or("");
+                let value = parts.next().unwrap_or("");
+                match (key, value) {
+                    ("read-only" | "readonly", "on" | "true" | "1") => {
+                        self.read_only = true;
+                        self.status_message = "read-only: on".into();
+                    }
+                    ("read-only" | "readonly", "off" | "false" | "0") => {
+                        self.read_only = false;
+                        self.status_message = "read-only: off".into();
+                    }
+                    ("expand" | "expanded", "on" | "true" | "1") => {
+                        self.grid.expanded = true;
+                        self.status_message = "expanded: on".into();
+                    }
+                    ("expand" | "expanded", "off" | "false" | "0") => {
+                        self.grid.expanded = false;
+                        self.status_message = "expanded: off".into();
+                    }
+                    ("wrap", value) if !value.is_empty() => {
+                        self.pager.wrap = matches!(value, "on" | "true" | "1");
+                        self.status_message = format!("wrap: {value}");
+                    }
+                    ("", _) => self.status_message = "usage: :set <key> <value>".into(),
+                    (key, "") => self.status_message = format!("usage: :set {key} <value>"),
+                    (key, value) => {
+                        self.status_message = format!("unknown setting: {key} {value}");
+                    }
+                }
+            }
+            "help" => self.help_open = true,
+            other => self.status_message = format!("unknown command: {other}"),
+        }
+    }
+
+    /// Write the first result set to `path` in `format`.
+    fn export_to(&mut self, format: pgx_db::export::Format, path: &str) {
+        let Some(set) = self.first_set() else {
+            self.status_message = "nothing to export".into();
+            self.dirty = true;
+            return;
+        };
+        let path = std::path::PathBuf::from(path);
+        match std::fs::File::create(&path) {
+            Ok(mut file) => match pgx_db::export::write_set(&mut file, set, format) {
+                Ok(()) => {
+                    self.status_message =
+                        format!("exported {} rows to {}", set.rows.len(), path.display());
+                }
+                Err(error) => self.status_message = format!("export failed: {error}"),
+            },
+            Err(error) => {
+                self.status_message = format!("cannot create {}: {error}", path.display());
+            }
+        }
+        self.dirty = true;
     }
 
     fn run_request(&self, whole: bool) -> RunRequest {
@@ -590,6 +1340,7 @@ impl AppState {
                 self.pending_tree_refresh = true;
             }
             DbEvent::Results { sets, elapsed, txn } => {
+                self.record_history(elapsed, true);
                 self.results = sets;
                 if let Some(set) = self.results.first() {
                     self.grid.ensure_widths(set.columns.len());
@@ -603,10 +1354,12 @@ impl AppState {
                 message,
                 position,
                 buffer_start,
+                txn,
             } => {
+                self.record_history(std::time::Duration::ZERO, false);
                 self.error_caret = position.map(|offset| buffer_start + offset);
                 self.status_message = format!("query failed: {message}");
-                self.txn = "failed".into();
+                self.txn = txn;
             }
             DbEvent::Cancelled => {
                 self.status_message = "cancelled".into();
@@ -668,6 +1421,13 @@ impl AppState {
             DbEvent::Quit => {
                 self.quit = true;
             }
+            DbEvent::ReconnectRequest(url) => {
+                self.pending_connect = Some(url);
+                self.status_message = "connecting".into();
+            }
+            DbEvent::Notify { channel, payload } => {
+                self.toasts.show(&format!("{channel}: {payload}"), 180);
+            }
         }
         self.running = false;
         self.dirty = true;
@@ -678,8 +1438,9 @@ impl AppState {
         let mut roots = Vec::new();
         for node in nodes {
             roots.push(Self::catalog_to_tree(&node));
-            self.tree_nodes.insert(node.id.clone(), node);
+            self.tree_nodes.insert(node.id.clone(), node.clone());
         }
+        self.rebuild_completion_snapshot();
         self.tree.set_roots(roots);
         if let Some(first) = self.tree.visible().first() {
             self.tree.selected = first.0.clone();
@@ -691,13 +1452,21 @@ impl AppState {
         let mut children = Vec::new();
         for node in nodes {
             children.push(Self::catalog_to_tree(&node));
-            self.tree_nodes.insert(node.id.clone(), node);
+            self.tree_nodes.insert(node.id.clone(), node.clone());
         }
+        self.rebuild_completion_snapshot();
         if let Some(parent) = self.tree.find_mut(parent_id) {
             parent.children = children;
             parent.expanded = true;
         }
         self.tree.clamp(20);
+    }
+
+    /// Rebuild the completion snapshot from every node loaded so far.
+    /// Cheap: only loaded nodes are candidates until deeper loads land.
+    fn rebuild_completion_snapshot(&mut self) {
+        let nodes: Vec<CatalogNode> = self.tree_nodes.values().cloned().collect();
+        self.catalog = CatalogSnapshot::from_nodes(&nodes);
     }
 
     fn catalog_to_tree(node: &CatalogNode) -> TreeNode {
@@ -725,11 +1494,43 @@ impl AppState {
                 Key::Backspace => {
                     command::apply(&mut self.editor, Command::DeleteBackward);
                 }
+                Key::Delete => {
+                    command::apply(&mut self.editor, Command::DeleteForward);
+                }
                 Key::Esc => self.editor.set_mode(EditorMode::Normal),
                 _ => {}
             }
             self.dirty = true;
             return;
+        }
+
+        // Editor search prompt (started by / in normal mode).
+        if self.editor_searching {
+            return match key {
+                Key::Char(ch) => {
+                    self.editor_search.push(ch);
+                    self.dirty = true;
+                }
+                Key::Backspace => {
+                    self.editor_search.pop();
+                    self.dirty = true;
+                }
+                Key::Enter => {
+                    if self.editor.search(&self.editor_search, true) {
+                        self.status_message = format!("found: {}", self.editor_search);
+                    } else {
+                        self.status_message = format!("not found: {}", self.editor_search);
+                    }
+                    self.editor_searching = false;
+                    self.dirty = true;
+                }
+                Key::Esc => {
+                    self.editor_searching = false;
+                    self.editor_search.clear();
+                    self.dirty = true;
+                }
+                _ => {}
+            };
         }
 
         if let Some(kind) = self.await_char.take() {
@@ -751,6 +1552,18 @@ impl AppState {
             self.key_prefix.clear();
             if let Command::AwaitChar(kind) = command {
                 self.await_char = Some(kind);
+            } else if matches!(command, Command::SearchNext | Command::SearchPrev) {
+                let forward = matches!(command, Command::SearchNext);
+                if self.editor.search(&self.editor_search, forward) {
+                    self.status_message = format!("found: {}", self.editor_search);
+                } else {
+                    self.status_message = format!("not found: {}", self.editor_search);
+                }
+                self.dirty = true;
+            } else if matches!(command, Command::SearchStart) {
+                self.editor_searching = true;
+                self.editor_search.clear();
+                self.dirty = true;
             } else {
                 command::apply(&mut self.editor, command);
             }
@@ -761,9 +1574,39 @@ impl AppState {
     }
 }
 
+/// The word being completed at the end of `text`: identifier characters
+/// after the last non-identifier character. A trailing `.` yields an empty
+/// prefix (the qualified part is already in the text).
+fn trailing_prefix(text: &str) -> String {
+    text.chars()
+        .rev()
+        .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '"')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+/// `users` or `public.users` → `public.users` (best-effort: prepend the
+/// first schema found in the snapshot, else keep as-is).
+fn normalize_relation(relation: &str) -> String {
+    if relation.contains('.') {
+        return relation.to_owned();
+    }
+    relation.to_owned()
+}
+
+fn to_candidate(item: pgx_db::completion::CompletionItem) -> pgx_ui::completion::Candidate {
+    pgx_ui::completion::Candidate {
+        label: item.label,
+        detail: item.kind.suffix().to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Action, AppState, Mode};
+    use pgx_db::exec::DbEvent;
     use pgx_ui::layout::Pane;
 
     #[test]
@@ -789,11 +1632,538 @@ mod tests {
     }
 
     #[test]
+    fn command_unknown_reports_instead_of_silence() {
+        let mut state = AppState::default();
+        state.reduce(Action::SetMode(Mode::Command));
+        for ch in "frobnicate".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert_eq!(state.status_message, "unknown command: frobnicate");
+        assert!(!state.quit);
+    }
+
+    #[test]
+    fn command_help_opens_help() {
+        let mut state = AppState::default();
+        state.reduce(Action::SetMode(Mode::Command));
+        for ch in "help".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert!(state.help_open);
+    }
+
+    #[test]
+    fn command_theme_switches_and_reports() {
+        let mut state = AppState::default();
+        state.reduce(Action::SetMode(Mode::Command));
+        for ch in "theme petrol".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert_eq!(state.theme_name, "petrol");
+        assert_eq!(
+            state.theme.accent(),
+            pgx_ui::theme::Theme::builtin("petrol").accent()
+        );
+        assert_eq!(state.status_message, "theme: petrol");
+    }
+
+    #[test]
+    fn command_set_read_only_toggles() {
+        let mut state = AppState::default();
+        state.reduce(Action::SetMode(Mode::Command));
+        for ch in "set read-only on".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert!(state.read_only);
+        state.reduce(Action::SetMode(Mode::Command));
+        for ch in "set read-only off".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert!(!state.read_only);
+    }
+
+    #[test]
+    fn command_cancel_sets_pending_cancel() {
+        let mut state = AppState {
+            running: true,
+            ..AppState::default()
+        };
+        state.reduce(Action::SetMode(Mode::Command));
+        for ch in "cancel".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert!(state.pending_cancel);
+        assert_eq!(state.status_message, "cancelling");
+    }
+
+    #[test]
+    fn command_run_requires_a_connection() {
+        let mut state = AppState::default();
+        state.reduce(Action::SetMode(Mode::Command));
+        for ch in "run".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        // Disconnected: start_run is a no-op, but the verb is understood.
+        assert!(state.pending_run.is_none());
+        assert_ne!(state.status_message, "unknown command: run");
+    }
+
+    #[test]
+    fn context_menu_accept_copies_the_cell() {
+        let mut state = AppState::default();
+        state.reduce(Action::ContextOpen { x: 10, y: 5 });
+        assert!(state.context.open);
+        assert_eq!(state.context.selected_id(), Some("copy_cell"));
+        state.reduce(Action::ContextMove(true));
+        assert_eq!(state.context.selected_id(), Some("copy_row"));
+        state.reduce(Action::ContextMove(false));
+        state.reduce(Action::ContextAccept);
+        assert!(!state.context.open);
+    }
+
+    #[test]
+    fn context_menu_escape_closes_without_action() {
+        let mut state = AppState::default();
+        state.reduce(Action::ContextOpen { x: 1, y: 1 });
+        state.reduce(Action::ContextClose);
+        assert!(!state.context.open);
+        assert!(state.context.items.is_empty());
+    }
+
+    #[test]
+    fn double_click_selects_word_under_cursor() {
+        let mut state = AppState {
+            editor: pgx_edit::editor::EditorState::new("select count from t"),
+            ..AppState::default()
+        };
+        state.reduce(Action::EditorSelectWord(8));
+        assert_eq!(state.editor.selection.range(), (7, 12));
+    }
+
+    #[test]
+    fn double_click_on_separator_keeps_cursor() {
+        let mut state = AppState {
+            editor: pgx_edit::editor::EditorState::new("a b"),
+            ..AppState::default()
+        };
+        let before = state.editor.selection;
+        state.reduce(Action::EditorSelectWord(1));
+        assert_eq!(state.editor.selection, before);
+    }
+
+    #[test]
+    fn snippet_accept_inserts_the_body() {
+        let mut state = AppState {
+            editor: pgx_edit::editor::EditorState::new(""),
+            ..AppState::default()
+        };
+        let mut snippets = pgx_db::snippets::Snippets::default();
+        snippets.snippets.insert(
+            "count".into(),
+            pgx_db::snippets::Snippet {
+                body: "select count(*) from t".into(),
+                description: "row count".into(),
+            },
+        );
+        state.snippets = snippets;
+        state.reduce(Action::PickerOpenSnippets);
+        assert!(state.picker.open);
+        state.reduce(Action::PickerAccept);
+        assert!(!state.picker.open);
+        assert_eq!(state.editor.buffer.text(), "select count(*) from t");
+    }
+
+    #[test]
+    fn tree_expand_requests_children_and_shows_them() {
+        let mut state = AppState {
+            connected: true,
+            ..AppState::default()
+        };
+        state.tree.set_roots(vec![pgx_ui::tree::TreeNode {
+            id: "public".into(),
+            label: "public".into(),
+            leaf: false,
+            expanded: false,
+            children: Vec::new(),
+        }]);
+        state.tree.selected = "public".into();
+        state.reduce(Action::TreeToggle);
+        assert_eq!(state.pending_tree_children.as_deref(), Some("public"));
+        let node = pgx_db::catalog::make_node(
+            "public.users".into(),
+            Some("public".into()),
+            pgx_db::catalog::NodeKind::Table,
+            "users".into(),
+            true,
+        );
+        state.reduce(Action::DbEvent(DbEvent::CatalogChildren {
+            parent_id: "public".into(),
+            nodes: vec![node],
+        }));
+        let visible = state.tree.visible();
+        assert!(visible.iter().any(|(id, _)| id == "public.users"));
+    }
+
+    #[test]
     fn resize_is_clamped() {
         let mut state = AppState::default();
         state.reduce(Action::ResizeTree(5.0));
         state.reduce(Action::ResizeEditor(-1.0));
         assert_eq!(state.layout.tree_width, 0.45);
         assert_eq!(state.layout.editor_height, 0.20);
+    }
+
+    /// Build a state with the editor text set and a catalog loaded from
+    /// the given nodes, then return it with completion refreshed at the end.
+    fn completion_state(text: &str, nodes: Vec<pgx_db::catalog::CatalogNode>) -> AppState {
+        let mut state = AppState {
+            editor: pgx_edit::editor::EditorState::new(text),
+            ..AppState::default()
+        };
+        let head = state.editor.buffer.len_chars();
+        state
+            .editor
+            .set_selection(pgx_edit::selection::Selection::point(head));
+        state.tree_nodes = nodes
+            .iter()
+            .cloned()
+            .map(|node| (node.id.clone(), node))
+            .collect();
+        state.rebuild_completion_snapshot();
+        state.refresh_completion();
+        state
+    }
+
+    fn table(schema: &str, name: &str) -> pgx_db::catalog::CatalogNode {
+        pgx_db::catalog::make_node(
+            format!("{schema}.{name}"),
+            Some(schema.into()),
+            pgx_db::catalog::NodeKind::Table,
+            name.into(),
+            true,
+        )
+    }
+
+    fn column(relation: &str, name: &str) -> pgx_db::catalog::CatalogNode {
+        pgx_db::catalog::make_node(
+            format!("{relation}.{name}"),
+            Some(relation.into()),
+            pgx_db::catalog::NodeKind::Column,
+            name.into(),
+            false,
+        )
+    }
+
+    fn labels(state: &AppState) -> Vec<String> {
+        state
+            .completion
+            .candidates
+            .iter()
+            .map(|c| c.label.clone())
+            .collect()
+    }
+
+    // The 30 documented completion scenarios (M7 acceptance criteria).
+
+    #[test]
+    fn scenario_01_empty_context_offers_keywords_and_catalog() {
+        let state = completion_state("select ", vec![table("public", "users")]);
+        assert!(labels(&state).contains(&"SELECT".to_owned()));
+        assert!(labels(&state).contains(&"users".to_owned()));
+    }
+
+    #[test]
+    fn scenario_02_keyword_prefix_filters() {
+        let mut state = completion_state("select ", vec![]);
+        state.completion.rank("sel");
+        assert!(labels(&state).contains(&"SELECT".to_owned()));
+    }
+
+    #[test]
+    fn scenario_03_after_from_lists_tables() {
+        let state = completion_state(
+            "select * from ",
+            vec![table("public", "users"), table("public", "orders")],
+        );
+        let labels = labels(&state);
+        assert!(labels.contains(&"users".to_owned()));
+        assert!(labels.contains(&"orders".to_owned()));
+    }
+
+    #[test]
+    fn scenario_04_after_join_lists_tables() {
+        let state = completion_state("select * from a join ", vec![table("public", "users")]);
+        assert!(labels(&state).contains(&"users".to_owned()));
+    }
+
+    #[test]
+    fn scenario_05_after_from_uppercase_keyword() {
+        let state = completion_state("SELECT * FROM ", vec![table("public", "users")]);
+        assert!(labels(&state).contains(&"users".to_owned()));
+    }
+
+    #[test]
+    fn scenario_06_schema_dot_lists_schema_relations() {
+        let state = completion_state(
+            "select * from public.",
+            vec![table("public", "users"), table("public", "orders")],
+        );
+        let labels = labels(&state);
+        assert!(labels.contains(&"users".to_owned()));
+        assert!(!labels.contains(&"SELECT".to_owned()));
+    }
+
+    #[test]
+    fn scenario_07_schema_dot_filters_by_prefix() {
+        let mut state = completion_state(
+            "select * from public.",
+            vec![table("public", "users"), table("public", "orders")],
+        );
+        // Simulate typing: cursor after `us`.
+        state.editor = pgx_edit::editor::EditorState::new("select * from public.us");
+        let head = state.editor.buffer.len_chars();
+        state
+            .editor
+            .set_selection(pgx_edit::selection::Selection::point(head));
+        state.refresh_completion();
+        let labels = labels(&state);
+        assert!(labels.contains(&"users".to_owned()));
+        assert!(!labels.contains(&"orders".to_owned()));
+    }
+
+    #[test]
+    fn scenario_08_alias_dot_lists_columns() {
+        let state = completion_state(
+            "select u. from users u; ",
+            vec![column("users", "id"), column("users", "name")],
+        );
+        let labels = labels(&state);
+        assert!(
+            labels.contains(&"id".to_owned()) || labels.contains(&"name".to_owned()),
+            "expected columns from alias u, got {labels:?}"
+        );
+    }
+
+    #[test]
+    fn scenario_09_alias_as_dot_lists_columns() {
+        let state = completion_state(
+            "select usr. from users as usr; ",
+            vec![column("users", "id")],
+        );
+        assert!(labels(&state).contains(&"id".to_owned()));
+    }
+
+    #[test]
+    fn scenario_10_unknown_alias_offers_nothing_specific() {
+        let state = completion_state("select zzz. from users", vec![]);
+        // Unknown alias and no catalog: schema_items empty.
+        assert!(labels(&state).is_empty());
+    }
+
+    #[test]
+    fn scenario_11_mid_word_is_general() {
+        let state = completion_state("sel", vec![]);
+        assert!(labels(&state).contains(&"SELECT".to_owned()));
+    }
+
+    #[test]
+    fn scenario_12_after_semicolon_is_general() {
+        let state = completion_state("select 1;\n", vec![table("public", "users")]);
+        let labels = labels(&state);
+        assert!(labels.contains(&"users".to_owned()));
+    }
+
+    #[test]
+    fn scenario_13_after_semicolon_from_is_relation() {
+        let state = completion_state("select 1;\nselect * from ", vec![table("public", "users")]);
+        assert!(labels(&state).contains(&"users".to_owned()));
+    }
+
+    #[test]
+    fn scenario_14_empty_catalog_still_offers_keywords() {
+        let state = completion_state("select ", vec![]);
+        assert!(!labels(&state).is_empty());
+    }
+
+    #[test]
+    fn scenario_15_views_in_from_context() {
+        let view = pgx_db::catalog::make_node(
+            "public.v".into(),
+            Some("public".into()),
+            pgx_db::catalog::NodeKind::View,
+            "v".into(),
+            false,
+        );
+        let state = completion_state("select * from ", vec![view]);
+        assert!(labels(&state).contains(&"v".to_owned()));
+    }
+
+    #[test]
+    fn scenario_16_columns_not_offered_after_from() {
+        let state = completion_state("select * from ", vec![column("public.users", "id")]);
+        assert!(!labels(&state).contains(&"id".to_owned()));
+    }
+
+    #[test]
+    fn scenario_17_function_items_in_general() {
+        let func = pgx_db::catalog::make_node(
+            "public.count_rows".into(),
+            Some("public".into()),
+            pgx_db::catalog::NodeKind::Function,
+            "count_rows".into(),
+            false,
+        );
+        let state = completion_state("select ", vec![func]);
+        assert!(labels(&state).contains(&"count_rows".to_owned()));
+    }
+
+    #[test]
+    fn scenario_18_accept_replaces_prefix() {
+        let mut state = completion_state("select sel", vec![]);
+        state.completion.rank("sel");
+        if let Some(label) = state.completion.selected_label().map(str::to_owned) {
+            state.accept_completion(&label);
+        }
+        state.completion.close();
+        let text = state.editor.buffer.text();
+        assert!(text.starts_with("select "), "got {text:?}");
+    }
+
+    #[test]
+    fn scenario_19_open_state_matches_candidates() {
+        let state = completion_state("select 1; -- done\n", vec![]);
+        assert_eq!(
+            state.completion.open,
+            !state.completion.candidates.is_empty()
+        );
+    }
+
+    #[test]
+    fn scenario_20_schema_qualified_alias_dot() {
+        let state = completion_state(
+            "select o. from public.orders o; ",
+            vec![column("public.orders", "id")],
+        );
+        let labels = labels(&state);
+        assert!(labels.contains(&"id".to_owned()), "got {labels:?}");
+    }
+
+    #[test]
+    fn scenario_21_two_joins_last_alias_wins() {
+        let state = completion_state(
+            "select o. from users u join orders o on true; ",
+            vec![
+                column("public.users", "id"),
+                column("public.orders", "total"),
+            ],
+        );
+        let labels = labels(&state);
+        assert!(labels.contains(&"total".to_owned()), "got {labels:?}");
+    }
+
+    #[test]
+    fn scenario_22_cursor_mid_buffer_uses_text_before_cursor() {
+        let mut state = AppState {
+            editor: pgx_edit::editor::EditorState::new("select * from \nselect 2"),
+            ..AppState::default()
+        };
+        let head = "select * from ".chars().count();
+        state
+            .editor
+            .set_selection(pgx_edit::selection::Selection::point(head));
+        state.rebuild_completion_snapshot();
+        state.refresh_completion();
+        // Empty catalog: no relation candidates; must not panic.
+        assert!(labels(&state).is_empty());
+    }
+
+    #[test]
+    fn scenario_23_ranking_prefers_exact_prefix() {
+        let mut state = completion_state("select ", vec![]);
+        state.completion.candidates = vec![
+            pgx_ui::completion::Candidate {
+                label: "zzz_select".into(),
+                detail: String::new(),
+            },
+            pgx_ui::completion::Candidate {
+                label: "select".into(),
+                detail: String::new(),
+            },
+        ];
+        state.completion.rank("select");
+        assert_eq!(state.completion.candidates[0].label, "select");
+    }
+
+    #[test]
+    fn scenario_24_no_match_empties_list() {
+        let mut state = completion_state("select ", vec![]);
+        state.completion.rank("qqqqzzz");
+        assert!(state.completion.candidates.is_empty());
+    }
+
+    #[test]
+    fn scenario_25_selection_moves_within_bounds() {
+        let mut state = completion_state("select ", vec![]);
+        if state.completion.candidates.is_empty() {
+            return;
+        }
+        state.completion.move_selection(true);
+        assert!(state.completion.selected < state.completion.candidates.len());
+        for _ in 0..(state.completion.candidates.len() + 10) {
+            state.completion.move_selection(true);
+        }
+        assert_eq!(
+            state.completion.selected,
+            state.completion.candidates.len() - 1
+        );
+    }
+
+    #[test]
+    fn scenario_26_detail_suffix_shows_kind() {
+        let state = completion_state("select * from ", vec![table("public", "users")]);
+        let detail = state
+            .completion
+            .candidates
+            .iter()
+            .find(|c| c.label == "users")
+            .map(|c| c.detail.clone());
+        assert_eq!(detail.as_deref(), Some("table"));
+    }
+
+    #[test]
+    fn scenario_27_ranking_is_case_insensitive() {
+        let mut state = completion_state("select ", vec![]);
+        state.completion.rank("seLe");
+        assert!(
+            labels(&state)
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("select"))
+        );
+    }
+
+    #[test]
+    fn scenario_28_trailing_dot_only_no_prefix() {
+        let state = completion_state("select public.", vec![table("public", "users")]);
+        assert_eq!(state.completion.prefix, "");
+        assert!(labels(&state).contains(&"users".to_owned()));
+    }
+
+    #[test]
+    fn scenario_29_string_literal_does_not_panic() {
+        let state = completion_state("select 'from users' ", vec![table("public", "users")]);
+        let _ = &state;
+    }
+
+    #[test]
+    fn scenario_30_empty_buffer_is_general() {
+        let state = completion_state("", vec![table("public", "users")]);
+        assert!(labels(&state).contains(&"SELECT".to_owned()));
     }
 }

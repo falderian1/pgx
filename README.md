@@ -3,7 +3,7 @@
 A fast, keyboard-first PostgreSQL TUI. Helix-style editing, results grid, schema
 browser, and native psql commands — Linux only, Arch Linux, glibc.
 
-Status: **M4 — results grid**. See [`docs/milestones/`](docs/milestones/) for the
+Status: **v1 — M10 polish and release done**. See [`docs/milestones/`](docs/milestones/) for the
 milestone plan and current status.
 
 The `spec/` directory holds CLI-level cases for the rust-anything workflow. The

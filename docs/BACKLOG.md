@@ -25,11 +25,49 @@ Deferred work. Nothing here goes into the current milestone.
 - Run keys: keep `Alt-Enter` / `<space>r` or choose another.
 - Theme importer vs built-in themes only.
 
-## psql compatibility (M6 gaps)
+## psql compatibility (deferred from M6)
 
 - `\c [dbname]` — switch database or user on the live connection; needs reconnect plumbing through `Action::Reconnect`.
-- `\g` / `\gx` — re-run the previous SQL chunk, optionally expanded; needs a query-buffer model the editor does not have yet.
-- Fixture database plus `tests/fixtures/expected/*.txt` to assert `\d` / `\dt` semantic equivalence (M6 definition-of-done item).
+- `\g` / `\\gx` — re-run the previous SQL chunk, optionally expanded; needs a query-buffer model the editor does not have yet.
+- `\x` persistence — currently reports state only; the grid's own `x` toggle is the real switch until a shared output-mode flag exists.
+- Bit-exact `psql` output comparison — M6 asserts semantic equivalence (fields, rows), not layout; raw psql is unavailable in the test environment.
+
+## M6 done
+
+- Fixture database `pgx-db/tests/fixtures/schema.sql` plus live tests in `pgx-db/tests/meta_live.rs` assert `\dt`/`\dv`/`\ds`/`\dn` listings, `\d`/`\d+` detail, `:var` interpolation, and password-free `\conninfo`.
+
+## Autocomplete (M7 gaps)
+
+- String-literal awareness in the context scanner: `'from users'` currently classifies as if the quote were SQL; the scanner is heuristic by design (no parser in v1).
+- `JOIN` with `OUTER`/`NATURAL` modifiers and parenthesized subqueries in `FROM` are not scanned for aliases.
+- Column completion for schema-qualified aliases (`schema.table AS alias`) maps to the bare relation name only.
+- DDL invalidation: the snapshot only grows as nodes load; `DROP TABLE` does not remove stale candidates until reconnect or refresh.
+
+## History and snippets (M8 gaps)
+
+- History rotation: the file grows unbounded on disk; the 100k cap is in-memory only.
+- Per-connection history filtering uses the masked connection label; two connections to the same database share a tag.
+- Tab names are `buffer N`; no rename, no file-backed buffers.
+- Snippet placeholders (`{table}`) are inserted literally; no prompt-and-fill.
+- Picker search is substring-first with capped fuzzy refinement; pure fuzzy over very large sets is deferred.
+
+## Export and pager (M9 gaps)
+
+- `\watch N` repeats the last SQL line of the batch; a real implementation needs a query-history model.
+- `\e` ($EDITOR handoff) and `\pset` rendering (format/null/border affecting output) are not implemented; both report backlog status.
+- OSC 52 clipboard path is escape-only; terminal support varies and cannot be verified headless.
+- Export writes next to the working directory with fixed names (`export.csv`); no path picker or format chooser beyond CSV in the TUI.
+- `\copy` accepts only the `table from|to 'file'` shape; full COPY option parsing (WITH clauses, DELIMITER, etc.) is not implemented.
+- Pager search is a plain substring scan; no regex or case toggle.
+
+## Polish and release (M10 gaps)
+
+- Theme gallery: no gallery screen; `:theme <name>` switches among built-ins only.
+- NOTIFY delivery depends on tokio-postgres `poll_message` driving a dedicated connection; notices are dropped, and the 250 ms poll loop adds latency.
+- EXPLAIN viewer triggers on any single-column result containing `cost=`; a dedicated EXPLAIN action would be more precise.
+- Guard prompt is a status-line confirm (run again), not a modal dialog.
+- AUR publish, tag creation, and the clean-container install test are user actions.
+- `.deb`, musl, macOS/Windows: out of scope by locked decision.
 
 ## Packaging notes
 

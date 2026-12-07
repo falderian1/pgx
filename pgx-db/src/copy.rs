@@ -1,0 +1,119 @@
+//! Streaming export: `COPY (query) TO STDOUT` written straight to disk in
+//! constant memory, plus client-side `\copy` (CSV in) for tier 2.
+//!
+//! The streaming path never materialises rows: `copy_out` yields chunks
+//! that go to the file writer immediately.
+
+use crate::{error::DbError, exec::DbConnection};
+use futures_util::SinkExt;
+use std::{
+    fs::File,
+    io::{BufWriter, Read, Write},
+    path::Path,
+};
+use tokio_postgres::{CopyInSink, CopyOutStream};
+
+/// Stream `COPY (query) TO STDOUT` with CSV options into `path`.
+///
+/// Returns the number of chunks written. The query runs server-side; only
+/// one chunk is buffered at a time, so memory stays constant regardless
+/// of row count.
+pub async fn copy_query_to_csv(
+    connection: &DbConnection,
+    query: &str,
+    path: &Path,
+) -> Result<u64, DbError> {
+    let wrapped = format!("COPY ({query}) TO STDOUT WITH (FORMAT csv, HEADER true)");
+    copy_out_to_file(connection, &wrapped, path).await
+}
+
+/// Stream raw `COPY ... TO STDOUT` text into `path`.
+pub async fn copy_out_to_file(
+    connection: &DbConnection,
+    copy_sql: &str,
+    path: &Path,
+) -> Result<u64, DbError> {
+    let file = File::create(path)
+        .map_err(|error| DbError::msg(format!("cannot create {}: {error}", path.display())))?;
+    let mut writer = BufWriter::new(file);
+    let mut stream = std::pin::pin!(
+        connection
+            .copy_out_stream(copy_sql)
+            .await
+            .map_err(|error| DbError::msg(error.to_string()))?
+    );
+    let mut chunks = 0u64;
+    use futures_util::StreamExt;
+    while let Some(result) = stream.as_mut().next().await {
+        let chunk = result.map_err(|error| DbError::msg(error.to_string()))?;
+        writer
+            .write_all(&chunk)
+            .map_err(|error| DbError::msg(format!("write failed: {error}")))?;
+        chunks += 1;
+    }
+    writer
+        .flush()
+        .map_err(|error| DbError::msg(format!("flush failed: {error}")))?;
+    Ok(chunks)
+}
+
+/// Stream `COPY table FROM STDIN WITH (FORMAT csv)` from `path`.
+///
+/// Client-side `\copy`: the file is fed in chunks; the server streams it.
+pub async fn copy_csv_from_file(
+    connection: &DbConnection,
+    table: &str,
+    path: &Path,
+) -> Result<u64, DbError> {
+    let file = File::open(path)
+        .map_err(|error| DbError::msg(format!("cannot read {}: {error}", path.display())))?;
+    let mut reader = std::io::BufReader::new(file);
+    let copy_sql = format!("COPY {table} FROM STDIN WITH (FORMAT csv, HEADER true)");
+    let mut sink = std::pin::pin!(
+        connection
+            .copy_in_sink(&copy_sql)
+            .await
+            .map_err(|error| DbError::msg(error.to_string()))?
+    );
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = reader
+            .read(&mut buf)
+            .map_err(|error| DbError::msg(format!("read failed: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        sink.as_mut()
+            .send(bytes::Bytes::copy_from_slice(&buf[..read]))
+            .await
+            .map_err(|error| DbError::msg(error.to_string()))?;
+        total += read as u64;
+    }
+    sink.as_mut()
+        .finish()
+        .await
+        .map_err(|error| DbError::msg(error.to_string()))?;
+    Ok(total)
+}
+
+impl DbConnection {
+    /// Expose `copy_out` for the streaming helpers.
+    pub async fn copy_out_stream(&self, sql: &str) -> Result<CopyOutStream, tokio_postgres::Error> {
+        self.client.copy_out(sql).await
+    }
+
+    /// Expose `copy_in` for the streaming helpers.
+    pub async fn copy_in_sink(
+        &self,
+        sql: &str,
+    ) -> Result<CopyInSink<bytes::Bytes>, tokio_postgres::Error> {
+        let sink = self.client.copy_in(sql).await?;
+        Ok(sink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Streaming paths need a live database; the live test file covers them.
+}

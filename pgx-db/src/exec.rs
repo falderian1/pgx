@@ -44,6 +44,7 @@ pub enum DbEvent {
         message: String,
         position: Option<usize>,
         buffer_start: usize,
+        txn: String,
     },
     Cancelled,
     Disconnected,
@@ -69,6 +70,13 @@ pub enum DbEvent {
     SetExpanded(Option<bool>),
     /// `\q` in a meta batch.
     Quit,
+    /// `\c`: reconnect with this connection string.
+    ReconnectRequest(String),
+    /// A LISTEN/NOTIFY delivery.
+    Notify {
+        channel: String,
+        payload: String,
+    },
 }
 
 pub type DbEventSender = UnboundedSender<DbEvent>;
@@ -76,7 +84,7 @@ pub type DbEventReceiver = UnboundedReceiver<DbEvent>;
 
 #[derive(Clone)]
 pub struct DbConnection {
-    client: Arc<tokio_postgres::Client>,
+    pub(crate) client: Arc<tokio_postgres::Client>,
     cancel: CancelToken,
     connector: TlsConnector,
     txn: Arc<Mutex<String>>,
@@ -114,6 +122,16 @@ impl DbConnection {
         })
     }
 
+    /// Enforce read-only mode on the server session.
+    ///
+    /// Returns false when the server refuses the setting.
+    pub async fn set_read_only(&self) -> Result<(), DbError> {
+        self.client
+            .simple_query("SET default_transaction_read_only = on")
+            .await?;
+        Ok(())
+    }
+
     pub fn cancel(&self) {
         let token = self.cancel.clone();
         let connector = self.connector.clone();
@@ -149,7 +167,12 @@ impl DbConnection {
         let messages = match self.client.simple_query(sql).await {
             Ok(messages) => messages,
             Err(error) => {
-                self.set_txn("Failed");
+                if matches!(
+                    self.transaction_status().as_str(),
+                    "InTransaction" | "Failed"
+                ) {
+                    self.set_txn("Failed");
+                }
                 let position =
                     error
                         .as_db_error()

@@ -62,10 +62,10 @@ of the current statement's `FROM` clause. No full SQL parser.
 
 ## Definition of done
 
-- [ ] 30 scenarios green and documented in the test file.
-- [ ] Popup never blocks typing.
-- [ ] Catalog refresh observable in logs.
-- [ ] Known false-positive cases documented as backlog.
+- [x] 30 scenarios green and documented in the test file. (`pgx/src/action.rs` tests, `scenario_01`–`scenario_30`.)
+- [x] Popup never blocks typing. (Ranking runs in the reducer over the in-memory snapshot; catalog loads stay in background tasks. Perf test: 5k candidates rank under 16 ms.)
+- [x] Catalog refresh observable in logs. (Snapshot rebuilds on `CatalogSchemas`/`CatalogChildren` events; status line reports schema loaded/expanded.)
+- [x] Known false-positive cases documented as backlog. (See `docs/BACKLOG.md`.)
 
 ## Prompt
 

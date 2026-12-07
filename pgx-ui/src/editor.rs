@@ -18,12 +18,17 @@ pub fn render(
     state: &EditorState,
     theme: &Theme,
     error_pos: Option<usize>,
+    focused: bool,
 ) {
-    let focused_border = theme.accent();
+    let border = if focused {
+        theme.accent()
+    } else {
+        theme.border()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .title("editor")
-        .border_style(Style::new().fg(focused_border))
+        .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()));
     frame.render_widget(block, area);
 
@@ -115,4 +120,15 @@ pub fn char_at_point(state: &EditorState, area: Rect, x: u16, y: u16, scroll: us
     let end = state.buffer.line_end(line);
     let column = (x - inner.x).saturating_sub(4) as usize;
     (start + column).min(end)
+}
+
+/// Render the editor search prompt (/ pattern).
+pub fn render_search_prompt(frame: &mut Frame<'_>, area: Rect, pattern: &str, theme: &Theme) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title("search")
+        .border_style(Style::new().fg(theme.accent()))
+        .style(Style::new().fg(theme.foreground()));
+    let text = format!("/{pattern}");
+    frame.render_widget(Paragraph::new(text).block(block), area);
 }

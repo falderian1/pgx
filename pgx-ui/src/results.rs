@@ -82,11 +82,17 @@ pub fn render(
     sets: &[ResultSet],
     state: &GridState,
     theme: &Theme,
+    focused: bool,
 ) {
+    let border = if focused {
+        theme.accent()
+    } else {
+        theme.border()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .title("results")
-        .border_style(Style::new().fg(theme.border()))
+        .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()));
     frame.render_widget(block, area);
     let inner = inner_area(area);
@@ -268,7 +274,14 @@ mod tests {
         let mut state = GridState::default();
         state.ensure_widths(3);
         let rendered = render_to_string(60, 8, |frame| {
-            render(frame, frame.area(), &[sample()], &state, &Theme::default());
+            render(
+                frame,
+                frame.area(),
+                &[sample()],
+                &state,
+                &Theme::default(),
+                false,
+            );
         });
         insta::assert_snapshot!(rendered);
     }
@@ -286,6 +299,7 @@ mod tests {
                 std::slice::from_ref(&set),
                 &state,
                 &Theme::default(),
+                false,
             );
         });
         insta::assert_snapshot!(rendered);
@@ -304,6 +318,7 @@ mod tests {
                 std::slice::from_ref(&set),
                 &state,
                 &Theme::default(),
+                false,
             );
         });
         insta::assert_snapshot!(rendered);
@@ -331,6 +346,7 @@ mod tests {
                 std::slice::from_ref(&set),
                 &state,
                 &Theme::default(),
+                false,
             );
         });
         insta::assert_snapshot!(rendered);
@@ -355,6 +371,7 @@ mod tests {
                 std::slice::from_ref(&set),
                 &state,
                 &Theme::default(),
+                false,
             );
         });
         let elapsed = started.elapsed();

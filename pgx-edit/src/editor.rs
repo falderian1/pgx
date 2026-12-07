@@ -84,7 +84,9 @@ impl EditorState {
 
     pub fn undo(&mut self) -> bool {
         if let Some(snapshot) = self.undo.undo(self.snapshot()) {
+            let mode = self.mode;
             self.restore(snapshot);
+            self.mode = mode;
             true
         } else {
             false
@@ -93,7 +95,9 @@ impl EditorState {
 
     pub fn redo(&mut self) -> bool {
         if let Some(snapshot) = self.undo.redo(self.snapshot()) {
+            let mode = self.mode;
             self.restore(snapshot);
+            self.mode = mode;
             true
         } else {
             false
@@ -103,12 +107,61 @@ impl EditorState {
     pub fn undo_len(&self) -> usize {
         self.undo.len()
     }
+
+    /// Find the next (`forward`) or previous literal occurrence of `needle`,
+    /// wrapping around, and select it. Matching is ASCII case-insensitive.
+    pub fn search(&mut self, needle: &str, forward: bool) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let text = self.buffer.text();
+        let hay: Vec<char> = text.chars().map(|ch| ch.to_ascii_lowercase()).collect();
+        let pat: Vec<char> = needle.chars().map(|ch| ch.to_ascii_lowercase()).collect();
+        if pat.len() > hay.len() {
+            return false;
+        }
+        let count = hay.len() - pat.len() + 1;
+        let (anchor, head) = self.selection.range();
+        // Clamp base to valid range
+        let start = if anchor != head {
+            if forward { head } else { anchor }
+        } else {
+            head
+        }
+        .min(count);
+        for step in 0..count {
+            let index = if forward {
+                (start + step) % count
+            } else {
+                (start + count - 1 - step) % count
+            };
+            if hay[index..index + pat.len()] == pat[..] {
+                self.set_selection(Selection {
+                    anchor: index,
+                    head: index + pat.len(),
+                });
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::EditorState;
-    use crate::selection::Selection;
+    use crate::{mode::Mode, selection::Selection};
+
+    #[test]
+    fn undo_keeps_current_mode() {
+        let mut editor = EditorState::new("a");
+        editor.set_mode(Mode::Insert);
+        editor.insert_text(1, "bc");
+        editor.set_mode(Mode::Normal);
+        assert!(editor.undo());
+        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.buffer.text(), "a");
+    }
 
     #[test]
     fn undo_restores_text_and_selection() {
@@ -127,5 +180,32 @@ mod tests {
         assert!(editor.undo());
         assert!(editor.redo());
         assert_eq!(editor.buffer.text(), "ab");
+    }
+
+    #[test]
+    fn search_selects_next_match_and_wraps() {
+        let mut editor = EditorState::new("foo bar foo");
+        assert!(editor.search("foo", true));
+        assert_eq!(editor.selection.range(), (0, 3));
+        assert!(editor.search("foo", true));
+        assert_eq!(editor.selection.range(), (8, 11));
+        assert!(editor.search("foo", true));
+        assert_eq!(editor.selection.range(), (0, 3));
+    }
+
+    #[test]
+    fn search_backward_wraps_and_ignores_case() {
+        let mut editor = EditorState::new("Foo bar foo");
+        assert!(editor.search("FOO", false));
+        assert_eq!(editor.selection.range(), (8, 11));
+        assert!(editor.search("foo", false));
+        assert_eq!(editor.selection.range(), (0, 3));
+    }
+
+    #[test]
+    fn search_missing_returns_false() {
+        let mut editor = EditorState::new("abc");
+        assert!(!editor.search("zzz", true));
+        assert!(!editor.search("", true));
     }
 }

@@ -19,6 +19,21 @@ pub enum Outcome {
     Error(String),
     /// `\x`: toggle expanded output (`None`) or set it explicitly.
     Expanded(Option<bool>),
+    /// `\c`: reconnect with a new connection string.
+    Connect(String),
+    /// `\i`: run SQL from a file.
+    Include(String),
+    /// `\o`: redirect output to a file (`-` restores stdout).
+    Output(Option<String>),
+    /// `\watch N`: re-run the previous query N times.
+    Watch(u32),
+    /// `\e`: open `$EDITOR` on the buffer (interactive only).
+    Edit,
+    /// `\pset`: set a display option.
+    Pset(String, String),
+    /// `\copy`: client-side CSV import or export; the caller runs the
+    /// streaming COPY against the parsed arguments.
+    Copy(Vec<String>),
     /// `\q`: quit the app.
     Quit,
     /// Nothing to show.
@@ -94,16 +109,48 @@ async fn run_meta(
             Some(other) => return Outcome::Error(format!("\\x: unknown argument '{other}'")),
         }),
         "l" => list(connection).await,
-        "dt" => list_relations(connection, "t").await,
-        "dv" => list_relations(connection, "v").await,
-        "dm" => list_relations(connection, "m").await,
-        "di" => list_indexes(connection).await,
-        "ds" => list_sequences(connection).await,
+        "c" => match command.args.join(" ") {
+            args if args.is_empty() => {
+                Outcome::Error("\\c requires a connection string or database name".into())
+            }
+            args => Outcome::Connect(args),
+        },
+        "dt" => list_relations(connection, "t", command.args.first()).await,
+        "dv" => list_relations(connection, "v", command.args.first()).await,
+        "dm" => list_relations(connection, "m", command.args.first()).await,
+        "di" => list_indexes(connection, command.args.first()).await,
+        "ds" => list_relations(connection, "S", command.args.first()).await,
         "dn" => list_schemas(connection).await,
-        "df" => list_functions(connection).await,
+        "df" => list_functions(connection, command.args.first()).await,
         "du" => list_roles(connection).await,
         "d" | "d+" => describe(connection, &command.args, command.name == "d+").await,
         "help" | "?" => Outcome::Text(help_text()),
+        "i" => match command.args.first() {
+            Some(path) => Outcome::Include(path.clone()),
+            None => Outcome::Error("\\i requires a file path".into()),
+        },
+        "o" => match command.args.first() {
+            None => Outcome::Output(None),
+            Some(path) if path == "-" => Outcome::Output(None),
+            Some(path) => Outcome::Output(Some(path.clone())),
+        },
+        "watch" => match command.args.first().and_then(|value| value.parse().ok()) {
+            Some(count) if count > 0 => Outcome::Watch(count),
+            _ => Outcome::Error("\\watch requires a positive number".into()),
+        },
+        "e" => Outcome::Edit,
+        "copy" => {
+            if command.args.is_empty() {
+                Outcome::Error("\\copy requires a COPY statement".into())
+            } else {
+                Outcome::Copy(command.args.clone())
+            }
+        }
+        "pset" => match command.args.len() {
+            0 => Outcome::Error("\\pset requires name [value]".into()),
+            1 => Outcome::Pset(command.args[0].clone(), String::new()),
+            _ => Outcome::Pset(command.args[0].clone(), command.args[1].clone()),
+        },
         other => Outcome::Error(format!("unsupported command \\{other} (see \\?)")),
     }
 }
@@ -137,24 +184,41 @@ async fn list(connection: Option<&DbConnection>) -> Outcome {
     }
 }
 
-async fn list_relations(connection: Option<&DbConnection>, kind: &str) -> Outcome {
-    let relkinds: Vec<&str> = match kind {
-        "t" => vec!["r", "p"],
-        "v" => vec!["v"],
-        "m" => vec!["m"],
-        _ => vec![],
+/// `\dt` / `\dv` / `\dm` / `\ds`: visible relations, optionally filtered by
+/// a name pattern. Like psql, the argument is a pattern, not a schema name;
+/// relations outside `search_path` stay hidden.
+async fn list_relations(
+    connection: Option<&DbConnection>,
+    kind: &str,
+    arg: Option<&String>,
+) -> Outcome {
+    let relkinds: &[&str] = match kind {
+        "t" => &["r", "p"],
+        "v" => &["v"],
+        "m" => &["m"],
+        "S" => &["S"],
+        _ => return Outcome::Error(format!("unknown relation kind '{kind}'")),
     };
     let list = relkinds
         .iter()
         .map(|k| format!("'{k}'"))
         .collect::<Vec<_>>()
         .join(",");
+    let pattern = match arg {
+        Some(pattern) => format!(" AND c.relname LIKE {}", like_pattern(pattern)),
+        None => String::new(),
+    };
     let sql = format!(
         "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", \
          pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\" \
          FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE c.relkind IN ({list}) ORDER BY 1, 2"
+         WHERE c.relkind IN ({list}) \
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+           AND {visible}{pattern} \
+         ORDER BY 1, 2",
+        visible = VISIBILITY,
+        pattern = pattern,
     );
     match query(connection, &sql).await {
         Ok(set) => Outcome::Rows(vec![set]),
@@ -162,26 +226,24 @@ async fn list_relations(connection: Option<&DbConnection>, kind: &str) -> Outcom
     }
 }
 
-async fn list_indexes(connection: Option<&DbConnection>) -> Outcome {
-    let sql = "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", \
-               pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\" \
-               FROM pg_catalog.pg_class c \
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-               WHERE c.relkind IN ('i','I') AND n.nspname NOT IN ('pg_catalog','information_schema') \
-               ORDER BY 1, 2";
-    match query(connection, sql).await {
-        Ok(set) => Outcome::Rows(vec![set]),
-        Err(error) => Outcome::Error(error.message()),
-    }
-}
-
-async fn list_sequences(connection: Option<&DbConnection>) -> Outcome {
-    let sql = "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", \
-               pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\" \
-               FROM pg_catalog.pg_class c \
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-               WHERE c.relkind = 'S' ORDER BY 1, 2";
-    match query(connection, sql).await {
+async fn list_indexes(connection: Option<&DbConnection>, arg: Option<&String>) -> Outcome {
+    let pattern = match arg {
+        Some(pattern) => format!(" AND ic.relname LIKE {}", like_pattern(pattern)),
+        None => String::new(),
+    };
+    let sql = format!(
+        "SELECT n.nspname AS \"Schema\", ic.relname AS \"Name\", \
+         pg_catalog.pg_get_userbyid(tc.relowner) AS \"Owner\" \
+         FROM pg_catalog.pg_index i \
+         JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+         JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = ic.relnamespace \
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
+           AND pg_catalog.pg_table_is_visible(ic.oid){pattern} \
+         ORDER BY 1, 2",
+        pattern = pattern,
+    );
+    match query(connection, &sql).await {
         Ok(set) => Outcome::Rows(vec![set]),
         Err(error) => Outcome::Error(error.message()),
     }
@@ -196,14 +258,23 @@ async fn list_schemas(connection: Option<&DbConnection>) -> Outcome {
     }
 }
 
-async fn list_functions(connection: Option<&DbConnection>) -> Outcome {
-    let sql = "SELECT n.nspname AS \"Schema\", p.proname AS \"Name\", \
-               pg_catalog.pg_get_function_arguments(p.oid) AS \"Arguments\", \
-               pg_catalog.pg_get_userbyid(p.proowner) AS \"Owner\" \
-               FROM pg_catalog.pg_proc p \
-               JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-               ORDER BY 1, 2";
-    match query(connection, sql).await {
+async fn list_functions(connection: Option<&DbConnection>, arg: Option<&String>) -> Outcome {
+    let pattern = match arg {
+        Some(pattern) => format!(" AND p.proname LIKE {}", like_pattern(pattern)),
+        None => String::new(),
+    };
+    let sql = format!(
+        "SELECT n.nspname AS \"Schema\", p.proname AS \"Name\", \
+         pg_catalog.pg_get_function_arguments(p.oid) AS \"Arguments\", \
+         pg_catalog.pg_get_userbyid(p.proowner) AS \"Owner\" \
+         FROM pg_catalog.pg_proc p \
+         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
+           AND pg_catalog.pg_function_is_visible(p.oid){pattern} \
+         ORDER BY 1, 2",
+        pattern = pattern,
+    );
+    match query(connection, &sql).await {
         Ok(set) => Outcome::Rows(vec![set]),
         Err(error) => Outcome::Error(error.message()),
     }
@@ -224,7 +295,7 @@ async fn describe(connection: Option<&DbConnection>, args: &[String], plus: bool
         return Outcome::Error("not connected".into());
     };
     match args.first() {
-        None => list_relations(Some(connection), "t").await,
+        None => list_relations(Some(connection), "t", args.first()).await,
         Some(name) => {
             let (schema, relname) = split_name(name);
             match connection
@@ -246,6 +317,14 @@ fn split_name(name: &str) -> (Option<String>, String) {
     }
 }
 
+/// psql's visibility test: `pg_table_is_visible` covers every relkind here.
+const VISIBILITY: &str = "pg_catalog.pg_table_is_visible(c.oid)";
+
+/// `\dt` / `\dv` / `\dm` / `\ds` pattern: `*` becomes `%`, quotes doubled.
+fn like_pattern(pattern: &str) -> String {
+    format!("'{}'", pattern.replace('\'', "''").replace('*', "%"))
+}
+
 pub fn help_text() -> String {
     [
         "\\l list databases        :connect <url> switch connection",
@@ -254,6 +333,8 @@ pub fn help_text() -> String {
         "\\df functions             \\du roles           \\d [name] relation detail",
         "\\x toggle expanded        \\timing toggle      \\conninfo connection info",
         "\\set / \\unset variables   \\echo text          \\q quit",
+        "\\copy table from/to file  \\o [file] output    \\i file run script",
+        "\\watch N repeat query     \\pset name value    \\e open $EDITOR",
         "SQL lines run normally; :var interpolates in SQL and backslash commands.",
     ]
     .join("\n")

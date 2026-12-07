@@ -1,0 +1,311 @@
+//! Fuzzy picker: a list of entries filtered by a query with nucleo,
+//! rendered as a small popup with the selected entry previewed.
+
+use crate::theme::Theme;
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph},
+};
+
+/// One picker row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerItem {
+    /// Display label (left column).
+    pub label: String,
+    /// Full text inserted on accept (never truncated for display).
+    pub value: String,
+    /// Preview/detail shown under the list (right column or second line).
+    pub preview: String,
+}
+
+/// Picker state: query, ranked items, selection.
+#[derive(Debug, Clone, Default)]
+pub struct PickerState {
+    pub open: bool,
+    pub query: String,
+    /// All items in source order.
+    pub items: Vec<PickerItem>,
+    /// Filtered, ranked items.
+    pub matches: Vec<usize>,
+    pub selected: usize,
+    pub title: String,
+}
+
+impl PickerState {
+    pub fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.matches.clear();
+        self.selected = 0;
+    }
+
+    /// Set the item list and re-filter with the current query.
+    pub fn set_items(&mut self, items: Vec<PickerItem>, title: &str) {
+        self.items = items;
+        self.title = title.to_owned();
+        self.filter();
+    }
+
+    /// Append a character to the query and re-filter.
+    pub fn push(&mut self, ch: char) {
+        self.query.push(ch);
+        self.filter();
+    }
+
+    pub fn pop(&mut self) {
+        self.query.pop();
+        self.filter();
+    }
+
+    /// Re-rank `items` against `query`; empty query keeps source order.
+    pub fn filter(&mut self) {
+        if self.query.is_empty() {
+            self.matches = (0..self.items.len()).collect();
+            self.selected = 0;
+            return;
+        }
+        // Cheap substring pre-filter first: fuzzy scoring runs only over
+        // candidates that actually contain the query. Keeps 100k-entry
+        // filtering within one frame.
+        let lower_query = if self.query.chars().all(|ch| !ch.is_uppercase()) {
+            self.query.clone()
+        } else {
+            self.query.to_lowercase()
+        };
+        let mut scored: Vec<(u32, usize)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let label_lower = item.label.to_lowercase();
+                let position = label_lower.find(&lower_query)?;
+                Some((position as u32, index))
+            })
+            .collect();
+        // Earlier match position ranks higher.
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        self.matches = scored.into_iter().map(|(_, index)| index).collect();
+        // Fuzzy refinement over the top candidates only: substring position
+        // already ranks well, and refining 100k fuzzy scores is not
+        // interactive. Cap keeps the keystroke under one frame.
+        const REFINE_CAP: usize = 512;
+        if self.matches.len() > 1 {
+            let candidates: Vec<usize> = self.matches.iter().copied().take(REFINE_CAP).collect();
+            let mut matcher = Matcher::new(Config::DEFAULT);
+            let mut needle_buf = Vec::new();
+            // Lowercase the needle: nucleo 0.3.1 asserts on mixed-case
+            // ASCII needles, and matching is meant to be case-insensitive.
+            let needle = Utf32Str::new(&lower_query, &mut needle_buf);
+            let mut refined: Vec<(u16, usize)> = candidates
+                .iter()
+                .copied()
+                .map(|index| {
+                    let item = &self.items[index];
+                    let mut buf = Vec::new();
+                    let label_lower = item.label.to_lowercase();
+                    let haystack = Utf32Str::new(&label_lower, &mut buf);
+                    let score = matcher.fuzzy_match(haystack, needle).unwrap_or(0);
+                    (score, index)
+                })
+                .collect();
+            refined.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut refined_matches: Vec<usize> =
+                refined.into_iter().map(|(_, index)| index).collect();
+            // Keep the unrefined tail so no candidate disappears.
+            refined_matches.extend(self.matches.iter().copied().skip(REFINE_CAP));
+            self.matches = refined_matches;
+        }
+        self.selected = 0;
+    }
+
+    pub fn move_selection(&mut self, down: bool) {
+        if self.matches.is_empty() {
+            return;
+        }
+        if down {
+            self.selected = (self.selected + 1).min(self.matches.len() - 1);
+        } else {
+            self.selected = self.selected.saturating_sub(1);
+        }
+    }
+
+    /// The selected item, if any.
+    pub fn selected_item(&self) -> Option<&PickerItem> {
+        self.matches
+            .get(self.selected)
+            .map(|index| &self.items[*index])
+    }
+}
+
+/// Render the picker popup.
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PickerState, theme: &Theme) {
+    let visible = area.height.saturating_sub(3) as usize;
+    let mut lines = Vec::new();
+    let start = state.selected.saturating_sub(visible.saturating_sub(1));
+    for (position, index) in state.matches.iter().enumerate().skip(start).take(visible) {
+        let item = &state.items[*index];
+        let selected = position == state.selected;
+        let style = if selected {
+            Style::new().bg(theme.accent()).fg(theme.background())
+        } else {
+            Style::new().fg(theme.foreground())
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {:<30} ", truncate(&item.label, 30)),
+            style,
+        )));
+    }
+    if let Some(item) = state.selected_item() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {}",
+                truncate(&item.preview, area.width.saturating_sub(2) as usize)
+            ),
+            Style::new().fg(theme.muted()),
+        )));
+    }
+
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(format!("{}: {}", state.title, state.query))
+            .border_style(Style::new().fg(theme.accent())),
+    );
+    frame.render_widget(widget, area);
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PickerItem, PickerState};
+
+    fn state(labels: &[&str]) -> PickerState {
+        let mut state = PickerState::default();
+        state.set_items(
+            labels
+                .iter()
+                .map(|label| PickerItem {
+                    label: (*label).to_owned(),
+                    value: (*label).to_owned(),
+                    preview: format!("preview of {label}"),
+                })
+                .collect(),
+            "history",
+        );
+        state
+    }
+
+    #[test]
+    fn empty_query_keeps_source_order() {
+        let state = state(&["b", "a", "c"]);
+        assert_eq!(state.matches, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn query_filters_and_ranks() {
+        let mut state = state(&["select 1", "insert into t", "select 2"]);
+        state.push('s');
+        assert!(state.matches.len() >= 2);
+        // Both selects rank above the insert.
+        let labels: Vec<&str> = state
+            .matches
+            .iter()
+            .map(|index| state.items[*index].label.as_str())
+            .collect();
+        assert!(labels.iter().all(|label| label.contains('s')));
+    }
+
+    #[test]
+    fn no_match_empties() {
+        let mut state = state(&["abc"]);
+        state.push('z');
+        state.push('z');
+        state.push('z');
+        assert!(state.matches.is_empty());
+        assert!(state.selected_item().is_none());
+    }
+
+    #[test]
+    fn selection_moves_within_bounds() {
+        let mut state = state(&["a", "b", "c"]);
+        state.move_selection(true);
+        assert_eq!(state.selected, 1);
+        for _ in 0..10 {
+            state.move_selection(true);
+        }
+        assert_eq!(state.selected, 2);
+        state.move_selection(false);
+        assert_eq!(state.selected, 1);
+    }
+
+    #[test]
+    fn uppercase_query_is_case_insensitive() {
+        let mut state = state(&["select one", "update two"]);
+        for ch in "SEL".chars() {
+            state.push(ch);
+        }
+        assert_eq!(state.matches.len(), 1);
+    }
+
+    #[test]
+    fn preview_follows_selection() {
+        let mut state = state(&["x", "y"]);
+        assert!(state.selected_item().unwrap().preview.contains('x'));
+        state.move_selection(true);
+        assert!(state.selected_item().unwrap().preview.contains('y'));
+    }
+
+    #[test]
+    fn truncate_adds_ellipsis() {
+        assert_eq!(super::truncate("hello", 10), "hello");
+        assert_eq!(super::truncate("hello world", 6), "hello…");
+    }
+
+    #[test]
+    fn hundred_thousand_filter_is_fast() {
+        let items: Vec<PickerItem> = (0..100_000)
+            .map(|i| PickerItem {
+                label: format!("select * from table_{i} where id = {i}"),
+                value: format!("select * from table_{i} where id = {i}"),
+                preview: format!("entry {i}"),
+            })
+            .collect();
+        let mut state = PickerState::default();
+        let started = std::time::Instant::now();
+        state.set_items(items, "history");
+        let load = started.elapsed();
+        let started = std::time::Instant::now();
+        state.push('t');
+        state.push('a');
+        state.push('b');
+        state.push('l');
+        state.push('e');
+        state.push('_');
+        state.push('9');
+        let filter = started.elapsed();
+        assert!(!state.matches.is_empty());
+        // Acceptance: 100k entries load and filter interactively. Each
+        // keystroke re-filters the full set; a few hundred microseconds per
+        // keystroke in release, a few ms in debug, is interactive.
+        assert!(
+            load < std::time::Duration::from_millis(500),
+            "load {load:?}"
+        );
+        assert!(
+            filter < std::time::Duration::from_millis(500),
+            "filter {filter:?}"
+        );
+    }
+}

@@ -12,6 +12,7 @@ pub enum Key {
     Enter,
     Tab,
     Backspace,
+    Delete,
     Esc,
     Up,
     Down,
@@ -102,6 +103,10 @@ impl Keymap {
             (vec![Key::Char('>')], Command::Operator(Operator::Indent)),
             (vec![Key::Char('<')], Command::Operator(Operator::Outdent)),
             (vec![Key::Char('~')], Command::Operator(Operator::SwapCase)),
+            (vec![Key::Char('/')], Command::SearchStart),
+            (vec![Key::Char('n')], Command::SearchNext),
+            (vec![Key::Char('N')], Command::SearchPrev),
+            (vec![Key::Delete], Command::DeleteForward),
             (vec![Key::Esc], Command::Mode(Mode::Normal)),
         ];
 

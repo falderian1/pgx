@@ -60,7 +60,7 @@ fn cell_str(row: &[Option<String>], columns: &[String], name: &str) -> Option<St
     row.get(idx).and_then(|v| v.clone())
 }
 
-fn make_node(
+pub fn make_node(
     id: String,
     parent: Option<String>,
     kind: NodeKind,
@@ -296,6 +296,7 @@ impl DbConnection {
 
     /// `\d [name]` / `\d+ [name]`: detail for a possibly schema-qualified
     /// relation name, resolving `search_path` when the schema is omitted.
+    /// Errors when no such relation exists.
     pub async fn detail_by_name(
         &self,
         schema: Option<&str>,
@@ -306,13 +307,8 @@ impl DbConnection {
             Some(schema) => (schema.to_owned(), relname.to_owned()),
             None => self.resolve_relation(relname).await?,
         };
-        let node = make_node(
-            format!("{schema}.{relname}"),
-            None,
-            NodeKind::Table,
-            relname,
-            false,
-        );
+        let rel = self.relation_kind(&schema, &relname).await?;
+        let node = make_node(format!("{schema}.{relname}"), None, rel, relname, false);
         self.relation_detail(&node, plus).await
     }
 
@@ -336,12 +332,41 @@ impl DbConnection {
         found.ok_or_else(|| DbError::msg(format!("relation \"{relname}\" not found")))
     }
 
+    /// Relation kind for a qualified name; errors when the relation is absent.
+    async fn relation_kind(&self, schema: &str, relname: &str) -> Result<NodeKind, DbError> {
+        let sql = format!(
+            "SELECT c.relkind AS kind \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relname = {relname} AND n.nspname = {schema}",
+            relname = quote(relname),
+            schema = quote(schema),
+        );
+        let sets = self.run(&sql, CATALOG_CAP).await?;
+        let kind = sets
+            .first()
+            .map(|set| (set.rows.first(), &set.columns))
+            .and_then(|(row, columns)| row.map(|row| (row, columns)))
+            .and_then(|(row, columns)| cell_str(row, columns, "kind"))
+            .unwrap_or_default();
+        match kind.as_str() {
+            "r" | "p" => Ok(NodeKind::Table),
+            "v" => Ok(NodeKind::View),
+            "m" => Ok(NodeKind::MatView),
+            "S" => Ok(NodeKind::Sequence),
+            _ => Err(DbError::msg(format!(
+                "relation \"{schema}.{relname}\" not found"
+            ))),
+        }
+    }
+
     async fn relation_detail(&self, node: &CatalogNode, plus: bool) -> Result<String, DbError> {
         let schema = quote(parent_id_schema(&node.id));
         let relname = quote(&node.label);
         let mut out = String::new();
         out.push_str(&format!(
-            "Table {}.{}\n",
+            "{}{}.{}\n",
+            kind_word(&node.kind),
             parent_id_schema(&node.id),
             node.label
         ));
@@ -416,7 +441,7 @@ impl DbConnection {
             append_constraints(&mut out, &set.rows, &set.columns);
         }
 
-        // Total relation size (psql shows it for `\d+` only).
+        // Total relation size (psql shows it for `\d+` on non-empty relations).
         if plus {
             let size_sql = format!(
                 "SELECT pg_catalog.pg_size_pretty( \
@@ -431,6 +456,7 @@ impl DbConnection {
             if let Some(set) = sets.first()
                 && let Some(row) = set.rows.first()
                 && let Some(total) = cell_str(row, &set.columns, "total")
+                && total != "0 bytes"
             {
                 out.push_str(&format!("Total size: {total}\n"));
             }

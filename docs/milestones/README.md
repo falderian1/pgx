@@ -15,7 +15,7 @@ Status lives here only; do not duplicate it in the milestone files.
 | License | Personal project, no public license file required |
 | Packaging | AUR; `.deb` is out of scope |
 
-Remaining §11 items still open: run keys (blocks M2), theme importer vs built-in (blocks M10).
+Both §11 items are settled: run keys stay `Alt-Enter` / `<space>r`; themes are built-in only, no importer.
 
 ## Status
 
@@ -27,11 +27,11 @@ Remaining §11 items still open: run keys (blocks M2), theme importer vs built-i
 | 4 | [M3](M3-connect-run.md) | Connect, split, run, cancel, transactions, errors | M1, M2 | Done — local checks pass, live DB test pending |
 | 5 | [M4](M4-results-grid.md) | Virtualized result grid and inspector | M3 | Done — local checks pass |
 | 6 | [M5](M5-schema-browser.md) | Catalog tree, filter, detail, quick SELECT | M3 | Done — local checks pass, live DB test pending |
-| 7 | [M6](M6-psql-tier1.md) | Tier 1 backslash commands, `:var`, `-c`/`-f` | M3, M5 | Not started |
-| 8 | [M7](M7-autocomplete.md) | Catalog cache + context-aware completion | M2, M5 | Not started |
-| 9 | [M8](M8-history-snippets.md) | JSONL history, snippets, buffers | M2, M3 | Not started |
-| 10 | [M9](M9-export-pager-psql2.md) | Export formats, clipboard, pager, Tier 2 | M3, M4, M6 | Not started |
-| 11 | [M10](M10-polish-release.md) | EXPLAIN, NOTIFY, guards, help, man, AUR | all | Not started |
+| 7 | [M6](M6-psql-tier1.md) | Tier 1 backslash commands, `:var`, `-c`/`-f` | M3, M5 | Done |
+| 8 | [M7](M7-autocomplete.md) | Catalog cache + context-aware completion | M2, M5 | Done |
+| 9 | [M8](M8-history-snippets.md) | JSONL history, snippets, buffers | M2, M3 | Done |
+| 10 | [M9](M9-export-pager-psql2.md) | Export formats, clipboard, pager, Tier 2 | M3, M4, M6 | Done |
+| 11 | [M10](M10-polish-release.md) | EXPLAIN, NOTIFY, guards, help, man, AUR | all | Done |
 
 Cycles are ordinal, not dates. M5 may run parallel with M4 once M3 lands.
 

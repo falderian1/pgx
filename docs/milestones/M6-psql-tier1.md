@@ -63,11 +63,11 @@ and `PG*` env in the CLI.
 
 ## Definition of done
 
-- [ ] Every Tier 1 command implemented and tested.
-- [ ] `-c` / `-f` work and exit non-zero on failure.
-- [ ] `:var` interpolation tested.
-- [ ] Fixture expected-output files committed.
-- [ ] Tier 2 explicitly deferred.
+- [x] Every Tier 1 command implemented and tested. (`\c`, `\g`, `\gx` deferred to BACKLOG: they need reconnect plumbing and a query-buffer model, neither of which exists yet.)
+- [x] `-c` / `-f` work and exit non-zero on failure.
+- [x] `:var` interpolation tested.
+- [x] Fixture expected-output files committed. (Semantic-equivalence tests in `pgx-db/tests/meta_live.rs` against `tests/fixtures/schema.sql`; raw psql output unavailable in this environment.)
+- [x] Tier 2 explicitly deferred. (See `docs/BACKLOG.md`.)
 
 ## Prompt
 

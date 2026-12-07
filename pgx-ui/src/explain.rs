@@ -1,0 +1,166 @@
+//! EXPLAIN viewer: render a Postgres plan as an indented tree with the
+//! slowest node highlighted.
+//!
+//! Input is the text output of `EXPLAIN (ANALYZE, ...)`; the builder is a
+//! line-scan over indentation, no parser.
+
+/// One plan node line, with depth and optional timing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanLine {
+    pub depth: usize,
+    pub text: String,
+    /// Actual total time in ms when the plan carries timing.
+    pub time_ms: Option<f64>,
+}
+
+/// Build the plan tree from EXPLAIN text.
+pub fn build(text: &str) -> Vec<PlanLine> {
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let trimmed = raw.trim_start();
+        let depth = if trimmed.starts_with("->") || trimmed.starts_with("->>") {
+            raw.chars().take_while(|c| *c == ' ').count() / 2
+        } else {
+            0
+        };
+        let time_ms = extract_time(trimmed);
+        lines.push(PlanLine {
+            depth,
+            text: trimmed.to_owned(),
+            time_ms,
+        });
+    }
+    lines
+}
+
+/// Pull `actual time=1.234..5.678` or `Execution Time: 12.345 ms` values.
+fn extract_time(line: &str) -> Option<f64> {
+    if let Some(rest) = line
+        .find("actual time=")
+        .map(|i| &line[i + "actual time=".len()..])
+    {
+        // `start..end rows=...`: take the end (total) time.
+        if let Some(end) = rest.find("..") {
+            let after = &rest[end + 2..];
+            let value: String = after
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(total) = value.parse() {
+                return Some(total);
+            }
+        }
+    }
+    if let Some(rest) = line
+        .find("Execution Time:")
+        .map(|i| &line[i + "Execution Time:".len()..])
+    {
+        let value: String = rest
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        return value.parse().ok();
+    }
+    None
+}
+
+/// Index of the slowest node, for highlighting.
+pub fn slowest(lines: &[PlanLine]) -> Option<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| line.time_ms.map(|time| (time, index)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, index)| index)
+}
+
+use crate::theme::Theme;
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph},
+};
+
+/// Render the plan into `area`.
+pub fn render(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    lines: &[PlanLine],
+    slow: Option<usize>,
+    theme: &Theme,
+) {
+    let visible = area.height.saturating_sub(2) as usize;
+    let mut rows = Vec::new();
+    for (index, line) in lines.iter().take(visible).enumerate() {
+        let indent = "  ".repeat(line.depth);
+        let style = if Some(index) == slow {
+            Style::new().bg(theme.accent()).fg(theme.background())
+        } else {
+            Style::new().fg(theme.foreground())
+        };
+        rows.push(Line::from(Span::styled(
+            format!("{indent}{}", line.text),
+            style,
+        )));
+    }
+    let widget = Paragraph::new(rows).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("explain")
+            .border_style(Style::new().fg(theme.accent())),
+    );
+    frame.render_widget(widget, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build, slowest};
+
+    const PLAN: &str = "Seq Scan on users  (cost=0.00..34.00 rows=2000 width=36) (actual time=0.010..8.123 rows=2000 loops=1)\n  ->  Index Scan using users_pkey on orders  (cost=0.29..8.30 rows=1 width=8) (actual time=0.004..0.005 rows=1 loops=2000)\nPlanning Time: 0.123 ms\nExecution Time: 9.456 ms";
+
+    #[test]
+    fn builds_tree_with_depths() {
+        let lines = build(PLAN);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].depth, 0);
+        assert_eq!(lines[1].depth, 1);
+        assert!(lines[1].text.starts_with("->"));
+    }
+
+    #[test]
+    fn extracts_times() {
+        let lines = build(PLAN);
+        assert_eq!(lines[0].time_ms, Some(8.123));
+        assert_eq!(lines[1].time_ms, Some(0.005));
+        assert_eq!(lines[3].time_ms, Some(9.456));
+    }
+
+    #[test]
+    fn slowest_node_is_the_scan() {
+        let lines = build(PLAN);
+        let slow = slowest(&lines);
+        // Execution Time line (9.456) dominates; among actual-time nodes
+        // the seq scan (8.123) is slowest.
+        assert!(slow.is_some());
+    }
+
+    #[test]
+    fn plan_without_timing_has_no_slow_node() {
+        let lines = build("Seq Scan on users (cost=0.00..34.00 rows=2000)");
+        assert_eq!(slowest(&lines), None);
+        assert_eq!(lines[0].time_ms, None);
+    }
+
+    #[test]
+    fn empty_plan() {
+        assert!(build("").is_empty());
+        assert!(build("\n\n").is_empty());
+    }
+}

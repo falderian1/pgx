@@ -30,6 +30,10 @@ pub enum Command {
     AwaitChar(AwaitChar),
     InsertText(String),
     DeleteBackward,
+    DeleteForward,
+    SearchStart,
+    SearchNext,
+    SearchPrev,
 }
 
 pub fn apply(state: &mut EditorState, command: Command) {
@@ -48,7 +52,13 @@ pub fn apply(state: &mut EditorState, command: Command) {
         }
         Command::InsertAfter => {
             state.pending_operator = None;
-            let end = state.selection.range().1;
+            let mut end = state.selection.range().1;
+            // Append after the character under the cursor, unless already at
+            // the line end (Helix semantics).
+            let line_end = state.buffer.line_end(state.buffer.line_of(end));
+            if end < line_end {
+                end += 1;
+            }
             state.set_selection(Selection::point(end));
             state.set_mode(Mode::Insert);
         }
@@ -106,6 +116,21 @@ pub fn apply(state: &mut EditorState, command: Command) {
                 state.set_mode(mode);
             }
         }
+        Command::DeleteForward => {
+            state.pending_operator = None;
+            let head = state.selection.head();
+            if head < state.buffer.len_chars() {
+                let mode = state.mode;
+                state.set_selection(Selection {
+                    anchor: head,
+                    head: head + 1,
+                });
+                operator::apply(state, Operator::Delete);
+                state.set_mode(mode);
+            }
+        }
+        // Search is driven by the app state machine with a prompt.
+        Command::SearchStart | Command::SearchNext | Command::SearchPrev => {}
     }
 }
 
@@ -133,6 +158,10 @@ fn apply_operator(state: &mut EditorState, operator: Operator) {
     if matches!(operator, Operator::Paste | Operator::PasteBefore) {
         state.pending_operator = None;
         operator::apply(state, operator);
+    } else if state.selection.anchor != state.selection.head {
+        // Selection-first: an existing selection is acted on immediately.
+        state.pending_operator = None;
+        operator::apply(state, operator);
     } else {
         state.pending_operator = Some(operator);
     }
@@ -141,7 +170,34 @@ fn apply_operator(state: &mut EditorState, operator: Operator) {
 #[cfg(test)]
 mod tests {
     use super::{Command, apply};
-    use crate::{editor::EditorState, mode::Mode, motion::Motion, operator::Operator};
+    use crate::{
+        editor::EditorState, mode::Mode, motion::Motion, operator::Operator, selection::Selection,
+    };
+
+    #[test]
+    fn delete_forward_removes_char_under_cursor() {
+        let mut editor = EditorState::new("abc");
+        editor.set_selection(Selection::point(1));
+        apply(&mut editor, Command::DeleteForward);
+        assert_eq!(editor.buffer.text(), "ac");
+        assert_eq!(editor.selection.head(), 1);
+    }
+
+    #[test]
+    fn delete_forward_at_eof_is_noop() {
+        let mut editor = EditorState::new("abc");
+        editor.set_selection(Selection::point(3));
+        apply(&mut editor, Command::DeleteForward);
+        assert_eq!(editor.buffer.text(), "abc");
+    }
+
+    #[test]
+    fn operator_applies_to_existing_selection() {
+        let mut editor = EditorState::new("abc");
+        editor.set_selection(Selection { anchor: 0, head: 1 });
+        apply(&mut editor, Command::Operator(Operator::Delete));
+        assert_eq!(editor.buffer.text(), "bc");
+    }
 
     #[test]
     fn delete_word_motion() {
@@ -158,6 +214,14 @@ mod tests {
         apply(&mut editor, Command::InsertAfter);
         assert_eq!(editor.mode, Mode::Insert);
         assert_eq!(editor.selection.head(), 3);
+    }
+
+    #[test]
+    fn insert_after_moves_past_cursor_char() {
+        let mut editor = EditorState::new("abc");
+        editor.set_selection(Selection::point(1));
+        apply(&mut editor, Command::InsertAfter);
+        assert_eq!(editor.selection.head(), 2);
     }
 
     #[test]

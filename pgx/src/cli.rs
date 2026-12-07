@@ -8,16 +8,18 @@ use anyhow::Result;
 use pgx_db::{
     config::ConnectionConfig,
     exec::DbConnection,
+    history::{History, HistoryEntry, mask_secrets},
     meta::{self, Vars},
     result::ResultSet,
 };
-use std::fs;
+use std::{fs, path::PathBuf};
 
 /// Parse `-c`/`-f` flags from raw args, returning the SQL text and a
 /// remaining connection argument (URL) if one was given positionally.
 pub fn parse_args(args: &[String]) -> Result<Option<CliRun>, String> {
     let mut mode = None;
     let mut positional: Option<String> = None;
+    let mut read_only = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -36,8 +38,8 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliRun>, String> {
                 index += 2;
             }
             "--read-only" => {
-                // Arrives in M10; rejected here so it cannot silently no-op.
-                return Err("--read-only arrives in M10".to_owned());
+                read_only = true;
+                index += 1;
             }
             other => {
                 if other.starts_with('-') {
@@ -53,6 +55,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliRun>, String> {
     Ok(mode.map(|mode| CliRun {
         mode,
         url: positional,
+        read_only,
     }))
 }
 
@@ -64,6 +67,8 @@ pub enum CliMode {
 pub struct CliRun {
     pub mode: CliMode,
     pub url: Option<String>,
+    /// `--read-only`: reject writes client-side and set the server flag.
+    pub read_only: bool,
 }
 
 /// Run one-shot CLI mode; `Err(message)` prints to stderr and exits 1.
@@ -93,6 +98,13 @@ pub async fn run(run: CliRun) -> anyhow::Result<()> {
         }
     };
 
+    if run.read_only
+        && let Err(error) = connection.set_read_only().await
+    {
+        eprintln!("pgx: --read-only not accepted by server: {error}");
+        std::process::exit(1);
+    }
+
     // `\set` must take effect before later lines interpolate `:var`, so walk
     // the script line by line and interpolate against the live variable set.
     // Consecutive SQL lines accumulate into one block so multi-line statements
@@ -100,11 +112,26 @@ pub async fn run(run: CliRun) -> anyhow::Result<()> {
     let mut vars = Vars::default();
     let mut failed = false;
     let mut block = String::new();
+    let mut sink = HistorySink {
+        history: History::default(),
+        path: History::default_path(),
+        connection_tag: config.masked(),
+    };
+    let mut output: Option<PathBuf> = None;
     for raw in sql.lines() {
         if raw.trim_start().starts_with('\\') {
-            failed = run_sql_block(&connection, &config, &mut vars, &mut block).await || failed;
+            failed = run_sql_block(
+                &connection,
+                &config,
+                &mut vars,
+                &mut output,
+                &mut block,
+                &mut sink,
+            )
+            .await
+                || failed;
             for line in &meta::parse_with_vars(raw, &vars.as_map()) {
-                match run_line(&connection, &config, &mut vars, line).await {
+                match run_line(&connection, &config, &mut vars, &mut output, line).await {
                     Step::Quit => return Ok(()),
                     Step::Failed => failed = true,
                     Step::Ok => {}
@@ -117,7 +144,16 @@ pub async fn run(run: CliRun) -> anyhow::Result<()> {
             block.push_str(&meta::interpolate_line(raw, &vars.as_map()));
         }
     }
-    failed = run_sql_block(&connection, &config, &mut vars, &mut block).await || failed;
+    failed = run_sql_block(
+        &connection,
+        &config,
+        &mut vars,
+        &mut output,
+        &mut block,
+        &mut sink,
+    )
+    .await
+        || failed;
     if failed {
         std::process::exit(1);
     }
@@ -130,22 +166,48 @@ enum Step {
     Quit,
 }
 
+/// Everything history recording needs, bundled to keep signatures small.
+struct HistorySink {
+    history: History,
+    path: Option<PathBuf>,
+    connection_tag: String,
+}
+
 /// Run accumulated SQL lines as one block; returns true on error.
 async fn run_sql_block(
     connection: &DbConnection,
     config: &ConnectionConfig,
     vars: &mut Vars,
+    output: &mut Option<PathBuf>,
     block: &mut String,
+    sink: &mut HistorySink,
 ) -> bool {
     if block.trim().is_empty() {
         block.clear();
         return false;
     }
-    let line = meta::Line::Sql(std::mem::take(block));
-    matches!(
-        run_line(connection, config, vars, &line).await,
+    let sql = std::mem::take(block);
+    let line = meta::Line::Sql(sql.clone());
+    let started = std::time::Instant::now();
+    let failed = matches!(
+        run_line(connection, config, vars, output, &line).await,
         Step::Failed
-    )
+    );
+    let entry = HistoryEntry {
+        sql: mask_secrets(&sql),
+        connection: sink.connection_tag.clone(),
+        at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        duration_ms: started.elapsed().as_millis() as u64,
+        success: !failed,
+    };
+    sink.history.record(entry.clone());
+    if let Some(path) = &sink.path {
+        History::append(path, &entry);
+    }
+    failed
 }
 
 /// Execute one parsed line, printing output.
@@ -153,18 +215,47 @@ async fn run_line(
     connection: &DbConnection,
     config: &ConnectionConfig,
     vars: &mut Vars,
+    output: &mut Option<std::path::PathBuf>,
     line: &meta::Line,
 ) -> Step {
     let outcome = meta::commands::execute(Some(connection), line, Some(config), vars).await;
     match outcome {
         meta::commands::Outcome::Rows(sets) => {
-            for set in &sets {
-                print_set(set);
+            match output {
+                Some(path) => {
+                    for set in &sets {
+                        if let Err(error) = write_set_to_file(path, set) {
+                            eprintln!("pgx: {error}");
+                            return Step::Failed;
+                        }
+                    }
+                }
+                None => {
+                    for set in &sets {
+                        print_set(set);
+                    }
+                }
             }
             Step::Ok
         }
         meta::commands::Outcome::Text(text) => {
-            println!("{text}");
+            match output {
+                Some(path) => {
+                    if let Err(error) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .and_then(|mut file| {
+                            use std::io::Write;
+                            writeln!(file, "{text}")
+                        })
+                    {
+                        eprintln!("pgx: {error}");
+                        return Step::Failed;
+                    }
+                }
+                None => println!("{text}"),
+            }
             Step::Ok
         }
         meta::commands::Outcome::Error(message) => {
@@ -173,7 +264,89 @@ async fn run_line(
         }
         meta::commands::Outcome::Quit => Step::Quit,
         meta::commands::Outcome::Expanded(_) | meta::commands::Outcome::Silent => Step::Ok,
+        meta::commands::Outcome::Connect(_) => {
+            eprintln!("pgx: \\c is interactive only; pass a connection URL as the first argument");
+            Step::Failed
+        }
+        meta::commands::Outcome::Include(path) => match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                for included in meta::parse_with_vars(&text, &vars.as_map()) {
+                    let step =
+                        Box::pin(run_line(connection, config, vars, output, &included)).await;
+                    if !matches!(step, Step::Ok) {
+                        return step;
+                    }
+                }
+                Step::Ok
+            }
+            Err(error) => {
+                eprintln!("pgx: cannot read {path}: {error}");
+                Step::Failed
+            }
+        },
+        meta::commands::Outcome::Output(path) => {
+            *output = path.map(std::path::PathBuf::from);
+            match output {
+                Some(path) => println!("output redirected to {}", path.display()),
+                None => println!("output restored to stdout"),
+            }
+            Step::Ok
+        }
+        meta::commands::Outcome::Copy(args) => run_copy(connection, &args).await,
+        meta::commands::Outcome::Watch(count) => {
+            eprintln!("pgx: \\watch {count} needs a query-history model (backlog)");
+            Step::Failed
+        }
+        meta::commands::Outcome::Edit => {
+            eprintln!("pgx: \\e needs an interactive editor handoff (backlog)");
+            Step::Failed
+        }
+        meta::commands::Outcome::Pset(name, value) => {
+            eprintln!("pgx: \\pset {name}={value} recorded; rendering ignores it (backlog)");
+            Step::Ok
+        }
     }
+}
+
+/// `\copy table from/to 'file' [with (…)]`: client-side CSV.
+async fn run_copy(connection: &DbConnection, args: &[String]) -> Step {
+    // Shape: <table> from|to '<file>'
+    let (Some(table), Some(direction), Some(path)) = (args.first(), args.get(1), args.get(2))
+    else {
+        eprintln!("pgx: \\copy expects: \\copy table from|to 'file'");
+        return Step::Failed;
+    };
+    let path = path.trim_matches('\'');
+    let direction = direction.to_ascii_lowercase();
+    let result = if direction == "from" {
+        pgx_db::copy::copy_csv_from_file(connection, table, std::path::Path::new(path)).await
+    } else if direction == "to" {
+        pgx_db::copy::copy_out_to_file(
+            connection,
+            &format!("COPY {table} TO STDOUT WITH (FORMAT csv, HEADER true)"),
+            std::path::Path::new(path),
+        )
+        .await
+    } else {
+        eprintln!("pgx: \\copy direction must be from or to");
+        return Step::Failed;
+    };
+    match result {
+        Ok(count) => {
+            println!("{count} units copied to {path}");
+            Step::Ok
+        }
+        Err(error) => {
+            eprintln!("pgx: {error}");
+            Step::Failed
+        }
+    }
+}
+
+/// Write one result set to a file in CSV.
+fn write_set_to_file(path: &std::path::Path, set: &ResultSet) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    pgx_db::export::write_set(&mut file, set, pgx_db::export::Format::Csv)
 }
 
 /// Print a result set as aligned plain text, psql-style enough for scripts.

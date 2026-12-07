@@ -2,6 +2,7 @@ mod action;
 mod cli;
 mod config;
 mod event;
+mod guard;
 
 use action::{Action, AppState};
 use anyhow::Result;
@@ -21,7 +22,13 @@ use pgx_db::{
     meta,
     result::ResultSet,
 };
-use pgx_ui::{command, editor, layout::compute, results, status, theme::Theme, tree, which_key};
+use pgx_ui::{
+    command, editor,
+    layout::{Pane, compute},
+    results, status,
+    theme::Theme,
+    tree, which_key,
+};
 use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect};
 use signal_hook::{consts::SIGTERM, iterator::Signals};
 use std::{
@@ -72,6 +79,7 @@ async fn real_main() -> Result<()> {
         cli::run(cli_run).await?;
         return Ok(());
     }
+    let cli_read_only = args.iter().any(|arg| arg == "--read-only");
     let mut connection_config = match args.first() {
         Some(url) => ConnectionConfig::from_url(url)?,
         None => ConnectionConfig::from_env(),
@@ -93,12 +101,35 @@ async fn real_main() -> Result<()> {
     let mut state = AppState::default();
     state.layout.tree_width = config.tree_width;
     state.layout.editor_height = config.editor_height;
+    // History and snippets load off the event loop before the UI starts;
+    // both are small files and failures degrade to empty state.
+    if let Some(path) = state.history_path.clone() {
+        state.history = pgx_db::history::History::load(&path);
+    }
+    if let Some(path) = pgx_db::snippets::Snippets::default_path() {
+        state.snippets = pgx_db::snippets::Snippets::load(&path);
+    }
+    // --read-only: server-side enforcement on the main connection.
+    if cli_read_only
+        && let Some(connection) = db.as_ref()
+        && connection.set_read_only().await.is_ok()
+    {
+        state.read_only = true;
+        state.status_message = "read-only".into();
+    }
+    // NOTIFY listener state: receiver + task, started on :listen. The task
+    // is aborted when a new :listen replaces it.
+    let mut notify_rx: Option<tokio::sync::mpsc::UnboundedReceiver<pgx_db::notify::Notification>> =
+        None;
+    let mut notify_task: Option<tokio::task::JoinHandle<()>> = None;
     if db.is_none() {
         state.status_message = "connection failed — :connect <url>".into();
     } else {
         state.pending_tree_refresh = true;
     }
     let theme = Theme::builtin(&config.theme);
+    state.theme = theme.clone();
+    state.theme_name = config.theme.clone();
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -119,7 +150,7 @@ async fn real_main() -> Result<()> {
         }
 
         if state.dirty {
-            terminal.draw(|frame| draw(frame, &state, &theme))?;
+            terminal.draw(|frame| draw(frame, &state))?;
             state.dirty = false;
         }
 
@@ -135,7 +166,33 @@ async fn real_main() -> Result<()> {
                 let size = terminal.size()?;
                 let area = Rect::new(0, 0, size.width, size.height);
                 let rects = compute(area, &state.layout);
+                // Read the click position before the event is consumed, so
+                // the reducer below sees the *previous* click while detecting
+                // a double click.
+                let click = match &event {
+                    Event::Mouse(mouse)
+                        if matches!(mouse.kind, ct_event::MouseEventKind::Down(_)) =>
+                    {
+                        Some((mouse.column, mouse.row))
+                    }
+                    _ => None,
+                };
                 let actions = event::from_event(event, &state, &rects, (size.width, size.height));
+                if let Some((column, row)) = click {
+                    // Remember the click so the next one can be detected as a
+                    // double click; a double click clears the slot so a third
+                    // click starts a new pair.
+                    let repeated = state.last_click.is_some_and(|(at, x, y)| {
+                        at.elapsed() < std::time::Duration::from_millis(400)
+                            && x == column
+                            && y == row
+                    });
+                    state.last_click = if repeated {
+                        None
+                    } else {
+                        Some((std::time::Instant::now(), column, row))
+                    };
+                }
                 for action in actions {
                     if matches!(action, Action::ForcePanic) {
                         panic!("forced panic test");
@@ -164,10 +221,56 @@ async fn real_main() -> Result<()> {
                     .pending_clipboard
                     .take()
                     .unwrap_or_else(|| state.editor.register.get().to_owned());
-                if let Some(clip) = clipboard.as_mut() {
-                    let _ = clip.set_text(clipboard_text);
+                if !clipboard_text.is_empty() {
+                    // arboard for the local session; OSC 52 escape for SSH
+                    // sessions where no clipboard server exists.
+                    let copied = clipboard
+                        .as_mut()
+                        .map(|clip| clip.set_text(clipboard_text.clone()).is_ok())
+                        .unwrap_or(false);
+                    if !copied {
+                        osc52_copy(&clipboard_text);
+                    }
                 }
             }
+        }
+
+        if state.pending_cancel {
+            state.pending_cancel = false;
+            if let Some(connection) = db.as_ref() {
+                connection.cancel();
+            }
+        }
+
+        if let Some(channels) = state.pending_listen.take() {
+            match pgx_db::notify::start(&connection_config, &channels).await {
+                Ok((receiver, task)) => {
+                    if let Some(previous) = notify_task.take() {
+                        previous.abort();
+                    }
+                    notify_rx = Some(receiver);
+                    notify_task = Some(task);
+                    state.status_message = format!("listening on {}", channels.join(", "));
+                    state.dirty = true;
+                }
+                Err(error) => {
+                    state.status_message = format!("listen failed: {error}");
+                    state.dirty = true;
+                }
+            }
+        }
+
+        if let Some(receiver) = notify_rx.as_mut() {
+            while let Ok(notification) = receiver.try_recv() {
+                state.reduce(Action::DbEvent(DbEvent::Notify {
+                    channel: notification.channel,
+                    payload: notification.payload,
+                }));
+            }
+        }
+
+        if state.toasts.tick() {
+            state.dirty = true;
         }
 
         if let Some(url) = state.pending_connect.take() {
@@ -208,6 +311,7 @@ async fn real_main() -> Result<()> {
                                 message: error.message(),
                                 position: error.position(),
                                 buffer_start: 0,
+                                txn: connection.transaction_status(),
                             });
                         }
                     }
@@ -236,6 +340,7 @@ async fn real_main() -> Result<()> {
                                     message: error.message(),
                                     position: error.position(),
                                     buffer_start: 0,
+                                    txn: connection.transaction_status(),
                                 });
                             }
                         }
@@ -268,6 +373,7 @@ async fn real_main() -> Result<()> {
                                     message: error.message(),
                                     position: error.position(),
                                     buffer_start: 0,
+                                    txn: connection.transaction_status(),
                                 });
                             }
                         }
@@ -280,6 +386,13 @@ async fn real_main() -> Result<()> {
                 state.status_message = "unknown node".into();
                 state.dirty = true;
             }
+        }
+
+        if let Some(request) = state.pending_confirm.take() {
+            state.pending_run = Some(request);
+            state.running = true;
+            state.status_message = "running".into();
+            state.dirty = true;
         }
 
         if let Some(request) = state.pending_run.take() {
@@ -316,6 +429,7 @@ async fn real_main() -> Result<()> {
                                         message,
                                         position,
                                         buffer_start: request.start,
+                                        txn: connection.transaction_status(),
                                     });
                                 }
                             }
@@ -325,7 +439,12 @@ async fn real_main() -> Result<()> {
                     let mut vars = vars;
                     let mut last_sets: Vec<ResultSet> = Vec::new();
                     let mut last_error: Option<String> = None;
+                    let mut output_target: Option<std::path::PathBuf> = None;
+                    let mut last_sql: Option<String> = None;
                     for line in &lines {
+                        if let meta::Line::Sql(sql) = line {
+                            last_sql = Some(sql.clone());
+                        }
                         let outcome = meta::commands::execute(
                             Some(&connection),
                             line,
@@ -336,6 +455,10 @@ async fn real_main() -> Result<()> {
                         match outcome {
                             meta::commands::Outcome::Quit => {
                                 let _ = sender.send(DbEvent::Quit);
+                                return;
+                            }
+                            meta::commands::Outcome::Connect(url) => {
+                                let _ = sender.send(DbEvent::ReconnectRequest(url));
                                 return;
                             }
                             meta::commands::Outcome::Rows(sets) => last_sets = sets,
@@ -353,12 +476,126 @@ async fn real_main() -> Result<()> {
                             meta::commands::Outcome::Expanded(value) => {
                                 let _ = sender.send(DbEvent::SetExpanded(value));
                             }
+                            meta::commands::Outcome::Include(path) => {
+                                match std::fs::read_to_string(&path) {
+                                    Ok(text) => {
+                                        for line in meta::parse_with_vars(&text, &vars.as_map()) {
+                                            let outcome = meta::commands::execute(
+                                                Some(&connection),
+                                                &line,
+                                                Some(&config),
+                                                &mut vars,
+                                            )
+                                            .await;
+                                            match outcome {
+                                                meta::commands::Outcome::Rows(sets) => {
+                                                    last_sets = sets
+                                                }
+                                                meta::commands::Outcome::Text(text) => {
+                                                    let mut set = ResultSet::new(
+                                                        "meta".into(),
+                                                        std::time::Duration::from_secs(0),
+                                                    );
+                                                    set.columns = vec!["meta".into()];
+                                                    for line in text.lines() {
+                                                        set.rows.push(vec![Some(line.to_owned())]);
+                                                    }
+                                                    last_sets = vec![set];
+                                                }
+                                                meta::commands::Outcome::Error(message) => {
+                                                    last_error = Some(message)
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        last_error = Some(format!("cannot read {path}: {error}"));
+                                    }
+                                }
+                            }
+                            meta::commands::Outcome::Output(path) => {
+                                // Redirect subsequent output to a file; the
+                                // results pane still shows the last set, and
+                                // the status line records the target.
+                                output_target = path.map(std::path::PathBuf::from);
+                                last_sets = vec![ResultSet::new(
+                                    match &output_target {
+                                        Some(path) => format!("output → {}", path.display()),
+                                        None => "output → stdout".to_owned(),
+                                    },
+                                    std::time::Duration::from_secs(0),
+                                )];
+                            }
+                            meta::commands::Outcome::Watch(count) => {
+                                // Re-run the current SQL block up to N times.
+                                // Without a query-history model this repeats
+                                // the most recent SQL line in the buffer.
+                                if let Some(last_sql) = last_sql.as_deref() {
+                                    for _ in 1..count {
+                                        let line = meta::Line::Sql(last_sql.to_owned());
+                                        match meta::commands::execute(
+                                            Some(&connection),
+                                            &line,
+                                            Some(&config),
+                                            &mut vars,
+                                        )
+                                        .await
+                                        {
+                                            meta::commands::Outcome::Rows(sets) => last_sets = sets,
+                                            meta::commands::Outcome::Error(message) => {
+                                                last_error = Some(message);
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                } else {
+                                    last_error =
+                                        Some("\\watch: no previous query in this batch".into());
+                                }
+                            }
+                            meta::commands::Outcome::Edit => {
+                                last_error = Some(
+                                    "\\e needs an interactive editor handoff (backlog)".into(),
+                                );
+                            }
+                            meta::commands::Outcome::Pset(name, value) => {
+                                last_sets = vec![ResultSet::new(
+                                    format!("pset {name} = {value}"),
+                                    std::time::Duration::from_secs(0),
+                                )];
+                            }
+                            meta::commands::Outcome::Copy(args) => {
+                                last_error = run_tui_copy(&connection, &args).await.err();
+                            }
                             meta::commands::Outcome::Error(message) => last_error = Some(message),
                             meta::commands::Outcome::Silent => {}
                         }
                     }
                     let elapsed = started.elapsed();
                     let txn = connection.transaction_status();
+                    // Redirect the final result set to the file when \o set one.
+                    if let Some(path) = output_target.as_ref() {
+                        for set in &last_sets {
+                            let file = std::fs::File::create(path);
+                            match file {
+                                Ok(mut file) => {
+                                    if let Err(error) = pgx_db::export::write_set(
+                                        &mut file,
+                                        set,
+                                        pgx_db::export::Format::Csv,
+                                    ) {
+                                        last_error = Some(format!("export failed: {error}"));
+                                    }
+                                }
+                                Err(error) => {
+                                    last_error =
+                                        Some(format!("cannot write {}: {error}", path.display()));
+                                }
+                            }
+                        }
+                    }
                     let _ = sender.send(DbEvent::BatchDone {
                         sets: last_sets,
                         elapsed,
@@ -378,11 +615,119 @@ async fn real_main() -> Result<()> {
     Ok(())
 }
 
-fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
+/// OSC 52 clipboard escape: works over SSH where no clipboard daemon runs.
+///
+/// Emits `CSI 52;c;<base64>;BEL` on stdout. Terminals that do not support
+/// it ignore the sequence; those that do (kitty, wezterm, alacritty, foot,
+/// GNOME Terminal, tmux passthrough) copy the text.
+fn osc52_copy(text: &str) {
+    use std::io::Write;
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        encoded.push(CHARS[(triple >> 18) as usize & 63] as char);
+        encoded.push(CHARS[(triple >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            encoded.push(CHARS[(triple >> 6) as usize & 63] as char);
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() > 2 {
+            encoded.push(CHARS[triple as usize & 63] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    let mut stdout = std::io::stdout();
+    let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
+    let _ = stdout.flush();
+}
+
+/// `\copy table from|to 'file'` in the TUI: client-side CSV streaming.
+async fn run_tui_copy(
+    connection: &pgx_db::exec::DbConnection,
+    args: &[String],
+) -> Result<String, String> {
+    let (Some(table), Some(direction), Some(path)) = (args.first(), args.get(1), args.get(2))
+    else {
+        return Err("\\copy expects: \\copy table from|to 'file'".into());
+    };
+    let path = std::path::PathBuf::from(path.trim_matches('\''));
+    let direction = direction.to_ascii_lowercase();
+    let result = if direction == "from" {
+        pgx_db::copy::copy_csv_from_file(connection, table, &path).await
+    } else if direction == "to" {
+        pgx_db::copy::copy_out_to_file(
+            connection,
+            &format!("COPY {table} TO STDOUT WITH (FORMAT csv, HEADER true)"),
+            &path,
+        )
+        .await
+    } else {
+        return Err("\\copy direction must be from or to".into());
+    };
+    match result {
+        Ok(count) => Ok(format!("{count} units copied to {}", path.display())),
+        Err(error) => Err(error.message()),
+    }
+}
+
+fn draw(frame: &mut Frame<'_>, state: &AppState) {
+    let theme = &state.theme;
     let rects = compute(frame.area(), &state.layout);
 
-    editor::render(frame, rects.editor, &state.editor, theme, state.error_caret);
-    results::render(frame, rects.results, &state.results, &state.grid, theme);
+    if state.help_open {
+        let rows = pgx_ui::help::rows(&state.keymap);
+        pgx_ui::help::render(frame, frame.area(), &rows, theme);
+        return;
+    }
+
+    if state.pager.open {
+        pgx_ui::pager::render(frame, frame.area(), &state.pager, theme);
+        return;
+    }
+
+    // EXPLAIN viewer: when the current result is a single-column detail
+    // set whose header mentions a plan, render the plan tree instead.
+    if state.grid.inspecting
+        && let Some(set) = state.results.first()
+        && set.columns.len() == 1
+    {
+        let text: String = set
+            .rows
+            .iter()
+            .filter_map(|row| row.first().and_then(|cell| cell.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.contains("cost=") {
+            let lines = pgx_ui::explain::build(&text);
+            let slow = pgx_ui::explain::slowest(&lines);
+            pgx_ui::explain::render(frame, frame.area(), &lines, slow, theme);
+            return;
+        }
+    }
+
+    editor::render(
+        frame,
+        rects.editor,
+        &state.editor,
+        theme,
+        state.error_caret,
+        state.focus == Pane::Editor,
+    );
+    results::render(
+        frame,
+        rects.results,
+        &state.results,
+        &state.grid,
+        theme,
+        state.focus == Pane::Results,
+    );
     if state.grid.inspecting
         && let Some(set) = state.results.first()
     {
@@ -395,7 +740,13 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         results::render_inspector(frame, popup, set, &state.grid, theme);
     }
 
-    tree::render(frame, rects.tree, &state.tree, theme);
+    tree::render(
+        frame,
+        rects.tree,
+        &state.tree,
+        theme,
+        state.focus == Pane::Tree,
+    );
 
     let mode = if state.mode == action::Mode::Command {
         state.mode.label()
@@ -424,11 +775,13 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     );
 
     if !state.key_prefix.is_empty() || state.space_prefix {
-        let height = 8.min(rects.editor.height);
+        let area = frame.area();
+        let height = 16.min(area.height.saturating_sub(2));
+        let width = 42.min(area.width.saturating_sub(2));
         let popup = Rect {
-            x: rects.editor.x + 1,
-            y: rects.editor.y + rects.editor.height.saturating_sub(height + 1),
-            width: 42.min(rects.editor.width.saturating_sub(2)),
+            x: area.x + area.width.saturating_sub(width + 1),
+            y: area.y + area.height.saturating_sub(height + 1),
+            width,
             height,
         };
         if state.space_prefix {
@@ -437,6 +790,77 @@ fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             which_key::render(frame, popup, &state.key_prefix, &state.keymap, theme);
         }
     }
+
+    if state.completion.open && !state.completion.candidates.is_empty() {
+        let height = state.completion.candidates.len().min(12).saturating_add(2) as u16;
+        let height = height.min(rects.editor.height);
+        let width = 40.min(rects.editor.width.saturating_sub(2));
+        let popup = Rect {
+            x: rects.editor.x + rects.editor.width.saturating_sub(width),
+            y: rects.editor.y + rects.editor.height.saturating_sub(height + 1),
+            width,
+            height,
+        };
+        pgx_ui::completion::render(frame, popup, &state.completion, theme);
+    }
+
+    if state.picker.open {
+        let height = 12.min(rects.editor.height);
+        let width = 60.min(rects.editor.width.saturating_sub(2));
+        let popup = Rect {
+            x: rects.editor.x + rects.editor.width.saturating_sub(width),
+            y: rects.editor.y + rects.editor.height.saturating_sub(height + 1),
+            width,
+            height,
+        };
+        pgx_ui::picker::render(frame, popup, &state.picker, theme);
+    }
+
+    if state.editor_searching {
+        let area = frame.area();
+        let width = 60.min(area.width.saturating_sub(2));
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(width + 1),
+            y: area.y + 1,
+            width,
+            height: 3,
+        };
+        pgx_ui::editor::render_search_prompt(frame, popup, &state.editor_search, theme);
+    }
+
+    pgx_ui::context_menu::render(frame, frame.area(), &state.context, theme);
+
+    if state.tabs.len() > 1 {
+        let labels: Vec<String> = state
+            .tabs
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                if index == state.tabs.active {
+                    format!("[{}]", tab.name)
+                } else {
+                    tab.name.clone()
+                }
+            })
+            .collect();
+        frame.render_widget(
+            ratatui::widgets::Paragraph::new(ratatui::text::Line::from(
+                ratatui::text::Span::styled(
+                    labels.join(" "),
+                    ratatui::style::Style::new().fg(theme.accent()),
+                ),
+            )),
+            Rect {
+                x: rects.editor.x,
+                y: rects.editor.y,
+                width: rects.editor.width,
+                height: 1,
+            },
+        );
+    }
+
+    pgx_ui::toast::render(frame, frame.area(), &state.toasts, theme);
 }
 
 fn install_panic_hook() {

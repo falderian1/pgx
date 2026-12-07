@@ -52,12 +52,17 @@ pub fn render_space(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
     let entries = [
         ("r", "run selection"),
         ("R", "run buffer"),
-        ("t", "tables"),
+        ("t", "tables / tree"),
         ("h", "history"),
-        ("e", "export"),
-        ("c", "connections"),
         ("s", "snippets"),
+        ("n", "new tab"),
+        ("w", "close tab"),
+        ("1-9", "switch tab"),
+        ("e", "export CSV"),
+        ("p", "pager"),
+        ("c", "connection info"),
         ("x", "toggle expanded"),
+        ("?", "help"),
     ];
     let lines: Vec<Line<'static>> = entries
         .iter()
@@ -86,6 +91,7 @@ pub fn key_label(key: Key) -> String {
         Key::Enter => "enter".into(),
         Key::Tab => "tab".into(),
         Key::Backspace => "bs".into(),
+        Key::Delete => "del".into(),
         Key::Esc => "esc".into(),
         Key::Up => "up".into(),
         Key::Down => "down".into(),
@@ -162,6 +168,10 @@ fn command_label(command: Command) -> String {
         .to_owned(),
         Command::InsertText(_) => "insert".into(),
         Command::DeleteBackward => "delete back".into(),
+        Command::DeleteForward => "delete fwd".into(),
+        Command::SearchStart => "search".into(),
+        Command::SearchNext => "next match".into(),
+        Command::SearchPrev => "prev match".into(),
     }
 }
 

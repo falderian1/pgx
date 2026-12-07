@@ -10,6 +10,7 @@ rust-version = "1.100"
 [workspace.dependencies]
 anyhow = "1"
 arboard = "3"
+bytes = "1"
 crossterm = "0.28"
 insta = "1"
 nucleo-matcher = "0.3"
