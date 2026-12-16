@@ -1,6 +1,7 @@
 use pgx_db::{
     catalog::CatalogNode,
     completion::{CatalogSnapshot, CompletionKind, keyword_items},
+    connections::{Connections, SavedConnection},
     exec::DbEvent,
     grid,
     history::{History, HistoryEntry, mask_secrets},
@@ -19,7 +20,7 @@ use pgx_edit::{
 };
 use pgx_ui::completion::CompletionState;
 use pgx_ui::layout::{LayoutState, Pane};
-use pgx_ui::pages::{Page, PanelTab};
+use pgx_ui::pages::{CONN_SAVE_ROW, ConnectionForm, Page, PanelTab};
 use pgx_ui::picker::{PickerItem, PickerState};
 use pgx_ui::results::GridState;
 use pgx_ui::tabs::TabsState;
@@ -144,6 +145,20 @@ pub enum Action {
     SettingsSelect(usize),
     SettingsToggle,
     SettingsAdjust(i32),
+    ConnMove(bool),
+    ConnSelect(usize),
+    ConnConnect,
+    ConnNew,
+    ConnEdit,
+    ConnDelete,
+    ConnFormMove(bool),
+    ConnFormSelect(usize),
+    ConnFormStartTyping,
+    ConnFormStopTyping,
+    ConnFormChar(char),
+    ConnFormBackspace,
+    ConnFormSave,
+    ConnFormCancel,
     Redraw,
     Tick,
     ForcePanic,
@@ -214,6 +229,12 @@ pub struct AppState {
     pub history_query: String,
     pub history_filtering: bool,
     pub settings_selected: usize,
+    pub connections: Connections,
+    pub connections_path: Option<PathBuf>,
+    pub conn_selected: usize,
+    pub conn_form: Option<ConnectionForm>,
+    pub conn_confirm_delete: bool,
+    pub pending_connect_saved: Option<SavedConnection>,
     pub dirty: bool,
     pub quit: bool,
 }
@@ -296,6 +317,12 @@ impl Default for AppState {
             history_query: String::new(),
             history_filtering: false,
             settings_selected: 0,
+            connections: Connections::default(),
+            connections_path: Connections::default_path(),
+            conn_selected: 0,
+            conn_form: None,
+            conn_confirm_delete: false,
+            pending_connect_saved: None,
             dirty: true,
             quit: false,
         }
@@ -1022,6 +1049,160 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            Action::ConnMove(down) => {
+                self.clamp_conn();
+                let len = self.connections.len();
+                if len > 0 {
+                    self.conn_selected = if down {
+                        (self.conn_selected + 1).min(len - 1)
+                    } else {
+                        self.conn_selected.saturating_sub(1)
+                    };
+                }
+                self.conn_confirm_delete = false;
+                self.dirty = true;
+            }
+            Action::ConnSelect(index) => {
+                self.conn_selected = index;
+                self.clamp_conn();
+                self.conn_confirm_delete = false;
+                self.dirty = true;
+            }
+            Action::ConnConnect => {
+                self.clamp_conn();
+                if let Some(entry) = self.connections.entries().get(self.conn_selected) {
+                    self.pending_connect_saved = Some(entry.clone());
+                    self.status_message = format!("connecting {}", entry.name);
+                } else {
+                    self.status_message = "no saved connection — n to create".into();
+                }
+                self.dirty = true;
+            }
+            Action::ConnNew => {
+                self.conn_form = Some(ConnectionForm::blank());
+                self.conn_confirm_delete = false;
+                self.dirty = true;
+            }
+            Action::ConnEdit => {
+                self.clamp_conn();
+                match self.connections.entries().get(self.conn_selected) {
+                    Some(entry) => {
+                        self.conn_form = Some(ConnectionForm::from_saved(entry));
+                    }
+                    None => {
+                        self.status_message = "no saved connection — n to create".into();
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::ConnDelete => {
+                self.clamp_conn();
+                if let Some(entry) = self.connections.entries().get(self.conn_selected) {
+                    if self.conn_confirm_delete {
+                        let name = entry.name.clone();
+                        self.connections.remove(&name);
+                        match self.persist_connections() {
+                            Ok(()) => self.status_message = format!("deleted {name}"),
+                            Err(error) => {
+                                self.status_message =
+                                    format!("delete saved but write failed: {error}")
+                            }
+                        }
+                        self.conn_confirm_delete = false;
+                        self.clamp_conn();
+                    } else {
+                        self.conn_confirm_delete = true;
+                        self.status_message = format!("press d again to delete {}", entry.name);
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::ConnFormMove(down) => {
+                if let Some(form) = self.conn_form.as_mut() {
+                    form.typing = false;
+                    form.move_field(down);
+                }
+                self.dirty = true;
+            }
+            Action::ConnFormSelect(index) => {
+                if let Some(form) = self.conn_form.as_mut() {
+                    form.selected = index.min(CONN_SAVE_ROW);
+                    form.typing = false;
+                }
+                self.dirty = true;
+            }
+            Action::ConnFormStartTyping => {
+                if let Some(form) = self.conn_form.as_mut()
+                    && form.selected < CONN_SAVE_ROW
+                {
+                    form.typing = true;
+                }
+                self.dirty = true;
+            }
+            Action::ConnFormStopTyping => {
+                if let Some(form) = self.conn_form.as_mut() {
+                    form.typing = false;
+                }
+                self.dirty = true;
+            }
+            Action::ConnFormChar(ch) => {
+                if let Some(form) = self.conn_form.as_mut()
+                    && form.typing
+                    && form.selected < CONN_SAVE_ROW
+                {
+                    form.values[form.selected].push(ch);
+                }
+                self.dirty = true;
+            }
+            Action::ConnFormBackspace => {
+                if let Some(form) = self.conn_form.as_mut()
+                    && form.typing
+                    && form.selected < CONN_SAVE_ROW
+                {
+                    form.values[form.selected].pop();
+                }
+                self.dirty = true;
+            }
+            Action::ConnFormCancel => {
+                if self.conn_form.take().is_some() {
+                    self.status_message = "cancelled".into();
+                }
+                self.dirty = true;
+            }
+            Action::ConnFormSave => {
+                if let Some(form) = self.conn_form.clone() {
+                    match form.to_saved() {
+                        Ok(entry) => {
+                            if let Some(old) = &form.editing
+                                && old != &entry.name
+                            {
+                                self.connections.remove(old);
+                            }
+                            self.connections.upsert(entry.clone());
+                            match self.persist_connections() {
+                                Ok(()) => {
+                                    self.conn_form = None;
+                                    if let Some(index) = self
+                                        .connections
+                                        .entries()
+                                        .iter()
+                                        .position(|e| e.name == entry.name)
+                                    {
+                                        self.conn_selected = index;
+                                    }
+                                    self.status_message = format!("saved {} (0600)", entry.name);
+                                }
+                                Err(error) => {
+                                    self.status_message =
+                                        format!("save failed: {error} — form kept, Esc to cancel");
+                                }
+                            }
+                        }
+                        Err(message) => self.status_message = message,
+                    }
+                }
+                self.dirty = true;
+            }
             Action::SpacePrefix => {
                 self.space_prefix = !self.space_prefix;
                 self.dirty = true;
@@ -1139,6 +1320,22 @@ impl AppState {
                     || entry.connection.to_lowercase().contains(&needle)
             })
             .collect()
+    }
+
+    fn clamp_conn(&mut self) {
+        let len = self.connections.len();
+        self.conn_selected = if len == 0 {
+            0
+        } else {
+            self.conn_selected.min(len - 1)
+        };
+    }
+
+    fn persist_connections(&self) -> std::io::Result<()> {
+        match &self.connections_path {
+            Some(path) => self.connections.save(path),
+            None => Err(std::io::Error::other("no connections path")),
+        }
     }
 
     fn clamp_history(&mut self) {
@@ -1504,8 +1701,66 @@ impl AppState {
             "help" => self.help_open = true,
             "history" => self.reduce(Action::PickerOpenHistory),
             "sql" | "editor" => self.reduce(Action::PageSwitch(Page::Sql)),
-            "connections" | "conn" => self.reduce(Action::PageSwitch(Page::Connections)),
+            "connections" => self.reduce(Action::PageSwitch(Page::Connections)),
             "settings" => self.reduce(Action::PageSwitch(Page::Settings)),
+            "conn" => match parts.next() {
+                Some("add") => {
+                    let name = parts.next().unwrap_or("").to_owned();
+                    let url = parts.next().unwrap_or("").to_owned();
+                    if name.is_empty() || url.is_empty() {
+                        self.status_message = "usage: :conn add <name> <url>".into();
+                    } else {
+                        match pgx_db::config::ConnectionConfig::from_url(&url) {
+                            Ok(config) => {
+                                match SavedConnection::new(
+                                    &name,
+                                    &config.host,
+                                    config.port,
+                                    &config.user,
+                                    config.password.clone(),
+                                    &config.dbname,
+                                    config.sslmode,
+                                ) {
+                                    Ok(entry) => {
+                                        self.connections.upsert(entry);
+                                        self.status_message = match self.persist_connections() {
+                                            Ok(()) => format!("saved {name} (0600)"),
+                                            Err(error) => format!("save failed: {error}"),
+                                        };
+                                    }
+                                    Err(message) => self.status_message = message,
+                                }
+                            }
+                            Err(error) => {
+                                self.status_message = format!("invalid connection: {error}")
+                            }
+                        }
+                    }
+                }
+                Some("remove") => {
+                    let name = parts.next().unwrap_or("").to_owned();
+                    if self.connections.remove(&name) {
+                        self.clamp_conn();
+                        self.status_message = match self.persist_connections() {
+                            Ok(()) => format!("deleted {name}"),
+                            Err(error) => format!("save failed: {error}"),
+                        };
+                    } else {
+                        self.status_message = format!("no such connection: {name}");
+                    }
+                }
+                Some("connect") => {
+                    let name = parts.next().unwrap_or("").to_owned();
+                    match self.connections.get(&name).cloned() {
+                        Some(entry) => {
+                            self.pending_connect_saved = Some(entry.clone());
+                            self.status_message = format!("connecting {name}");
+                        }
+                        None => self.status_message = format!("no such connection: {name}"),
+                    }
+                }
+                _ => self.reduce(Action::PageSwitch(Page::Connections)),
+            },
             "conninfo" => self.reduce(Action::ConnInfo),
             other => self.status_message = format!("unknown command: {other}"),
         }
@@ -2014,6 +2269,110 @@ mod tests {
         state.reduce(Action::ContextClose);
         assert!(!state.context.open);
         assert!(state.context.items.is_empty());
+    }
+
+    #[test]
+    fn connections_crud_and_connect() {
+        let dir = std::env::temp_dir().join("pgx_conn_crud_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState {
+            connections_path: Some(dir.join("connections.toml")),
+            ..AppState::default()
+        };
+        // Create via the form: n, type name, move to user field, type, save.
+        state.reduce(Action::ConnNew);
+        state.reduce(Action::ConnFormStartTyping);
+        for ch in "dev".chars() {
+            state.reduce(Action::ConnFormChar(ch));
+        }
+        state.reduce(Action::ConnFormStopTyping);
+        state.reduce(Action::ConnFormMove(true)); // host (localhost default)
+        state.reduce(Action::ConnFormMove(true)); // port (5432 default)
+        state.reduce(Action::ConnFormMove(true)); // user
+        state.reduce(Action::ConnFormStartTyping);
+        for ch in "ada".chars() {
+            state.reduce(Action::ConnFormChar(ch));
+        }
+        state.reduce(Action::ConnFormStopTyping);
+        state.reduce(Action::ConnFormSelect(usize::MAX)); // save row
+        state.reduce(Action::ConnFormSave);
+        assert!(state.conn_form.is_none(), "saved: {}", state.status_message);
+        assert_eq!(state.connections.len(), 1);
+        assert!(dir.join("connections.toml").exists());
+        // Connect queues the saved entry.
+        state.reduce(Action::ConnConnect);
+        assert_eq!(
+            state
+                .pending_connect_saved
+                .as_ref()
+                .map(|e| e.name.as_str()),
+            Some("dev")
+        );
+        state.pending_connect_saved = None;
+        // Delete needs the second press.
+        state.reduce(Action::ConnDelete);
+        assert_eq!(state.connections.len(), 1);
+        state.reduce(Action::ConnDelete);
+        assert_eq!(state.connections.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conn_form_rejects_bad_port() {
+        let mut state = AppState::default();
+        state.reduce(Action::ConnNew);
+        state.reduce(Action::ConnFormSelect(2)); // port
+        state.reduce(Action::ConnFormStartTyping);
+        for _ in 0..4 {
+            state.reduce(Action::ConnFormBackspace);
+        }
+        for ch in "abc".chars() {
+            state.reduce(Action::ConnFormChar(ch));
+        }
+        state.reduce(Action::ConnFormStopTyping);
+        state.reduce(Action::ConnFormSelect(usize::MAX));
+        state.reduce(Action::ConnFormSave);
+        assert!(state.conn_form.is_some());
+        assert!(
+            state.status_message.contains("port"),
+            "{}",
+            state.status_message
+        );
+    }
+
+    #[test]
+    fn command_conn_add_connect_remove() {
+        let dir = std::env::temp_dir().join("pgx_conn_cmd_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState {
+            connections_path: Some(dir.join("connections.toml")),
+            ..AppState::default()
+        };
+        let run = |state: &mut AppState, cmd: &str| {
+            state.reduce(Action::SetMode(Mode::Command));
+            for ch in cmd.chars() {
+                state.reduce(Action::CommandInsert(ch));
+            }
+            state.reduce(Action::CommandSubmit);
+        };
+        run(
+            &mut state,
+            "conn add prod postgres://bob@db.internal:5433/app",
+        );
+        assert_eq!(state.connections.get("prod").map(|e| e.port), Some(5433));
+        run(&mut state, "conn connect prod");
+        assert_eq!(
+            state
+                .pending_connect_saved
+                .as_ref()
+                .map(|e| e.name.as_str()),
+            Some("prod")
+        );
+        run(&mut state, "conn remove prod");
+        assert!(state.connections.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

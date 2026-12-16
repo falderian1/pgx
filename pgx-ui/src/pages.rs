@@ -346,46 +346,206 @@ pub fn render_settings(
 
 // ------------------------------------------------------------- connections
 
-/// Connections sidebar: the (single) current connection.
+use pgx_db::connections::SavedConnection;
+
+/// Form field labels, in order. The row after the fields is Save.
+pub const CONN_FIELDS: [&str; 7] = [
+    "name", "host", "port", "user", "database", "sslmode", "password",
+];
+/// Selected-row index of the Save row in the connection form.
+pub const CONN_SAVE_ROW: usize = CONN_FIELDS.len();
+
+/// Create/edit form state for a saved connection.
+#[derive(Debug, Clone)]
+pub struct ConnectionForm {
+    /// Original entry name when editing, `None` when creating.
+    pub editing: Option<String>,
+    pub values: [String; 7],
+    /// 0..=6 fields, 7 = Save.
+    pub selected: usize,
+    pub typing: bool,
+}
+
+impl Default for ConnectionForm {
+    fn default() -> Self {
+        Self::blank()
+    }
+}
+
+impl ConnectionForm {
+    pub fn blank() -> Self {
+        Self {
+            editing: None,
+            values: [
+                String::new(),
+                "localhost".into(),
+                "5432".into(),
+                String::new(),
+                String::new(),
+                "prefer".into(),
+                String::new(),
+            ],
+            selected: 0,
+            typing: false,
+        }
+    }
+
+    pub fn from_saved(entry: &SavedConnection) -> Self {
+        Self {
+            editing: Some(entry.name.clone()),
+            values: [
+                entry.name.clone(),
+                entry.host.clone(),
+                entry.port.to_string(),
+                entry.user.clone(),
+                entry.dbname.clone(),
+                entry.sslmode.label().to_owned(),
+                entry.password.clone().unwrap_or_default(),
+            ],
+            selected: 0,
+            typing: false,
+        }
+    }
+
+    pub fn move_field(&mut self, down: bool) {
+        self.selected = if down {
+            (self.selected + 1).min(CONN_SAVE_ROW)
+        } else {
+            self.selected.saturating_sub(1)
+        };
+    }
+
+    pub fn to_saved(&self) -> Result<SavedConnection, String> {
+        let port: u16 = self.values[2]
+            .trim()
+            .parse()
+            .map_err(|_| format!("port: {} is not a number", self.values[2]))?;
+        let sslmode = pgx_db::config::SslMode::parse(self.values[5].trim()).map_err(|_| {
+            format!(
+                "sslmode: {} (disable|prefer|require|verify-full)",
+                self.values[5]
+            )
+        })?;
+        let password = self.values[6].trim();
+        SavedConnection::new(
+            &self.values[0],
+            &self.values[1],
+            port,
+            &self.values[3],
+            if password.is_empty() {
+                None
+            } else {
+                Some(password.to_owned())
+            },
+            &self.values[4],
+            sslmode,
+        )
+    }
+}
+
+/// `user@host:port/db` handle from a masked connection label.
+pub fn handle_from_label(label: &str) -> String {
+    label
+        .strip_prefix("postgres://")
+        .unwrap_or(label)
+        .replace(":***", "")
+}
+
+fn entry_line(entry: &SavedConnection, current_handle: &str, connected: bool) -> String {
+    let mark = if connected && entry.handle() == current_handle {
+        "●"
+    } else {
+        "○"
+    };
+    format!(
+        "{mark} {:<16} {}@{}:{}/{}",
+        entry.name, entry.user, entry.host, entry.port, entry.dbname
+    )
+}
+
+/// Sidebar values shown on the Connections page.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionsSidebarView<'a> {
+    pub entries: &'a [SavedConnection],
+    pub selected: usize,
+    pub current_handle: &'a str,
+    pub connected: bool,
+    pub focused: bool,
+}
+
+/// Connections sidebar: saved entries, live one marked.
 pub fn render_connections_sidebar(
     frame: &mut Frame<'_>,
     area: Rect,
-    connected: bool,
-    label: &str,
-    focused: bool,
+    view: ConnectionsSidebarView<'_>,
     theme: &Theme,
 ) {
+    let ConnectionsSidebarView {
+        entries,
+        selected,
+        current_handle,
+        connected,
+        focused,
+    } = view;
     let inner = block("connections", focused, theme).inner(area);
     frame.render_widget(block("connections", focused, theme), area);
-    let dot = if connected { "●" } else { "○" };
-    let lines = vec![
-        Line::from(Span::styled(
-            format!("{dot} {label}"),
-            Style::new().bg(theme.accent()).fg(theme.background()),
-        )),
-        Line::from(Span::styled(
-            " :connect <url>  switch",
-            Style::new().fg(theme.muted()),
-        )),
-        Line::from(Span::styled(
-            " Enter           reconnect",
-            Style::new().fg(theme.muted()),
-        )),
-    ];
+    if entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new("no saved connections\n press n to create one"),
+            inner,
+        );
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let style = if index == selected {
+                Style::new().bg(theme.accent()).fg(theme.background())
+            } else {
+                Style::new().fg(theme.foreground())
+            };
+            Line::from(Span::styled(
+                format!(" {}", entry_line(entry, current_handle, connected)),
+                style,
+            ))
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " n new · e edit · d delete",
+        Style::new().fg(theme.muted()),
+    )));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Connections main: current connection detail.
+/// Main values shown on the Connections page.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionsView<'a> {
+    pub entries: &'a [SavedConnection],
+    pub selected: usize,
+    pub current_label: &'a str,
+    pub txn: &'a str,
+    pub read_only: bool,
+    pub connected: bool,
+}
+
+/// Connections main: current connection + saved list.
 pub fn render_connections(
     frame: &mut Frame<'_>,
     area: Rect,
-    connected: bool,
-    label: &str,
-    txn: &str,
-    read_only: bool,
+    view: ConnectionsView<'_>,
     theme: &Theme,
 ) {
-    let title = "connections — :connect <url>";
+    let ConnectionsView {
+        entries,
+        selected,
+        current_label,
+        txn,
+        read_only,
+        connected,
+    } = view;
+    let title = "connections — Enter connect · n new · e edit · d delete";
     let inner = block(title, false, theme).inner(area);
     frame.render_widget(block(title, false, theme), area);
     let dot = if connected { "●" } else { "○" };
@@ -394,10 +554,14 @@ pub fn render_connections(
     } else {
         theme.muted()
     };
-    let lines = vec![
+    let current_handle = handle_from_label(current_label);
+    let mut lines = vec![
         Line::from(vec![
             Span::styled(format!("{dot} "), Style::new().fg(dot_color)),
-            Span::styled(label.to_owned(), Style::new().fg(theme.foreground())),
+            Span::styled(
+                format!("current: {current_label}"),
+                Style::new().fg(theme.foreground()),
+            ),
         ]),
         Line::from(Span::styled(
             format!(
@@ -407,15 +571,76 @@ pub fn render_connections(
             Style::new().fg(theme.muted()),
         )),
         Line::from(""),
-        Line::from(Span::styled(
-            "Saved connections are not stored in v1 — pass a URL or PG* env:",
-            Style::new().fg(theme.muted()),
-        )),
-        Line::from(Span::styled(
-            "  pgx postgres://user@host/db   ·   :connect <url>",
-            Style::new().fg(theme.foreground()),
-        )),
     ];
+    if entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no saved connections — press n to create one)",
+            Style::new().fg(theme.muted()),
+        )));
+    } else {
+        for (index, entry) in entries.iter().enumerate() {
+            let text = format!("  {}", entry_line(entry, &current_handle, connected));
+            let style = if index == selected {
+                Style::new().bg(theme.accent()).fg(theme.background())
+            } else {
+                Style::new().fg(theme.foreground())
+            };
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Enter connect · n new · e edit · d delete (twice) · r reconnect · :connect <url>",
+        Style::new().fg(theme.muted()),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Connection create/edit form (replaces the Connections main area).
+pub fn render_connection_form(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    form: &ConnectionForm,
+    theme: &Theme,
+) {
+    let title = if form.editing.is_some() {
+        "edit connection — j/k field · i edit · Enter done · Esc cancel"
+    } else {
+        "new connection — j/k field · i edit · Enter done · Esc cancel"
+    };
+    let inner = block(title, true, theme).inner(area);
+    frame.render_widget(block(title, true, theme), area);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, label) in CONN_FIELDS.iter().enumerate() {
+        let selected = index == form.selected;
+        let marker = if selected { "▸" } else { " " };
+        let mut value = form.values[index].clone();
+        if *label == "password" && !(selected && form.typing) {
+            value = "•".repeat(value.chars().count().min(16));
+        }
+        if selected && form.typing {
+            value.push('▏');
+        }
+        let text = format!(" {marker} {label:<10} {value}");
+        let style = if selected {
+            Style::new().bg(theme.accent()).fg(theme.background())
+        } else {
+            Style::new().fg(theme.foreground())
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    let save_selected = form.selected == CONN_SAVE_ROW;
+    let save_style = if save_selected {
+        Style::new().bg(theme.accent()).fg(theme.background())
+    } else {
+        Style::new().fg(theme.muted())
+    };
+    lines.push(Line::from(Span::styled("  [ save ]", save_style)));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  saved to connections.toml (0600) · empty password falls back to .pgpass",
+        Style::new().fg(theme.muted()),
+    )));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -594,6 +819,82 @@ mod tests {
                 false,
                 &Theme::default(),
             );
+        });
+        insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn connections_snapshot() {
+        use super::{
+            ConnectionsSidebarView, ConnectionsView, render_connections, render_connections_sidebar,
+        };
+        use pgx_db::config::SslMode;
+        use pgx_db::connections::SavedConnection;
+        let entries = vec![
+            SavedConnection::new(
+                "dev",
+                "localhost",
+                5432,
+                "ada",
+                None,
+                "app",
+                SslMode::Prefer,
+            )
+            .unwrap(),
+            SavedConnection::new(
+                "prod",
+                "db.internal",
+                5433,
+                "bob",
+                None,
+                "app",
+                SslMode::Require,
+            )
+            .unwrap(),
+        ];
+        let rendered = render_to_string(70, 10, |frame| {
+            render_connections(
+                frame,
+                frame.area(),
+                ConnectionsView {
+                    entries: &entries,
+                    selected: 1,
+                    current_label: "postgres://ada@localhost:5432/app",
+                    txn: "idle",
+                    read_only: false,
+                    connected: true,
+                },
+                &Theme::default(),
+            );
+        });
+        insta::assert_snapshot!(rendered);
+        let rendered = render_to_string(30, 6, |frame| {
+            render_connections_sidebar(
+                frame,
+                frame.area(),
+                ConnectionsSidebarView {
+                    entries: &entries,
+                    selected: 0,
+                    current_handle: "ada@localhost:5432/app",
+                    connected: true,
+                    focused: false,
+                },
+                &Theme::default(),
+            );
+        });
+        insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn connection_form_snapshot() {
+        use super::{ConnectionForm, render_connection_form};
+        let mut form = ConnectionForm::blank();
+        form.values[0] = "dev".into();
+        form.values[3] = "ada".into();
+        form.values[6] = "secret".into();
+        form.selected = 6;
+        let rendered = render_to_string(70, 12, |frame| {
+            render_connection_form(frame, frame.area(), &form, &Theme::default());
         });
         insta::assert_snapshot!(rendered);
     }

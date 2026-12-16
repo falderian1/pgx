@@ -134,6 +134,7 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-16 — layout — top page tabs (SQL Editor / History / Connections / Settings) above everything, VS Code style; SQL page keeps sidebar + editor tabs + bottom panel (Results/Output), blue status bar with amber Helix mode chip — user approved the `prototype/vscode-tabs.html` mock; supersedes the earlier “app-wide tabs rejected” prototype note.
 - 2026-12-16 — keys — Helix bindings unchanged; pages switch via `Alt-1..4`, `<space>h/c/,`, `:history/:connections/:settings`; `<space>h` was the history picker (now the History page; picker stays on `:history`) and `<space>c` was connection-info pager (now the Connections page; pager stays on `:conninfo`).
 - 2026-12-16 — settings — Settings page edits live session state only (theme, widths, read-only, confirm-dangerous); not persisted to `config.toml`, matching the existing `:theme`/`:set` behavior — no config rewriting in v1.
+- 2026-12-16 — connections store — saved connections live in `$XDG_CONFIG_HOME/pgx/connections.toml` (fallback `~/.config/pgx/`), written 0600 and re-tightened on every save; passwords stored in that file because the user chose it over `.pgpass`-only, with an empty password still falling back to `~/.pgpass`; CRUD via the Connections page (`n`/`e`/`d`, delete needs two presses) and `:conn add|remove|connect`; no new crate (hand-rolled TOML via `serde` + `toml`, already in the tree).
 
 ## Open
 

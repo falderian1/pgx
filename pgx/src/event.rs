@@ -165,12 +165,50 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
     }
 
     if state.page == Page::Connections && !state.space_prefix {
-        let action = match key.code {
-            KeyCode::Enter | KeyCode::Char('r') => Some(Action::Reconnect),
-            _ => None,
-        };
-        if let Some(action) = action {
-            return vec![action];
+        if let Some(form) = &state.conn_form {
+            let action = if form.typing {
+                match key.code {
+                    KeyCode::Enter | KeyCode::Esc => Some(Action::ConnFormStopTyping),
+                    KeyCode::Backspace => Some(Action::ConnFormBackspace),
+                    KeyCode::Char(ch) => Some(Action::ConnFormChar(ch)),
+                    _ => None,
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => Some(Action::ConnFormMove(true)),
+                    KeyCode::Char('k') | KeyCode::Up => Some(Action::ConnFormMove(false)),
+                    KeyCode::Char('i') => Some(Action::ConnFormStartTyping),
+                    KeyCode::Enter if form.selected == pgx_ui::pages::CONN_SAVE_ROW => {
+                        Some(Action::ConnFormSave)
+                    }
+                    KeyCode::Enter => Some(Action::ConnFormStartTyping),
+                    KeyCode::Esc => Some(Action::ConnFormCancel),
+                    _ => None,
+                }
+            };
+            if let Some(action) = action {
+                return vec![action];
+            }
+            if form.typing {
+                return vec![Action::Tick];
+            }
+        } else {
+            let action = match key.code {
+                KeyCode::Char('j') | KeyCode::Down => Some(Action::ConnMove(true)),
+                KeyCode::Char('k') | KeyCode::Up => Some(Action::ConnMove(false)),
+                KeyCode::Char('g') => Some(Action::ConnSelect(0)),
+                KeyCode::Char('G') => Some(Action::ConnSelect(usize::MAX)),
+                KeyCode::Enter => Some(Action::ConnConnect),
+                KeyCode::Char('r') => Some(Action::Reconnect),
+                KeyCode::Char('n') => Some(Action::ConnNew),
+                KeyCode::Char('e') => Some(Action::ConnEdit),
+                KeyCode::Char('d') => Some(Action::ConnDelete),
+                KeyCode::Esc => Some(Action::PageSwitch(Page::Sql)),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return vec![action];
+            }
         }
     }
 
@@ -396,11 +434,27 @@ fn mouse_actions(
         }
     }
     if state.page == Page::Connections && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-        if in_rect(rects.tree, mouse.column, mouse.row) {
-            return vec![Action::Focus(Pane::Tree)];
-        }
-        if in_rect(rects.main, mouse.column, mouse.row) {
-            return vec![Action::Focus(Pane::Results)];
+        if state.conn_form.is_some() {
+            if in_rect(rects.main, mouse.column, mouse.row) {
+                let index = (mouse.row.saturating_sub(rects.main.y + 1)) as usize;
+                return vec![Action::Focus(Pane::Results), Action::ConnFormSelect(index)];
+            }
+            if in_rect(rects.tree, mouse.column, mouse.row) {
+                return vec![Action::Focus(Pane::Tree)];
+            }
+        } else {
+            if in_rect(rects.tree, mouse.column, mouse.row) {
+                let index = (mouse.row.saturating_sub(rects.tree.y + 1)) as usize;
+                return vec![Action::Focus(Pane::Tree), Action::ConnSelect(index)];
+            }
+            if in_rect(rects.main, mouse.column, mouse.row) {
+                let index = (mouse.row.saturating_sub(rects.main.y + 4)) as usize;
+                let mut actions = vec![Action::Focus(Pane::Results), Action::ConnSelect(index)];
+                if double {
+                    actions.push(Action::ConnConnect);
+                }
+                return actions;
+            }
         }
     }
     if matches!(
@@ -867,6 +921,49 @@ mod tests {
             actions[1],
             Action::PanelSwitch(pgx_ui::pages::PanelTab::Output)
         ));
+    }
+
+    #[test]
+    fn connections_form_keys_type_into_fields() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::PageSwitch(pgx_ui::pages::Page::Connections));
+        let actions = from_event(
+            key(KeyCode::Char('n'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::ConnNew));
+        state.reduce(Action::ConnNew);
+        let actions = from_event(
+            key(KeyCode::Char('i'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::ConnFormStartTyping));
+        state.reduce(Action::ConnFormStartTyping);
+        let actions = from_event(
+            key(KeyCode::Char('d'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::ConnFormChar('d')));
+        state.reduce(Action::ConnFormChar('d'));
+        assert_eq!(
+            state.conn_form.as_ref().map(|f| f.values[0].as_str()),
+            Some("d")
+        );
+        // Enter while typing stops typing instead of saving.
+        let actions = from_event(
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::ConnFormStopTyping));
     }
 
     #[test]

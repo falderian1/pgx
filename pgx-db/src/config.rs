@@ -1,7 +1,9 @@
 use crate::error::DbError;
+use serde::{Deserialize, Serialize};
 use std::{env, fs, path::PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SslMode {
     Disable,
     Prefer,
@@ -10,6 +12,16 @@ pub enum SslMode {
 }
 
 impl SslMode {
+    /// Canonical config-file spelling (`verify-full`, not `verifyfull`).
+    pub fn label(self) -> &'static str {
+        match self {
+            SslMode::Disable => "disable",
+            SslMode::Prefer => "prefer",
+            SslMode::Require => "require",
+            SslMode::VerifyFull => "verify-full",
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self, DbError> {
         match value.to_ascii_lowercase().as_str() {
             "disable" => Ok(Self::Disable),

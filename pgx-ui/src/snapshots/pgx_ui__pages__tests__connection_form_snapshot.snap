@@ -1,0 +1,16 @@
+---
+source: pgx-ui/src/pages.rs
+expression: rendered
+---
+┌new connection — j/k field · i edit · Enter done · Esc cancel───────┐
+│   name       dev                                                   │
+│   host       localhost                                             │
+│   port       5432                                                  │
+│   user       ada                                                   │
+│   database                                                         │
+│   sslmode    prefer                                                │
+│ ▸ password   ••••••                                                │
+│  [ save ]                                                          │
+│                                                                    │
+│  saved to connections.toml (0600) · empty password falls back to .p│
+└────────────────────────────────────────────────────────────────────┘

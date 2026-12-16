@@ -37,6 +37,10 @@ pub fn rows(keymap: &Keymap) -> Vec<HelpRow> {
         row("Space c", "connections page"),
         row("Space ,", "settings page"),
         row("Alt-1..4", "switch page"),
+        row(
+            "Enter/n/e/d (conn.)",
+            "connect / new / edit / delete connection",
+        ),
         row("Tab (results)", "results / output panel"),
         row("Space x", "toggle expanded"),
         row("Space n", "new tab"),

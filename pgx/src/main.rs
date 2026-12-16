@@ -110,6 +110,9 @@ async fn real_main() -> Result<()> {
     if let Some(path) = pgx_db::snippets::Snippets::default_path() {
         state.snippets = pgx_db::snippets::Snippets::load(&path);
     }
+    if let Some(path) = state.connections_path.clone() {
+        state.connections = pgx_db::connections::Connections::load(&path);
+    }
     // --read-only: server-side enforcement on the main connection.
     if cli_read_only
         && let Some(connection) = db.as_ref()
@@ -272,6 +275,22 @@ async fn real_main() -> Result<()> {
 
         if state.toasts.tick() {
             state.dirty = true;
+        }
+
+        if let Some(entry) = state.pending_connect_saved.take() {
+            let config = entry.to_config();
+            let label = config.masked();
+            match DbConnection::connect(&config).await {
+                Ok(connection) => {
+                    db = Some(connection);
+                    connection_config = config;
+                    state.reduce(Action::DbEvent(DbEvent::Connected(label)));
+                }
+                Err(error) => {
+                    state.status_message = format!("connect failed: {}: {error}", entry.name);
+                    state.dirty = true;
+                }
+            }
         }
 
         if let Some(url) = state.pending_connect.take() {
@@ -815,23 +834,36 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
             );
         }
         pgx_ui::pages::Page::Connections => {
+            let handle = pgx_ui::pages::handle_from_label(&state.connection_label);
             pgx_ui::pages::render_connections_sidebar(
                 frame,
                 rects.tree,
-                state.connected,
-                &state.connection_label,
-                state.focus == Pane::Tree,
+                pgx_ui::pages::ConnectionsSidebarView {
+                    entries: state.connections.entries(),
+                    selected: state.conn_selected,
+                    current_handle: &handle,
+                    connected: state.connected,
+                    focused: state.focus == Pane::Tree,
+                },
                 theme,
             );
-            pgx_ui::pages::render_connections(
-                frame,
-                rects.main,
-                state.connected,
-                &state.connection_label,
-                &state.txn,
-                state.read_only,
-                theme,
-            );
+            if let Some(form) = &state.conn_form {
+                pgx_ui::pages::render_connection_form(frame, rects.main, form, theme);
+            } else {
+                pgx_ui::pages::render_connections(
+                    frame,
+                    rects.main,
+                    pgx_ui::pages::ConnectionsView {
+                        entries: state.connections.entries(),
+                        selected: state.conn_selected,
+                        current_label: &state.connection_label,
+                        txn: &state.txn,
+                        read_only: state.read_only,
+                        connected: state.connected,
+                    },
+                    theme,
+                );
+            }
         }
         pgx_ui::pages::Page::Settings => {
             pgx_ui::pages::render_settings_sidebar(
@@ -903,7 +935,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
             )
         }
         pgx_ui::pages::Page::History => "Enter opens in SQL".into(),
-        pgx_ui::pages::Page::Connections => ":connect <url>".into(),
+        pgx_ui::pages::Page::Connections => "Enter connect · n new · e edit · d delete".into(),
         pgx_ui::pages::Page::Settings => "theme · widths · safety".into(),
     };
     status::render(

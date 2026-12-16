@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod completion;
 pub mod config;
+pub mod connections;
 pub mod copy;
 pub mod error;
 pub mod exec;
