@@ -3,6 +3,7 @@ source: pgx-ui/src/pages.rs
 expression: rendered
 ---
 ┌new connection — j/k field · i edit · Enter done · Esc cancel───────┐
+│   url        postgres://ada@localhost:5432/?sslmode=prefer         │
 │   name       dev                                                   │
 │   host       localhost                                             │
 │   port       5432                                                  │
@@ -12,5 +13,6 @@ expression: rendered
 │ ▸ password   ••••••                                                │
 │  [ save ]                                                          │
 │                                                                    │
-│  saved to connections.toml (0600) · empty password falls back to .p│
+│  type or paste postgres://… on url, Enter fills the fields         │
+│  connections.toml is 0600 · empty password falls back to .pgpass   │
 └────────────────────────────────────────────────────────────────────┘

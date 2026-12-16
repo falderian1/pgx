@@ -20,7 +20,7 @@ use pgx_edit::{
 };
 use pgx_ui::completion::CompletionState;
 use pgx_ui::layout::{LayoutState, Pane};
-use pgx_ui::pages::{CONN_SAVE_ROW, ConnectionForm, Page, PanelTab};
+use pgx_ui::pages::{CONN_NAME, CONN_SAVE_ROW, CONN_URL, ConnectionForm, Page, PanelTab};
 use pgx_ui::picker::{PickerItem, PickerState};
 use pgx_ui::results::GridState;
 use pgx_ui::tabs::TabsState;
@@ -156,6 +156,7 @@ pub enum Action {
     ConnFormStartTyping,
     ConnFormStopTyping,
     ConnFormChar(char),
+    ConnFormText(String),
     ConnFormBackspace,
     ConnFormSave,
     ConnFormCancel,
@@ -1142,6 +1143,16 @@ impl AppState {
             Action::ConnFormStopTyping => {
                 if let Some(form) = self.conn_form.as_mut() {
                     form.typing = false;
+                    if form.selected == CONN_URL && !form.values[CONN_URL].trim().is_empty() {
+                        match form.apply_url() {
+                            Ok(()) => {
+                                form.selected = CONN_NAME;
+                                self.status_message =
+                                    "filled fields from url — review and save".into();
+                            }
+                            Err(message) => self.status_message = message,
+                        }
+                    }
                 }
                 self.dirty = true;
             }
@@ -1151,6 +1162,17 @@ impl AppState {
                     && form.selected < CONN_SAVE_ROW
                 {
                     form.values[form.selected].push(ch);
+                }
+                self.dirty = true;
+            }
+            Action::ConnFormText(text) => {
+                if let Some(form) = self.conn_form.as_mut()
+                    && form.typing
+                    && form.selected < CONN_SAVE_ROW
+                {
+                    let clean: String =
+                        text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                    form.values[form.selected].push_str(clean.trim());
                 }
                 self.dirty = true;
             }
@@ -1705,13 +1727,25 @@ impl AppState {
             "settings" => self.reduce(Action::PageSwitch(Page::Settings)),
             "conn" => match parts.next() {
                 Some("add") => {
-                    let name = parts.next().unwrap_or("").to_owned();
-                    let url = parts.next().unwrap_or("").to_owned();
-                    if name.is_empty() || url.is_empty() {
-                        self.status_message = "usage: :conn add <name> <url>".into();
+                    let first = parts.next().unwrap_or("").to_owned();
+                    let second = parts.next().unwrap_or("").to_owned();
+                    // `:conn add <url>` derives the name; `:conn add <name> <url>` names it.
+                    let (name, url) = if second.is_empty() {
+                        (String::new(), first)
+                    } else {
+                        (first, second)
+                    };
+                    if url.is_empty() {
+                        self.status_message =
+                            "usage: :conn add <url> | :conn add <name> <url>".into();
                     } else {
                         match pgx_db::config::ConnectionConfig::from_url(&url) {
                             Ok(config) => {
+                                let name = if name.is_empty() {
+                                    config.dbname.clone()
+                                } else {
+                                    name
+                                };
                                 match SavedConnection::new(
                                     &name,
                                     &config.host,
@@ -2100,9 +2134,10 @@ fn to_candidate(item: pgx_db::completion::CompletionItem) -> pgx_ui::completion:
 #[cfg(test)]
 mod tests {
     use super::{Action, AppState, Mode};
+    use pgx_db::config::SslMode;
     use pgx_db::exec::DbEvent;
     use pgx_ui::layout::Pane;
-    use pgx_ui::pages::Page;
+    use pgx_ui::pages::{CONN_NAME, CONN_PASSWORD, CONN_PORT, CONN_SSL, CONN_URL, CONN_USER, Page};
 
     #[test]
     fn focus_switches_and_clears_prefix() {
@@ -2280,25 +2315,26 @@ mod tests {
             connections_path: Some(dir.join("connections.toml")),
             ..AppState::default()
         };
-        // Create via the form: n, type name, move to user field, type, save.
+        // Create from a pasted URL: n selects the url row, type, Enter fills.
         state.reduce(Action::ConnNew);
         state.reduce(Action::ConnFormStartTyping);
-        for ch in "dev".chars() {
+        for ch in "postgres://ada:secret@localhost:5432/app?sslmode=require".chars() {
             state.reduce(Action::ConnFormChar(ch));
         }
         state.reduce(Action::ConnFormStopTyping);
-        state.reduce(Action::ConnFormMove(true)); // host (localhost default)
-        state.reduce(Action::ConnFormMove(true)); // port (5432 default)
-        state.reduce(Action::ConnFormMove(true)); // user
-        state.reduce(Action::ConnFormStartTyping);
-        for ch in "ada".chars() {
-            state.reduce(Action::ConnFormChar(ch));
-        }
-        state.reduce(Action::ConnFormStopTyping);
+        let form = state.conn_form.as_ref().expect("form filled, not saved");
+        assert_eq!(form.values[CONN_NAME], "app");
+        assert_eq!(form.values[CONN_USER], "ada");
+        assert_eq!(form.values[CONN_PASSWORD], "secret");
+        assert_eq!(form.values[CONN_SSL], "require");
+        assert_eq!(form.selected, CONN_NAME);
         state.reduce(Action::ConnFormSelect(usize::MAX)); // save row
         state.reduce(Action::ConnFormSave);
         assert!(state.conn_form.is_none(), "saved: {}", state.status_message);
         assert_eq!(state.connections.len(), 1);
+        let saved = state.connections.get("app").unwrap();
+        assert_eq!(saved.password.as_deref(), Some("secret"));
+        assert_eq!(saved.sslmode, SslMode::Require);
         assert!(dir.join("connections.toml").exists());
         // Connect queues the saved entry.
         state.reduce(Action::ConnConnect);
@@ -2307,7 +2343,7 @@ mod tests {
                 .pending_connect_saved
                 .as_ref()
                 .map(|e| e.name.as_str()),
-            Some("dev")
+            Some("app")
         );
         state.pending_connect_saved = None;
         // Delete needs the second press.
@@ -2319,10 +2355,52 @@ mod tests {
     }
 
     #[test]
+    fn conn_form_manual_fields_still_work() {
+        let mut state = AppState::default();
+        state.reduce(Action::ConnNew);
+        state.reduce(Action::ConnFormSelect(CONN_NAME));
+        state.reduce(Action::ConnFormStartTyping);
+        for ch in "dev".chars() {
+            state.reduce(Action::ConnFormChar(ch));
+        }
+        state.reduce(Action::ConnFormStopTyping);
+        state.reduce(Action::ConnFormSelect(CONN_USER));
+        state.reduce(Action::ConnFormStartTyping);
+        for ch in "ada".chars() {
+            state.reduce(Action::ConnFormChar(ch));
+        }
+        state.reduce(Action::ConnFormStopTyping);
+        let entry = state.conn_form.as_ref().unwrap().to_saved().unwrap();
+        assert_eq!(entry.name, "dev");
+        assert_eq!(entry.user, "ada");
+        assert_eq!(entry.host, "localhost");
+        assert_eq!(entry.dbname, "ada");
+    }
+
+    #[test]
+    fn conn_form_url_error_keeps_form_and_url_row() {
+        let mut state = AppState::default();
+        state.reduce(Action::ConnNew);
+        state.reduce(Action::ConnFormStartTyping);
+        for ch in "postgres://".chars() {
+            state.reduce(Action::ConnFormChar(ch));
+        }
+        state.reduce(Action::ConnFormStopTyping);
+        let form = state.conn_form.as_ref().unwrap();
+        assert_eq!(form.selected, CONN_URL);
+        assert_eq!(form.values[CONN_URL], "postgres://");
+        assert!(
+            state.status_message.contains("host"),
+            "{}",
+            state.status_message
+        );
+    }
+
+    #[test]
     fn conn_form_rejects_bad_port() {
         let mut state = AppState::default();
         state.reduce(Action::ConnNew);
-        state.reduce(Action::ConnFormSelect(2)); // port
+        state.reduce(Action::ConnFormSelect(CONN_PORT));
         state.reduce(Action::ConnFormStartTyping);
         for _ in 0..4 {
             state.reduce(Action::ConnFormBackspace);
@@ -2362,6 +2440,12 @@ mod tests {
             "conn add prod postgres://bob@db.internal:5433/app",
         );
         assert_eq!(state.connections.get("prod").map(|e| e.port), Some(5433));
+        // URL only: the name is derived from the database.
+        run(&mut state, "conn add postgres://eve@db.internal/app2");
+        assert_eq!(
+            state.connections.get("app2").map(|e| e.user.as_str()),
+            Some("eve")
+        );
         run(&mut state, "conn connect prod");
         assert_eq!(
             state
@@ -2371,6 +2455,7 @@ mod tests {
             Some("prod")
         );
         run(&mut state, "conn remove prod");
+        run(&mut state, "conn remove app2");
         assert!(state.connections.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

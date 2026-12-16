@@ -54,6 +54,23 @@ impl SavedConnection {
         config
     }
 
+    /// Round-trip URL including the password, as typed into the form's
+    /// `url` row and accepted by `:conn add <url>`.
+    pub fn url(&self) -> String {
+        let credentials = match &self.password {
+            Some(password) => format!("{}:{}@", self.user, password),
+            None => format!("{}@", self.user),
+        };
+        format!(
+            "postgres://{}{}:{}/{}?sslmode={}",
+            credentials,
+            self.host,
+            self.port,
+            self.dbname,
+            self.sslmode.label()
+        )
+    }
+
     /// Validate form-ish input; mirrors the Connections-page form rules.
     pub fn new(
         name: &str,
@@ -221,6 +238,41 @@ mod tests {
             SslMode::Require,
         )
         .expect("valid entry")
+    }
+
+    #[test]
+    fn url_round_trips_through_from_url() {
+        let entry = entry("dev");
+        let url = entry.url();
+        assert_eq!(
+            url,
+            "postgres://ada:secret@db.internal:5432/app?sslmode=require"
+        );
+        let config = crate::config::ConnectionConfig::from_url(&url).expect("parses back");
+        assert_eq!(config.host, entry.host);
+        assert_eq!(config.port, entry.port);
+        assert_eq!(config.user, entry.user);
+        assert_eq!(config.password, entry.password);
+        assert_eq!(config.dbname, entry.dbname);
+        assert_eq!(config.sslmode, entry.sslmode);
+    }
+
+    #[test]
+    fn url_without_password_omits_it() {
+        let entry = SavedConnection::new(
+            "dev",
+            "localhost",
+            5432,
+            "ada",
+            None,
+            "app",
+            SslMode::Prefer,
+        )
+        .unwrap();
+        assert_eq!(
+            entry.url(),
+            "postgres://ada@localhost:5432/app?sslmode=prefer"
+        );
     }
 
     #[test]

@@ -349,9 +349,18 @@ pub fn render_settings(
 use pgx_db::connections::SavedConnection;
 
 /// Form field labels, in order. The row after the fields is Save.
-pub const CONN_FIELDS: [&str; 7] = [
-    "name", "host", "port", "user", "database", "sslmode", "password",
+pub const CONN_FIELDS: [&str; 8] = [
+    "url", "name", "host", "port", "user", "database", "sslmode", "password",
 ];
+/// Field indices, so the url row can be added without shifting magic numbers.
+pub const CONN_URL: usize = 0;
+pub const CONN_NAME: usize = 1;
+pub const CONN_HOST: usize = 2;
+pub const CONN_PORT: usize = 3;
+pub const CONN_USER: usize = 4;
+pub const CONN_DB: usize = 5;
+pub const CONN_SSL: usize = 6;
+pub const CONN_PASSWORD: usize = 7;
 /// Selected-row index of the Save row in the connection form.
 pub const CONN_SAVE_ROW: usize = CONN_FIELDS.len();
 
@@ -360,8 +369,8 @@ pub const CONN_SAVE_ROW: usize = CONN_FIELDS.len();
 pub struct ConnectionForm {
     /// Original entry name when editing, `None` when creating.
     pub editing: Option<String>,
-    pub values: [String; 7],
-    /// 0..=6 fields, 7 = Save.
+    pub values: [String; 8],
+    /// 0..=7 fields, 8 = Save.
     pub selected: usize,
     pub typing: bool,
 }
@@ -378,6 +387,7 @@ impl ConnectionForm {
             editing: None,
             values: [
                 String::new(),
+                String::new(),
                 "localhost".into(),
                 "5432".into(),
                 String::new(),
@@ -385,7 +395,7 @@ impl ConnectionForm {
                 "prefer".into(),
                 String::new(),
             ],
-            selected: 0,
+            selected: CONN_URL,
             typing: false,
         }
     }
@@ -394,6 +404,7 @@ impl ConnectionForm {
         Self {
             editing: Some(entry.name.clone()),
             values: [
+                String::new(),
                 entry.name.clone(),
                 entry.host.clone(),
                 entry.port.to_string(),
@@ -402,7 +413,7 @@ impl ConnectionForm {
                 entry.sslmode.label().to_owned(),
                 entry.password.clone().unwrap_or_default(),
             ],
-            selected: 0,
+            selected: CONN_URL,
             typing: false,
         }
     }
@@ -415,29 +426,77 @@ impl ConnectionForm {
         };
     }
 
+    /// Parse the `url` row into the other fields. Accepts a bare
+    /// `user:pass@host:port/db` too, and clears the row on success.
+    pub fn apply_url(&mut self) -> Result<(), String> {
+        let url = self.values[CONN_URL].trim().to_owned();
+        if url.is_empty() {
+            return Err("url is empty".into());
+        }
+        let url = if url.contains("://") {
+            url
+        } else {
+            format!("postgres://{url}")
+        };
+        let config =
+            pgx_db::config::ConnectionConfig::from_url(&url).map_err(|error| error.to_string())?;
+        if config.host.trim().is_empty() {
+            return Err("url: host is missing".into());
+        }
+        let derived_name = if config.dbname.trim().is_empty() {
+            config.host.clone()
+        } else {
+            config.dbname.clone()
+        };
+        self.values[CONN_HOST] = config.host;
+        self.values[CONN_PORT] = config.port.to_string();
+        self.values[CONN_USER] = config.user;
+        self.values[CONN_DB] = config.dbname.clone();
+        self.values[CONN_SSL] = config.sslmode.label().to_owned();
+        self.values[CONN_PASSWORD] = config.password.unwrap_or_default();
+        if self.values[CONN_NAME].trim().is_empty() {
+            self.values[CONN_NAME] = derived_name;
+        }
+        self.values[CONN_URL].clear();
+        Ok(())
+    }
+
+    /// Password-free URL preview shown dimly when the url row is empty.
+    pub fn derived_url(&self) -> String {
+        let user = self.values[CONN_USER].trim();
+        let host = self.values[CONN_HOST].trim();
+        let port = self.values[CONN_PORT].trim();
+        let db = self.values[CONN_DB].trim();
+        format!(
+            "postgres://{}@{}:{}/{}?sslmode={}",
+            user, host, port, db, self.values[CONN_SSL]
+        )
+    }
+
     pub fn to_saved(&self) -> Result<SavedConnection, String> {
-        let port: u16 = self.values[2]
+        let port: u16 = self.values[CONN_PORT]
             .trim()
             .parse()
-            .map_err(|_| format!("port: {} is not a number", self.values[2]))?;
-        let sslmode = pgx_db::config::SslMode::parse(self.values[5].trim()).map_err(|_| {
-            format!(
-                "sslmode: {} (disable|prefer|require|verify-full)",
-                self.values[5]
-            )
-        })?;
-        let password = self.values[6].trim();
+            .map_err(|_| format!("port: {} is not a number", self.values[CONN_PORT]))?;
+        let sslmode =
+            pgx_db::config::SslMode::parse(self.values[CONN_SSL].trim()).map_err(|_| {
+                format!(
+                    "sslmode: {} (disable|prefer|require|verify-full)",
+                    self.values[CONN_SSL]
+                )
+            })?;
+        let password = self.values[CONN_PASSWORD].trim();
         SavedConnection::new(
-            &self.values[0],
-            &self.values[1],
+            &self.values[CONN_NAME],
+            &self.values[CONN_HOST],
             port,
-            &self.values[3],
+            &self.values[CONN_USER],
             if password.is_empty() {
                 None
             } else {
                 Some(password.to_owned())
             },
-            &self.values[4],
+            &self.values[CONN_DB],
             sslmode,
         )
     }
@@ -590,7 +649,11 @@ pub fn render_connections(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  Enter connect · n new · e edit · d delete (twice) · r reconnect · :connect <url>",
+        "  Enter connect · n new · e edit · d delete twice · r reconnect",
+        Style::new().fg(theme.muted()),
+    )));
+    lines.push(Line::from(Span::styled(
+        "  :conn add <url> · :connect <url> · :conn remove <name>",
         Style::new().fg(theme.muted()),
     )));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -615,8 +678,17 @@ pub fn render_connection_form(
         let selected = index == form.selected;
         let marker = if selected { "▸" } else { " " };
         let mut value = form.values[index].clone();
-        if *label == "password" && !(selected && form.typing) {
+        let mut muted = false;
+        if index == CONN_PASSWORD && !(selected && form.typing) {
             value = "•".repeat(value.chars().count().min(16));
+        }
+        if index == CONN_URL && value.is_empty() && !(selected && form.typing) {
+            value = if form.values[CONN_USER].trim().is_empty() {
+                "postgres://user:pass@host:5432/db?sslmode=prefer".to_owned()
+            } else {
+                form.derived_url()
+            };
+            muted = true;
         }
         if selected && form.typing {
             value.push('▏');
@@ -624,6 +696,8 @@ pub fn render_connection_form(
         let text = format!(" {marker} {label:<10} {value}");
         let style = if selected {
             Style::new().bg(theme.accent()).fg(theme.background())
+        } else if muted {
+            Style::new().fg(theme.muted())
         } else {
             Style::new().fg(theme.foreground())
         };
@@ -638,7 +712,11 @@ pub fn render_connection_form(
     lines.push(Line::from(Span::styled("  [ save ]", save_style)));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  saved to connections.toml (0600) · empty password falls back to .pgpass",
+        "  type or paste postgres://… on url, Enter fills the fields",
+        Style::new().fg(theme.muted()),
+    )));
+    lines.push(Line::from(Span::styled(
+        "  connections.toml is 0600 · empty password falls back to .pgpass",
         Style::new().fg(theme.muted()),
     )));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -887,16 +965,59 @@ mod tests {
 
     #[test]
     fn connection_form_snapshot() {
-        use super::{ConnectionForm, render_connection_form};
+        use super::{CONN_NAME, CONN_PASSWORD, CONN_USER, ConnectionForm, render_connection_form};
         let mut form = ConnectionForm::blank();
-        form.values[0] = "dev".into();
-        form.values[3] = "ada".into();
-        form.values[6] = "secret".into();
-        form.selected = 6;
-        let rendered = render_to_string(70, 12, |frame| {
+        form.values[CONN_NAME] = "dev".into();
+        form.values[CONN_USER] = "ada".into();
+        form.values[CONN_PASSWORD] = "secret".into();
+        form.selected = CONN_PASSWORD;
+        let rendered = render_to_string(70, 14, |frame| {
             render_connection_form(frame, frame.area(), &form, &Theme::default());
         });
         insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn form_url_fills_fields_and_derives_name() {
+        use super::{
+            CONN_DB, CONN_HOST, CONN_NAME, CONN_PASSWORD, CONN_PORT, CONN_SSL, CONN_URL, CONN_USER,
+            ConnectionForm,
+        };
+        let mut form = ConnectionForm::blank();
+        form.values[CONN_URL] = "postgres://bob:secret@db.internal:5433/app?sslmode=require".into();
+        form.apply_url().expect("valid url");
+        assert_eq!(form.values[CONN_NAME], "app");
+        assert_eq!(form.values[CONN_HOST], "db.internal");
+        assert_eq!(form.values[CONN_PORT], "5433");
+        assert_eq!(form.values[CONN_USER], "bob");
+        assert_eq!(form.values[CONN_DB], "app");
+        assert_eq!(form.values[CONN_SSL], "require");
+        assert_eq!(form.values[CONN_PASSWORD], "secret");
+        assert_eq!(form.values[CONN_URL], "");
+        assert_eq!(
+            form.derived_url(),
+            "postgres://bob@db.internal:5433/app?sslmode=require"
+        );
+        // A bare authority:port/db is accepted too.
+        form.values[CONN_URL] = "eve@db2:5432/app2".into();
+        form.apply_url().expect("bare url");
+        assert_eq!(form.values[CONN_HOST], "db2");
+        assert_eq!(form.values[CONN_USER], "eve");
+        // An explicitly typed name is kept.
+        form.values[CONN_NAME] = "kept".into();
+        form.values[CONN_URL] = "postgres://eve@db3/app3".into();
+        form.apply_url().expect("valid url");
+        assert_eq!(form.values[CONN_NAME], "kept");
+    }
+
+    #[test]
+    fn form_url_rejects_missing_host() {
+        use super::{CONN_URL, ConnectionForm};
+        let mut form = ConnectionForm::blank();
+        form.values[CONN_URL] = "postgres://".into();
+        assert!(form.apply_url().is_err());
+        form.values[CONN_URL] = String::new();
+        assert!(form.apply_url().is_err());
     }
 
     #[test]

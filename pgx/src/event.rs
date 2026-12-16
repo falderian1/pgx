@@ -17,7 +17,15 @@ pub fn from_event(
         Event::Key(key) if key.kind == KeyEventKind::Press => key_actions(key, state),
         Event::Mouse(mouse) => mouse_actions(mouse, state, rects, size),
         Event::Resize(_, _) => vec![Action::Redraw],
-        Event::Paste(text) => vec![Action::EditorCommand(Command::InsertText(text))],
+        Event::Paste(text) => {
+            if state.page == Page::Connections
+                && state.conn_form.as_ref().is_some_and(|form| form.typing)
+            {
+                vec![Action::ConnFormText(text)]
+            } else {
+                vec![Action::EditorCommand(Command::InsertText(text))]
+            }
+        }
         _ => vec![Action::Tick],
     }
 }
@@ -956,7 +964,7 @@ mod tests {
             state.conn_form.as_ref().map(|f| f.values[0].as_str()),
             Some("d")
         );
-        // Enter while typing stops typing instead of saving.
+        // Enter while typing stops typing (and parses the url) instead of saving.
         let actions = from_event(
             key(KeyCode::Enter, KeyModifiers::NONE),
             &state,
@@ -964,6 +972,28 @@ mod tests {
             (100, 40),
         );
         assert!(matches!(actions[0], Action::ConnFormStopTyping));
+    }
+
+    #[test]
+    fn connections_form_paste_fills_url_row() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::PageSwitch(pgx_ui::pages::Page::Connections));
+        state.reduce(Action::ConnNew);
+        state.reduce(Action::ConnFormStartTyping);
+        let actions = from_event(
+            Event::Paste("postgres://ada@localhost:5432/app\n".into()),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::ConnFormText(_)));
+        state.reduce(actions[0].clone());
+        state.reduce(Action::ConnFormStopTyping);
+        let form = state.conn_form.as_ref().expect("form open");
+        assert_eq!(form.values[pgx_ui::pages::CONN_NAME], "app");
+        assert_eq!(form.values[pgx_ui::pages::CONN_USER], "ada");
+        assert_eq!(form.values[pgx_ui::pages::CONN_URL], "");
     }
 
     #[test]
