@@ -129,6 +129,12 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-05 — release — glibc tarballs for x86_64 + aarch64 via `release.yml` on `v*` tags; PKGBUILD installs binary, man page, and all three completions; musl and `.deb` stay out per the locked platform decision.
 - 2026-12-05 — AUR name — `pgx`, maintainer placeholder; publish is a user action.
 
+## VS Code page tabs
+
+- 2026-12-16 — layout — top page tabs (SQL Editor / History / Connections / Settings) above everything, VS Code style; SQL page keeps sidebar + editor tabs + bottom panel (Results/Output), blue status bar with amber Helix mode chip — user approved the `prototype/vscode-tabs.html` mock; supersedes the earlier “app-wide tabs rejected” prototype note.
+- 2026-12-16 — keys — Helix bindings unchanged; pages switch via `Alt-1..4`, `<space>h/c/,`, `:history/:connections/:settings`; `<space>h` was the history picker (now the History page; picker stays on `:history`) and `<space>c` was connection-info pager (now the Connections page; pager stays on `:conninfo`).
+- 2026-12-16 — settings — Settings page edits live session state only (theme, widths, read-only, confirm-dangerous); not persisted to `config.toml`, matching the existing `:theme`/`:set` behavior — no config rewriting in v1.
+
 ## Open
 
 - Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).

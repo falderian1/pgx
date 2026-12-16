@@ -199,9 +199,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
     } else {
         theme.border()
     };
+    let title = if state.filter.is_empty() {
+        "schema".to_owned()
+    } else {
+        format!("schema /{}", state.filter)
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title("schema")
+        .title(title)
         .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()));
     frame.render_widget(block, area);

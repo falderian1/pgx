@@ -4,6 +4,7 @@ use crossterm::event::{
 };
 use pgx_edit::{command::Command, keymap::Key as EditKey};
 use pgx_ui::layout::{LayoutRects, Pane, pane_at};
+use pgx_ui::pages::{Page, page_at, panel_tab_at};
 
 /// Translate one terminal event into zero or more reducer actions.
 pub fn from_event(
@@ -68,6 +69,24 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         };
     }
 
+    if state.history_filtering {
+        return match key.code {
+            KeyCode::Enter => vec![Action::HistoryFilterSubmit],
+            KeyCode::Esc => vec![Action::HistoryFilterCancel],
+            KeyCode::Backspace => vec![Action::HistoryFilterBackspace],
+            KeyCode::Char(ch) => vec![Action::HistoryFilterChar(ch)],
+            _ => vec![Action::Tick],
+        };
+    }
+
+    // Alt-1..4 switch top-level pages (editor tabs stay on Space 1-9).
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && let KeyCode::Char(ch @ '1'..='4') = key.code
+    {
+        let page = Page::ALL[(ch as usize) - ('1' as usize)];
+        return vec![Action::PageSwitch(page)];
+    }
+
     // Modal overlays capture keys before pane-specific keymaps so Esc/q
     // always reach them regardless of the focused pane.
     if state.help_open {
@@ -127,6 +146,49 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         };
     }
 
+    // Non-SQL pages: j/k navigate; Esc returns to the SQL page. Unhandled
+    // keys fall through (Space menu, `:`, q quit still work everywhere).
+    if state.page == Page::History && !state.space_prefix {
+        let action = match key.code {
+            KeyCode::Char('j') | KeyCode::Down => Some(Action::HistoryMove(true)),
+            KeyCode::Char('k') | KeyCode::Up => Some(Action::HistoryMove(false)),
+            KeyCode::Char('g') => Some(Action::HistorySelect(0)),
+            KeyCode::Char('G') => Some(Action::HistorySelect(usize::MAX)),
+            KeyCode::Enter => Some(Action::HistoryOpen),
+            KeyCode::Char('/') => Some(Action::HistoryFilterStart),
+            KeyCode::Esc => Some(Action::PageSwitch(Page::Sql)),
+            _ => None,
+        };
+        if let Some(action) = action {
+            return vec![action];
+        }
+    }
+
+    if state.page == Page::Connections && !state.space_prefix {
+        let action = match key.code {
+            KeyCode::Enter | KeyCode::Char('r') => Some(Action::Reconnect),
+            _ => None,
+        };
+        if let Some(action) = action {
+            return vec![action];
+        }
+    }
+
+    if state.page == Page::Settings && !state.space_prefix {
+        let action = match key.code {
+            KeyCode::Char('j') | KeyCode::Down => Some(Action::SettingsMove(true)),
+            KeyCode::Char('k') | KeyCode::Up => Some(Action::SettingsMove(false)),
+            KeyCode::Char('h') => Some(Action::SettingsAdjust(-1)),
+            KeyCode::Char('l') => Some(Action::SettingsAdjust(1)),
+            KeyCode::Enter => Some(Action::SettingsToggle),
+            KeyCode::Esc => Some(Action::PageSwitch(Page::Sql)),
+            _ => None,
+        };
+        if let Some(action) = action {
+            return vec![action];
+        }
+    }
+
     if state.focus == Pane::Results && !state.space_prefix {
         if state.grid_prefix {
             return match key.code {
@@ -153,6 +215,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('E') => Some(Action::GridExport(pgx_db::export::Format::Csv)),
             KeyCode::Char('P') => Some(Action::PagerOpen),
             KeyCode::Enter => Some(Action::GridInspect(true)),
+            KeyCode::Tab => Some(Action::PanelSwitch(state.panel_tab.next())),
             KeyCode::Char('/') => Some(Action::GridSearchStart),
             KeyCode::Esc => Some(Action::GridCancel),
             _ => None,
@@ -199,8 +262,12 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         return match key.code {
             KeyCode::Char('r') => vec![Action::SpacePrefix, Action::Run(false)],
             KeyCode::Char('R') => vec![Action::SpacePrefix, Action::Run(true)],
-            KeyCode::Char('t') => vec![Action::SpacePrefix, Action::Focus(Pane::Tree)],
-            KeyCode::Char('h') => vec![Action::SpacePrefix, Action::PickerOpenHistory],
+            KeyCode::Char('t') => vec![
+                Action::SpacePrefix,
+                Action::PageSwitch(Page::Sql),
+                Action::Focus(Pane::Tree),
+            ],
+            KeyCode::Char('h') => vec![Action::SpacePrefix, Action::PageSwitch(Page::History)],
             KeyCode::Char('s') => vec![Action::SpacePrefix, Action::PickerOpenSnippets],
             KeyCode::Char('n') => vec![Action::SpacePrefix, Action::TabCreate],
             KeyCode::Char('w') => vec![Action::SpacePrefix, Action::TabClose],
@@ -208,7 +275,10 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
                 Action::SpacePrefix,
                 Action::GridExport(pgx_db::export::Format::Csv),
             ],
-            KeyCode::Char('c') => vec![Action::SpacePrefix, Action::ConnInfo],
+            KeyCode::Char('c') => {
+                vec![Action::SpacePrefix, Action::PageSwitch(Page::Connections)]
+            }
+            KeyCode::Char(',') => vec![Action::SpacePrefix, Action::PageSwitch(Page::Settings)],
             KeyCode::Char('x') => vec![Action::SpacePrefix, Action::GridToggleExpanded],
             KeyCode::Char('?') => vec![Action::SpacePrefix, Action::HelpOpen],
             KeyCode::Char('p') => vec![Action::SpacePrefix, Action::PagerOpen],
@@ -284,6 +354,78 @@ fn mouse_actions(
         at.elapsed() < std::time::Duration::from_millis(400) && x == mouse.column && y == mouse.row
     });
 
+    // Top page tabs and the non-SQL pages are handled before pane logic:
+    // their rects overlap the SQL panes underneath.
+    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        && in_rect(rects.tabs, mouse.column, mouse.row)
+    {
+        return page_at(rects.tabs, mouse.column, mouse.row)
+            .map(|page| vec![Action::PageSwitch(page)])
+            .unwrap_or_default();
+    }
+    if state.page == Page::History && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+        if in_rect(rects.tree, mouse.column, mouse.row) {
+            let visible = rects.tree.height.saturating_sub(2) as usize;
+            let start = state
+                .history_selected
+                .saturating_sub(visible.saturating_sub(1).min(state.history_selected));
+            let index = start + (mouse.row.saturating_sub(rects.tree.y + 1)) as usize;
+            let mut actions = vec![Action::Focus(Pane::Tree), Action::HistorySelect(index)];
+            if double {
+                actions.push(Action::HistoryOpen);
+            }
+            return actions;
+        }
+        if in_rect(rects.main, mouse.column, mouse.row) {
+            let index = state.history_top + (mouse.row.saturating_sub(rects.main.y + 2)) as usize;
+            let mut actions = vec![Action::Focus(Pane::Results), Action::HistorySelect(index)];
+            if double {
+                actions.push(Action::HistoryOpen);
+            }
+            return actions;
+        }
+    }
+    if state.page == Page::Settings && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+        if in_rect(rects.tree, mouse.column, mouse.row) {
+            let index = (mouse.row.saturating_sub(rects.tree.y + 1)) as usize;
+            return vec![Action::Focus(Pane::Tree), Action::SettingsSelect(index)];
+        }
+        if in_rect(rects.main, mouse.column, mouse.row) {
+            let index = (mouse.row.saturating_sub(rects.main.y + 2)) as usize / 2;
+            return vec![Action::Focus(Pane::Results), Action::SettingsSelect(index)];
+        }
+    }
+    if state.page == Page::Connections && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+        if in_rect(rects.tree, mouse.column, mouse.row) {
+            return vec![Action::Focus(Pane::Tree)];
+        }
+        if in_rect(rects.main, mouse.column, mouse.row) {
+            return vec![Action::Focus(Pane::Results)];
+        }
+    }
+    if matches!(
+        mouse.kind,
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+    ) && state.page == Page::History
+        && (in_rect(rects.tree, mouse.column, mouse.row)
+            || in_rect(rects.main, mouse.column, mouse.row))
+    {
+        return vec![Action::HistoryMove(
+            mouse.kind == MouseEventKind::ScrollDown,
+        )];
+    }
+    if matches!(
+        mouse.kind,
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+    ) && state.page == Page::Settings
+        && (in_rect(rects.tree, mouse.column, mouse.row)
+            || in_rect(rects.main, mouse.column, mouse.row))
+    {
+        return vec![Action::SettingsMove(
+            mouse.kind == MouseEventKind::ScrollDown,
+        )];
+    }
+
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Right)
             if in_rect(rects.results, mouse.column, mouse.row) =>
@@ -305,7 +447,27 @@ fn mouse_actions(
             actions
         }
         MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
-            if mouse.column.abs_diff(border_x) <= 1 && mouse.row < rects.status.y {
+            if state.page == Page::Sql
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && in_rect(rects.editor_tabs, mouse.column, mouse.row)
+            {
+                match pgx_ui::tabs::tab_at(&state.tabs, rects.editor_tabs, mouse.column, mouse.row)
+                {
+                    Some(index) if index < state.tabs.len() => {
+                        vec![Action::Focus(Pane::Editor), Action::TabSwitch(index)]
+                    }
+                    Some(_) => vec![Action::Focus(Pane::Editor), Action::TabCreate],
+                    None => vec![Action::Focus(Pane::Editor)],
+                }
+            } else if state.page == Page::Sql
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && in_rect(rects.panel_tabs, mouse.column, mouse.row)
+            {
+                match panel_tab_at(rects.panel_tabs, mouse.column, mouse.row) {
+                    Some(tab) => vec![Action::Focus(Pane::Results), Action::PanelSwitch(tab)],
+                    None => vec![Action::Focus(Pane::Results)],
+                }
+            } else if mouse.column.abs_diff(border_x) <= 1 && mouse.row < rects.status.y {
                 let width = f32::from(mouse.column) / f32::from(size.0.max(1));
                 vec![Action::ResizeTree(width)]
             } else if mouse.row.abs_diff(border_y) <= 1
@@ -626,6 +788,85 @@ mod tests {
             (100, 40),
         );
         assert!(matches!(actions[1], Action::EditorSelectWord(_)));
+    }
+
+    #[test]
+    fn alt_digit_switches_page() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let state = AppState::default();
+        let actions = from_event(
+            key(KeyCode::Char('3'), KeyModifiers::ALT),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::PageSwitch(pgx_ui::pages::Page::Connections)
+        ));
+    }
+
+    #[test]
+    fn space_c_opens_connections_page() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::SpacePrefix);
+        let actions = from_event(
+            key(KeyCode::Char('c'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[1],
+            Action::PageSwitch(pgx_ui::pages::Page::Connections)
+        ));
+    }
+
+    #[test]
+    fn click_on_page_tab_switches_page() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let state = AppState::default();
+        let actions = from_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 20,
+                row: rects.tabs.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::PageSwitch(pgx_ui::pages::Page::History)
+        ));
+    }
+
+    #[test]
+    fn click_on_panel_output_tab_switches_panel() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let state = AppState::default();
+        let actions = from_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: rects.panel_tabs.x + 11,
+                row: rects.panel_tabs.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::Focus(pgx_ui::layout::Pane::Results)
+        ));
+        assert!(matches!(
+            actions[1],
+            Action::PanelSwitch(pgx_ui::pages::PanelTab::Output)
+        ));
     }
 
     #[test]

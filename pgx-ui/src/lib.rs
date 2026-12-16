@@ -8,6 +8,7 @@ pub mod explain;
 pub mod help;
 pub mod layout;
 pub mod pager;
+pub mod pages;
 pub mod picker;
 pub mod results;
 pub mod status;

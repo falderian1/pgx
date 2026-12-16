@@ -1,5 +1,14 @@
 //! Editor buffer tabs: create, switch, close, without losing buffers.
 
+use crate::theme::Theme;
+use ratatui::{
+    Frame,
+    layout::{Alignment, Rect},
+    style::Style,
+    text::{Line, Span},
+    widgets::Paragraph,
+};
+
 /// One editor buffer behind a tab.
 #[derive(Debug, Clone, Default)]
 pub struct BufferTab {
@@ -83,6 +92,66 @@ pub fn bar_labels(state: &TabsState) -> Vec<String> {
     state.tabs.iter().map(|tab| tab.name.clone()).collect()
 }
 
+/// Render the editor tab bar: one cell per buffer, active highlighted,
+/// unsaved buffers (non-empty text) dotted; `hint` right-aligned.
+pub fn render_bar(frame: &mut Frame<'_>, area: Rect, state: &TabsState, hint: &str, theme: &Theme) {
+    let mut spans = Vec::new();
+    let mut left = 0u16;
+    for (index, tab) in state.tabs.iter().enumerate() {
+        let dot = if tab.text.is_empty() { "" } else { " ●" };
+        let bracket = if index == state.active { "▸" } else { " " };
+        let text = format!(" {bracket} {}{dot} ", tab.name);
+        left += text.chars().count() as u16;
+        let style = if index == state.active {
+            Style::new().fg(theme.background()).bg(theme.accent())
+        } else {
+            Style::new().fg(theme.muted())
+        };
+        spans.push(Span::styled(text, style));
+    }
+    spans.push(Span::styled(" + ", Style::new().fg(theme.muted())));
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::new().bg(theme.sidebar())),
+        area,
+    );
+    let width = hint.chars().count() as u16 + 2;
+    if area.width > left + width + 4 {
+        let rect = Rect {
+            x: area.x + area.width - width,
+            y: area.y,
+            width,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(hint.to_owned())
+                .style(Style::new().fg(theme.muted()).bg(theme.sidebar()))
+                .alignment(Alignment::Right),
+            rect,
+        );
+    }
+}
+
+/// Which buffer tab contains `x` on the tab-bar row, if any. The trailing
+/// `+` cell yields `tabs.len()` (create).
+pub fn tab_at(state: &TabsState, area: Rect, x: u16, y: u16) -> Option<usize> {
+    if y != area.y || x < area.x || state.tabs.is_empty() {
+        return None;
+    }
+    let mut start = area.x;
+    for (index, tab) in state.tabs.iter().enumerate() {
+        let dot = if tab.text.is_empty() { 0 } else { 2 };
+        let width = 4 + tab.name.chars().count() as u16 + dot;
+        if x >= start && x < start + width {
+            return Some(index);
+        }
+        start += width;
+    }
+    if x >= start && x < start + 3 {
+        return Some(state.tabs.len());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{TabsState, bar_labels};
@@ -149,5 +218,22 @@ mod tests {
         tabs.create();
         tabs.create();
         assert_eq!(bar_labels(&tabs), vec!["buffer 1", "buffer 2"]);
+    }
+
+    #[test]
+    fn tab_at_maps_spans_and_plus() {
+        use super::tab_at;
+        use ratatui::layout::Rect;
+        let mut tabs = TabsState::default();
+        tabs.create();
+        tabs.create();
+        tabs.sync_active("select 1", 0);
+        let area = Rect::new(0, 0, 80, 1);
+        assert_eq!(tab_at(&tabs, area, 2, 0), Some(0));
+        assert_eq!(tab_at(&tabs, area, 14, 0), Some(1));
+        // Second tab is empty: width 4 + 8 = 12; '+' starts at 14+12=26.
+        assert_eq!(tab_at(&tabs, area, 27, 0), Some(2));
+        assert_eq!(tab_at(&tabs, area, 40, 0), None);
+        assert_eq!(tab_at(&tabs, area, 2, 1), None);
     }
 }

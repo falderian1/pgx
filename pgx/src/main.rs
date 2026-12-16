@@ -101,6 +101,7 @@ async fn real_main() -> Result<()> {
     let mut state = AppState::default();
     state.layout.tree_width = config.tree_width;
     state.layout.editor_height = config.editor_height;
+    state.confirm_dangerous = config.confirm_dangerous;
     // History and snippets load off the event loop before the UI starts;
     // both are small files and failures degrade to empty state.
     if let Some(path) = state.history_path.clone() {
@@ -712,59 +713,207 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         }
     }
 
-    editor::render(
-        frame,
-        rects.editor,
-        &state.editor,
-        theme,
-        state.error_caret,
-        state.focus == Pane::Editor,
-    );
-    results::render(
-        frame,
-        rects.results,
-        &state.results,
-        &state.grid,
-        theme,
-        state.focus == Pane::Results,
-    );
-    if state.grid.inspecting
-        && let Some(set) = state.results.first()
-    {
-        let popup = Rect {
-            x: rects.results.x + 2,
-            y: rects.results.y + 2,
-            width: rects.results.width.saturating_sub(4).min(70),
-            height: rects.results.height.saturating_sub(4).min(16),
-        };
-        results::render_inspector(frame, popup, set, &state.grid, theme);
-    }
+    pgx_ui::pages::render_tabs(frame, rects.tabs, state.page, theme);
 
-    tree::render(
-        frame,
-        rects.tree,
-        &state.tree,
-        theme,
-        state.focus == Pane::Tree,
-    );
+    match state.page {
+        pgx_ui::pages::Page::Sql => {
+            pgx_ui::tabs::render_bar(
+                frame,
+                rects.editor_tabs,
+                &state.tabs,
+                "▶ Alt-Enter run",
+                theme,
+            );
+            editor::render(
+                frame,
+                rects.editor,
+                &state.editor,
+                theme,
+                state.error_caret,
+                state.focus == Pane::Editor,
+            );
+            let meta = match state.results.first() {
+                Some(set) => {
+                    format!("{} rows · {} ms", set.rows.len(), set.elapsed.as_millis())
+                }
+                None => String::new(),
+            };
+            pgx_ui::pages::render_panel_tabs(
+                frame,
+                rects.panel_tabs,
+                state.panel_tab,
+                &meta,
+                theme,
+            );
+            if state.panel_tab == pgx_ui::pages::PanelTab::Results {
+                results::render(
+                    frame,
+                    rects.results,
+                    &state.results,
+                    &state.grid,
+                    theme,
+                    state.focus == Pane::Results,
+                );
+                if state.grid.inspecting
+                    && let Some(set) = state.results.first()
+                {
+                    let popup = Rect {
+                        x: rects.results.x + 2,
+                        y: rects.results.y + 2,
+                        width: rects.results.width.saturating_sub(4).min(70),
+                        height: rects.results.height.saturating_sub(4).min(16),
+                    };
+                    results::render_inspector(frame, popup, set, &state.grid, theme);
+                }
+            } else {
+                let lines: Vec<ratatui::text::Line<'static>> = [
+                    format!("status:      {}", state.status_message),
+                    format!("transaction: {}", state.txn),
+                    format!("connection:  {}", state.connection_label),
+                    format!(
+                        "read-only:   {}",
+                        if state.read_only { "yes" } else { "no" }
+                    ),
+                ]
+                .iter()
+                .map(|line| {
+                    ratatui::text::Line::from(ratatui::text::Span::styled(
+                        line.clone(),
+                        ratatui::style::Style::new().fg(theme.muted()),
+                    ))
+                })
+                .collect();
+                frame.render_widget(ratatui::widgets::Paragraph::new(lines), rects.results);
+            }
+
+            tree::render(
+                frame,
+                rects.tree,
+                &state.tree,
+                theme,
+                state.focus == Pane::Tree,
+            );
+        }
+        pgx_ui::pages::Page::History => {
+            let entries = state.history_filtered();
+            pgx_ui::pages::render_history_sidebar(
+                frame,
+                rects.tree,
+                &entries,
+                state.history_selected,
+                &state.history_query,
+                state.focus == Pane::Tree,
+                theme,
+            );
+            pgx_ui::pages::render_history_page(
+                frame,
+                rects.main,
+                &entries,
+                state.history_selected,
+                state.history_top,
+                theme,
+            );
+        }
+        pgx_ui::pages::Page::Connections => {
+            pgx_ui::pages::render_connections_sidebar(
+                frame,
+                rects.tree,
+                state.connected,
+                &state.connection_label,
+                state.focus == Pane::Tree,
+                theme,
+            );
+            pgx_ui::pages::render_connections(
+                frame,
+                rects.main,
+                state.connected,
+                &state.connection_label,
+                &state.txn,
+                state.read_only,
+                theme,
+            );
+        }
+        pgx_ui::pages::Page::Settings => {
+            pgx_ui::pages::render_settings_sidebar(
+                frame,
+                rects.tree,
+                state.settings_selected,
+                state.focus == Pane::Tree,
+                theme,
+            );
+            pgx_ui::pages::render_settings(
+                frame,
+                rects.main,
+                pgx_ui::pages::SettingsView {
+                    theme_name: &state.theme_name,
+                    tree_width: state.layout.tree_width,
+                    editor_height: state.layout.editor_height,
+                    read_only: state.read_only,
+                    confirm_dangerous: state.confirm_dangerous,
+                    selected: state.settings_selected,
+                },
+                state.focus != Pane::Tree,
+                theme,
+            );
+        }
+    }
 
     let mode = if state.mode == action::Mode::Command {
         state.mode.label()
     } else {
         state.editor.mode.label()
     };
+    let focus_label: String = match state.page {
+        pgx_ui::pages::Page::Sql => state.focus.label().to_owned(),
+        pgx_ui::pages::Page::History => {
+            if state.focus == Pane::Tree {
+                "sidebar".into()
+            } else {
+                "history".into()
+            }
+        }
+        pgx_ui::pages::Page::Connections => {
+            if state.focus == Pane::Tree {
+                "sidebar".into()
+            } else {
+                "connections".into()
+            }
+        }
+        pgx_ui::pages::Page::Settings => {
+            if state.focus == Pane::Tree {
+                "sidebar".into()
+            } else {
+                "settings".into()
+            }
+        }
+    };
+    let conn_short: String = state.connection_label.chars().take(36).collect();
     let details = [
         state.txn.as_str(),
-        state.connection_label.as_str(),
+        conn_short.as_str(),
         state.status_message.as_str(),
     ];
+    let right: String = match state.page {
+        pgx_ui::pages::Page::Sql => {
+            let head = state.editor.selection.head();
+            format!(
+                "Ln {}, Col {} · SQL",
+                state.editor.buffer.line_of(head) + 1,
+                state.editor.buffer.column(head) + 1
+            )
+        }
+        pgx_ui::pages::Page::History => "Enter opens in SQL".into(),
+        pgx_ui::pages::Page::Connections => ":connect <url>".into(),
+        pgx_ui::pages::Page::Settings => "theme · widths · safety".into(),
+    };
     status::render(
         frame,
         rects.status,
-        state.focus.label(),
+        &focus_label,
         mode,
         theme,
         &details,
+        &right,
     );
     command::render(
         frame,
@@ -791,7 +940,10 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         }
     }
 
-    if state.completion.open && !state.completion.candidates.is_empty() {
+    if state.page == pgx_ui::pages::Page::Sql
+        && state.completion.open
+        && !state.completion.candidates.is_empty()
+    {
         let height = state.completion.candidates.len().min(12).saturating_add(2) as u16;
         let height = height.min(rects.editor.height);
         let width = 40.min(rects.editor.width.saturating_sub(2));
@@ -804,7 +956,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         pgx_ui::completion::render(frame, popup, &state.completion, theme);
     }
 
-    if state.picker.open {
+    if state.page == pgx_ui::pages::Page::Sql && state.picker.open {
         let height = 12.min(rects.editor.height);
         let width = 60.min(rects.editor.width.saturating_sub(2));
         let popup = Rect {
@@ -816,7 +968,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         pgx_ui::picker::render(frame, popup, &state.picker, theme);
     }
 
-    if state.editor_searching {
+    if state.page == pgx_ui::pages::Page::Sql && state.editor_searching {
         let area = frame.area();
         let width = 60.min(area.width.saturating_sub(2));
         let popup = Rect {
@@ -829,36 +981,6 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
     }
 
     pgx_ui::context_menu::render(frame, frame.area(), &state.context, theme);
-
-    if state.tabs.len() > 1 {
-        let labels: Vec<String> = state
-            .tabs
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| {
-                if index == state.tabs.active {
-                    format!("[{}]", tab.name)
-                } else {
-                    tab.name.clone()
-                }
-            })
-            .collect();
-        frame.render_widget(
-            ratatui::widgets::Paragraph::new(ratatui::text::Line::from(
-                ratatui::text::Span::styled(
-                    labels.join(" "),
-                    ratatui::style::Style::new().fg(theme.accent()),
-                ),
-            )),
-            Rect {
-                x: rects.editor.x,
-                y: rects.editor.y,
-                width: rects.editor.width,
-                height: 1,
-            },
-        );
-    }
 
     pgx_ui::toast::render(frame, frame.area(), &state.toasts, theme);
 }

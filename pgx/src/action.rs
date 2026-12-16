@@ -19,6 +19,7 @@ use pgx_edit::{
 };
 use pgx_ui::completion::CompletionState;
 use pgx_ui::layout::{LayoutState, Pane};
+use pgx_ui::pages::{Page, PanelTab};
 use pgx_ui::picker::{PickerItem, PickerState};
 use pgx_ui::results::GridState;
 use pgx_ui::tabs::TabsState;
@@ -129,6 +130,20 @@ pub enum Action {
     TabCreate,
     TabSwitch(usize),
     TabClose,
+    PageSwitch(Page),
+    PanelSwitch(PanelTab),
+    HistoryMove(bool),
+    HistorySelect(usize),
+    HistoryOpen,
+    HistoryFilterStart,
+    HistoryFilterChar(char),
+    HistoryFilterBackspace,
+    HistoryFilterSubmit,
+    HistoryFilterCancel,
+    SettingsMove(bool),
+    SettingsSelect(usize),
+    SettingsToggle,
+    SettingsAdjust(i32),
     Redraw,
     Tick,
     ForcePanic,
@@ -191,6 +206,14 @@ pub struct AppState {
     pub last_click: Option<(std::time::Instant, u16, u16)>,
     pub snippets: Snippets,
     pub pager: pgx_ui::pager::PagerState,
+    pub page: Page,
+    pub panel_tab: PanelTab,
+    pub confirm_dangerous: bool,
+    pub history_selected: usize,
+    pub history_top: usize,
+    pub history_query: String,
+    pub history_filtering: bool,
+    pub settings_selected: usize,
     pub dirty: bool,
     pub quit: bool,
 }
@@ -265,6 +288,14 @@ impl Default for AppState {
             context: pgx_ui::context_menu::ContextMenu::default(),
             last_click: None,
             pager: pgx_ui::pager::PagerState::default(),
+            page: Page::Sql,
+            panel_tab: PanelTab::Results,
+            confirm_dangerous: true,
+            history_selected: 0,
+            history_top: 0,
+            history_query: String::new(),
+            history_filtering: false,
+            settings_selected: 0,
             dirty: true,
             quit: false,
         }
@@ -838,6 +869,10 @@ impl AppState {
                 }
                 self.picker.close();
                 self.picker_mode = PickerMode::None;
+                if self.page != Page::Sql {
+                    self.page = Page::Sql;
+                    self.focus = Pane::Editor;
+                }
                 self.dirty = true;
             }
             Action::PickerCancel => {
@@ -864,6 +899,127 @@ impl AppState {
                 self.tabs.close_active();
                 self.load_active_tab();
                 self.status_message = "tab closed".into();
+                self.dirty = true;
+            }
+            Action::PageSwitch(page) => {
+                self.page = page;
+                self.pane_prefix = false;
+                self.completion.close();
+                self.picker.close();
+                self.picker_mode = PickerMode::None;
+                if page == Page::History {
+                    self.clamp_history();
+                }
+                self.dirty = true;
+            }
+            Action::PanelSwitch(tab) => {
+                self.panel_tab = tab;
+                self.dirty = true;
+            }
+            Action::HistoryMove(down) => {
+                self.clamp_history();
+                let len = self.history_filtered().len();
+                if len > 0 {
+                    self.history_selected = if down {
+                        (self.history_selected + 1).min(len - 1)
+                    } else {
+                        self.history_selected.saturating_sub(1)
+                    };
+                }
+                self.clamp_history();
+                self.dirty = true;
+            }
+            Action::HistorySelect(index) => {
+                self.history_selected = index;
+                self.clamp_history();
+                self.dirty = true;
+            }
+            Action::HistoryOpen => {
+                self.clamp_history();
+                let sql = self
+                    .history_filtered()
+                    .get(self.history_selected)
+                    .map(|entry| entry.sql.clone());
+                if let Some(sql) = sql {
+                    self.history_filtering = false;
+                    self.insert_text(&sql);
+                    self.page = Page::Sql;
+                    self.focus = Pane::Editor;
+                    self.status_message = "opened in editor".into();
+                }
+                self.dirty = true;
+            }
+            Action::HistoryFilterStart => {
+                self.history_filtering = true;
+                self.history_query.clear();
+                self.history_selected = 0;
+                self.history_top = 0;
+                self.dirty = true;
+            }
+            Action::HistoryFilterChar(ch) => {
+                if self.history_filtering {
+                    self.history_query.push(ch);
+                    self.history_selected = 0;
+                    self.history_top = 0;
+                    self.dirty = true;
+                }
+            }
+            Action::HistoryFilterBackspace => {
+                if self.history_filtering {
+                    self.history_query.pop();
+                    self.history_selected = 0;
+                    self.history_top = 0;
+                    self.dirty = true;
+                }
+            }
+            Action::HistoryFilterSubmit => {
+                self.history_filtering = false;
+                self.dirty = true;
+            }
+            Action::HistoryFilterCancel => {
+                self.history_filtering = false;
+                self.history_query.clear();
+                self.history_selected = 0;
+                self.history_top = 0;
+                self.dirty = true;
+            }
+            Action::SettingsMove(down) => {
+                let count = pgx_ui::pages::SETTING_COUNT;
+                self.settings_selected = if down {
+                    (self.settings_selected + 1).min(count - 1)
+                } else {
+                    self.settings_selected.saturating_sub(1)
+                };
+                self.dirty = true;
+            }
+            Action::SettingsSelect(index) => {
+                self.settings_selected = index.min(pgx_ui::pages::SETTING_COUNT - 1);
+                self.dirty = true;
+            }
+            Action::SettingsToggle => {
+                self.toggle_settings_row();
+                self.dirty = true;
+            }
+            Action::SettingsAdjust(delta) => {
+                match self.settings_selected {
+                    1 => {
+                        self.layout.tree_width =
+                            (self.layout.tree_width + delta as f32 * 0.02).clamp(0.12, 0.45);
+                        self.status_message = format!(
+                            "sidebar width: {}%",
+                            (self.layout.tree_width * 100.0) as u16
+                        );
+                    }
+                    2 => {
+                        self.layout.editor_height =
+                            (self.layout.editor_height + delta as f32 * 0.05).clamp(0.20, 0.70);
+                        self.status_message = format!(
+                            "editor height: {}%",
+                            (self.layout.editor_height * 100.0) as u16
+                        );
+                    }
+                    _ => self.toggle_settings_row(),
+                }
                 self.dirty = true;
             }
             Action::SpacePrefix => {
@@ -965,6 +1121,73 @@ impl AppState {
 
     fn first_set(&self) -> Option<&ResultSet> {
         self.results.first()
+    }
+
+    /// History entries for the History page: newest first, filtered by
+    /// `history_query` (case-insensitive substring over SQL + connection).
+    pub fn history_filtered(&self) -> Vec<&HistoryEntry> {
+        if self.history_query.is_empty() {
+            return self.history.entries().iter().rev().collect();
+        }
+        let needle = self.history_query.to_lowercase();
+        self.history
+            .entries()
+            .iter()
+            .rev()
+            .filter(|entry| {
+                entry.sql.to_lowercase().contains(&needle)
+                    || entry.connection.to_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    fn clamp_history(&mut self) {
+        let len = self.history_filtered().len();
+        if len == 0 {
+            self.history_selected = 0;
+            self.history_top = 0;
+            return;
+        }
+        self.history_selected = self.history_selected.min(len - 1);
+        let visible = 20usize;
+        if self.history_selected < self.history_top {
+            self.history_top = self.history_selected;
+        }
+        if self.history_selected >= self.history_top + visible {
+            self.history_top = self.history_selected - visible + 1;
+        }
+        self.history_top = self.history_top.min(len.saturating_sub(visible));
+    }
+
+    /// Enter/h/l on a settings row: cycle theme or flip a boolean.
+    fn toggle_settings_row(&mut self) {
+        match self.settings_selected {
+            0 => {
+                let name = if self.theme_name == "petrol" {
+                    "default"
+                } else {
+                    "petrol"
+                };
+                self.theme = pgx_ui::theme::Theme::builtin(name);
+                self.theme_name = name.into();
+                self.status_message = format!("theme: {name}");
+            }
+            3 => {
+                self.read_only = !self.read_only;
+                self.status_message =
+                    format!("read-only: {}", if self.read_only { "on" } else { "off" });
+            }
+            4 => {
+                self.confirm_dangerous = !self.confirm_dangerous;
+                self.status_message = format!(
+                    "confirm dangerous: {}",
+                    if self.confirm_dangerous { "on" } else { "off" }
+                );
+            }
+            _ => {
+                self.status_message = "h/l to adjust".into();
+            }
+        }
     }
 
     /// Plain-text rendering of the current results for the pager.
@@ -1160,7 +1383,10 @@ impl AppState {
             self.dirty = true;
             return;
         }
-        if !self.read_only && crate::guard::classify(&request.sql).is_some() {
+        if !self.read_only
+            && self.confirm_dangerous
+            && crate::guard::classify(&request.sql).is_some()
+        {
             self.pending_confirm = Some(request);
             self.status_message = "dangerous statement — run again to confirm".into();
             self.dirty = true;
@@ -1260,6 +1486,14 @@ impl AppState {
                         self.pager.wrap = matches!(value, "on" | "true" | "1");
                         self.status_message = format!("wrap: {value}");
                     }
+                    ("confirm-dangerous" | "confirm_dangerous", "on" | "true" | "1") => {
+                        self.confirm_dangerous = true;
+                        self.status_message = "confirm dangerous: on".into();
+                    }
+                    ("confirm-dangerous" | "confirm_dangerous", "off" | "false" | "0") => {
+                        self.confirm_dangerous = false;
+                        self.status_message = "confirm dangerous: off".into();
+                    }
                     ("", _) => self.status_message = "usage: :set <key> <value>".into(),
                     (key, "") => self.status_message = format!("usage: :set {key} <value>"),
                     (key, value) => {
@@ -1268,6 +1502,11 @@ impl AppState {
                 }
             }
             "help" => self.help_open = true,
+            "history" => self.reduce(Action::PickerOpenHistory),
+            "sql" | "editor" => self.reduce(Action::PageSwitch(Page::Sql)),
+            "connections" | "conn" => self.reduce(Action::PageSwitch(Page::Connections)),
+            "settings" => self.reduce(Action::PageSwitch(Page::Settings)),
+            "conninfo" => self.reduce(Action::ConnInfo),
             other => self.status_message = format!("unknown command: {other}"),
         }
     }
@@ -1608,6 +1847,7 @@ mod tests {
     use super::{Action, AppState, Mode};
     use pgx_db::exec::DbEvent;
     use pgx_ui::layout::Pane;
+    use pgx_ui::pages::Page;
 
     #[test]
     fn focus_switches_and_clears_prefix() {
@@ -1616,6 +1856,45 @@ mod tests {
         state.reduce(Action::Focus(Pane::Tree));
         assert_eq!(state.focus, Pane::Tree);
         assert!(!state.pane_prefix);
+    }
+
+    #[test]
+    fn page_switches_and_history_open_inserts_sql() {
+        use pgx_db::history::HistoryEntry;
+        let mut state = AppState::default();
+        state.reduce(Action::PageSwitch(Page::History));
+        assert_eq!(state.page, Page::History);
+        state.history.record(HistoryEntry {
+            sql: "select 42".into(),
+            connection: "dev".into(),
+            at: 1_700_000_000,
+            duration_ms: 3,
+            success: true,
+        });
+        state.reduce(Action::HistoryOpen);
+        assert_eq!(state.page, Page::Sql);
+        assert_eq!(state.focus, Pane::Editor);
+        assert!(state.editor.buffer.text().contains("select 42"));
+    }
+
+    #[test]
+    fn settings_toggle_and_adjust() {
+        let mut state = AppState {
+            settings_selected: 4,
+            ..AppState::default()
+        };
+        state.reduce(Action::SettingsToggle);
+        assert!(!state.confirm_dangerous);
+        // Row 1: sidebar width adjusts and clamps.
+        state.settings_selected = 1;
+        state.reduce(Action::SettingsAdjust(1));
+        assert!(state.layout.tree_width > 0.20);
+        state.reduce(Action::SettingsAdjust(100));
+        assert_eq!(state.layout.tree_width, 0.45);
+        // Row 3: read-only flips.
+        state.settings_selected = 3;
+        state.reduce(Action::SettingsToggle);
+        assert!(state.read_only);
     }
 
     #[test]

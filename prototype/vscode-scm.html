@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pgx — VS Code SCM layout previews</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  body{margin:0;background:#0E1419;color:#DDE7EB;font-family:"IBM Plex Mono",ui-monospace,monospace;font-size:13px;line-height:1.5}
+  [hidden]{display:none!important}
+  .page{max-width:1280px;margin:0 auto;padding:20px 18px 40px}
+  h1{font-size:16px;margin:0 0 4px} .sub{color:#8AA0AB;font-size:12px;margin:0 0 14px}
+  .switch{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+  .switch button,.chipbtn{background:#16212A;color:#DDE7EB;border:1px solid #2B3E49;padding:6px 12px;font:inherit;font-size:12px;cursor:pointer}
+  .switch button[aria-pressed="true"]{border-color:#E9B44C;color:#E9B44C}
+  .switch button:focus-visible,.chipbtn:focus-visible{outline:1px solid #5B9BD5;outline-offset:2px}
+  .frame{border:1px solid #2B3E49;box-shadow:0 18px 50px #0009}
+  .caption{margin-top:12px;background:#101A20;border:1px solid #253742;padding:10px 14px;font-size:12px;color:#B9CBD3}
+  .caption b{color:#E9B44C;font-weight:600} .caption li{margin:2px 0}
+  kbd{color:#5B9BD5;font:inherit}
+
+  /* ---- VS Code chrome (shared) ---- */
+  .vs{--bg:#1E1E1E;--side:#252526;--side2:#2D2D30;--rail:#333333;--line:#3C3C3C;--line2:#454545;
+      --fg:#D4D4D4;--mut:#8B8B8B;--blue:#007ACC;--kw:#569CD6;--amber:#E9B44C;--grn:#73C991;--red:#F48771;--org:#E8A33D;--vio:#C586C0;
+      background:var(--bg);color:var(--fg);display:flex;flex-direction:column;height:640px;font-size:12px;position:relative}
+  .vs button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+  .titlebar{display:none;align-items:center;gap:10px;background:var(--side2);border-bottom:1px solid var(--line);padding:5px 12px;font-size:11px;color:var(--mut)}
+  .titlebar .cmdcenter{flex:0 1 420px;margin:0 auto;background:var(--bg);border:1px solid var(--line2);padding:2px 10px;text-align:center;color:var(--mut)}
+  .work{flex:1;display:grid;grid-template-columns:48px 264px 1fr;min-height:0}
+  /* activity rail */
+  .rail{background:var(--rail);display:flex;flex-direction:column;align-items:stretch;padding-top:6px}
+  .rail button{position:relative;padding:11px 0 9px;color:#858585;font-size:17px;line-height:1;text-align:center}
+  .rail button .lbl{display:block;font-size:8.5px;margin-top:3px;letter-spacing:.02em}
+  .rail button.on{color:#fff}
+  .rail button.on::before{content:"";position:absolute;left:0;top:6px;bottom:6px;width:2px;background:#fff}
+  .rail .sp{flex:1}
+  .badge{position:absolute;top:4px;right:6px;background:var(--blue);color:#fff;font-size:9px;border-radius:8px;padding:0 5px;line-height:1.5}
+  /* sidebar */
+  .side{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+  .side-head{display:flex;align-items:center;gap:8px;padding:9px 12px 6px;color:var(--mut);font-size:11px}
+  .side-head .t{color:var(--fg);flex:1}
+  .side-head button{color:var(--mut);padding:1px 5px} .side-head button:hover{color:#fff;background:var(--side2)}
+  .side input{margin:2px 10px 8px;background:var(--bg);border:1px solid var(--line2);color:var(--fg);font:inherit;font-size:12px;padding:5px 8px;outline:none}
+  .side input:focus{border-color:var(--blue)}
+  .sect{padding:2px 12px;color:var(--fg)} .sect .h{display:flex;align-items:center;gap:6px;padding:3px 0;font-size:11px}
+  .sect .h .n{margin-left:auto;color:var(--mut);font-size:10px}
+  .row{display:flex;align-items:center;gap:7px;padding:2.5px 6px 2.5px 22px;white-space:nowrap;color:var(--fg)}
+  .row:hover{background:var(--side2)} .row.sel{background:#04395E;color:#fff}
+  .row .cnt{margin-left:auto;color:var(--mut);font-size:10.5px}
+  .row .kind{margin-left:auto;font-size:10px;font-weight:600}
+  .k-T{color:var(--kw)} .k-V{color:#4EC9B0} .k-F{color:var(--vio)} .k-M{color:var(--org)}
+  .conn{margin:0 10px 8px;padding:7px 9px;border:1px solid var(--line);background:var(--side2);font-size:11px}
+  .conn .dot{color:var(--grn)} .conn .url{color:var(--mut)}
+  .scm-box{margin:2px 10px;background:var(--bg);border:1px solid var(--line2);padding:7px 9px;color:var(--mut);min-height:52px}
+  .runbtn{margin:8px 10px 10px;background:var(--blue);color:#fff;padding:5px 0;text-align:center;font-size:12px}
+  .runbtn:hover{background:#0098FF}
+  .side-scroll{flex:1;overflow:auto}
+  /* main column */
+  .main{display:flex;flex-direction:column;min-width:0;min-height:0}
+  .etabs{display:flex;align-items:stretch;background:var(--side);border-bottom:1px solid var(--line);min-height:35px}
+  .etab{display:flex;align-items:center;gap:8px;padding:0 14px;color:var(--mut);border-right:1px solid var(--line);font-size:12px}
+  .etab.on{background:var(--bg);color:var(--fg);box-shadow:inset 0 1px 0 var(--blue)}
+  .etab .unsaved{color:var(--fg);font-size:9px}
+  .etabs .sp{flex:1}
+  .etabs .runhint{align-self:center;color:var(--mut);font-size:11px;padding-right:12px}
+  .crumbs{display:flex;gap:6px;align-items:center;padding:4px 14px;color:var(--mut);font-size:11px;border-bottom:1px solid #252526}
+  .crumbs b{color:var(--fg);font-weight:400}
+  .editor{flex:1;display:flex;min-height:0;background:var(--bg)}
+  .code{flex:1;overflow:hidden;padding:10px 0}
+  .cl{display:flex;white-space:pre;padding-right:14px}
+  .cl .no{flex:0 0 46px;padding-right:16px;text-align:right;color:#858585;user-select:none}
+  .cl.act{background:#2A2D2E}
+  .kw{color:var(--kw)} .str{color:#CE9178} .fn{color:#DCDCAA} .cm{color:#6A9955;font-style:italic} .num{color:#B5CEA8}
+  .cur{display:inline-block;width:.6em;height:1.05em;background:var(--amber);vertical-align:-.15em}
+  .minimap{flex:0 0 56px;border-left:1px solid #252526;padding:10px 8px;overflow:hidden}
+  .minimap i{display:block;height:4px;background:#3C3C3C;margin-bottom:5px}
+  /* bottom panel */
+  .panel{flex:0 0 196px;border-top:1px solid var(--line);display:flex;flex-direction:column;background:var(--bg)}
+  .ptabs{display:flex;align-items:center;gap:2px;padding:4px 10px 0;font-size:11px}
+  .ptab{padding:4px 8px;color:var(--mut);border-bottom:1px solid transparent}
+  .ptab.on{color:var(--fg);border-bottom-color:var(--blue)}
+  .ptab .n{background:var(--side2);border-radius:8px;padding:0 6px;font-size:10px;margin-left:5px}
+  .ptabs .sp{flex:1} .ptabs button{color:var(--mut);padding:2px 6px}
+  .pbody{flex:1;overflow:hidden;padding:6px 0}
+  table.grid{width:100%;border-collapse:collapse;font-size:12px}
+  table.grid th{text-align:left;color:var(--mut);font-weight:400;padding:3px 14px;border-bottom:1px solid var(--line)}
+  table.grid td{padding:3px 14px;white-space:nowrap}
+  table.grid td.r,table.grid th.r{text-align:right}
+  .cell-on{box-shadow:inset 0 0 0 1px var(--amber);background:#2A2D2E}
+  .null{color:var(--vio);font-style:italic}
+  .log{padding:2px 14px;color:var(--mut);white-space:pre}
+  .log b{color:var(--grn);font-weight:400} .log .e{color:var(--red)}
+  /* status bar */
+  .status{background:var(--blue);color:#fff;display:flex;align-items:center;gap:4px;font-size:11.5px;padding:2px 8px}
+  .status .it{padding:1px 7px} .status .it:hover{background:#ffffff26}
+  .status .mode{background:var(--amber);color:#1E1E1E;font-weight:600}
+  .status .sp{flex:1}
+  /* overlays */
+  .palette{position:absolute;top:10px;left:50%;transform:translateX(-50%);width:min(560px,80%);background:#252526;border:1px solid var(--line2);box-shadow:0 10px 30px #000c;z-index:6}
+  .palette .in{padding:8px 12px;border-bottom:1px solid var(--line);color:var(--fg)}
+  .palette .opt{padding:5px 12px;color:var(--mut);display:flex;gap:12px} .palette .opt.on{background:#04395E;color:#fff}
+  .palette .opt kbd{margin-left:auto;color:inherit;opacity:.7}
+  .which{position:absolute;right:14px;bottom:38px;z-index:6;background:#252526;border:1px solid var(--amber);box-shadow:0 10px 30px #000c;padding:10px 14px;min-width:300px}
+  .which .t{color:var(--amber);font-size:11px;margin-bottom:6px}
+  .which .g{display:grid;grid-template-columns:1fr 1fr;gap:3px 20px;font-size:12px}
+  .which kbd{display:inline-block;min-width:20px;color:var(--kw)}
+  .which span{color:var(--mut)}
+  .paneflash{box-shadow:inset 0 0 0 1px var(--amber)}
+
+  /* ---- Variant B: literal SCM ---- */
+  [data-variant="B"] .work{grid-template-columns:48px 284px 1fr}
+  [data-variant="B"] .onlyA,[data-variant="B"] .onlyC{display:none}
+  /* ---- Variant C: editor-first ---- */
+  [data-variant="C"] .work{grid-template-columns:224px 1fr}
+  [data-variant="C"] .rail,[data-variant="C"] .onlyA,[data-variant="C"] .onlyB,[data-variant="C"] .minimap{display:none}
+  [data-variant="C"] .titlebar{display:flex}
+  [data-variant="C"] .side-head{padding:5px 10px}
+  [data-variant="C"] .panel{flex-basis:158px}
+  [data-variant="A"] .onlyB,[data-variant="A"] .onlyC{display:none}
+  @media (prefers-reduced-motion:reduce){.cur{animation:none}}
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>pgx — VS Code / SCM layout previews</h1>
+  <p class="sub">Static mock — no connection. Click the rail icons, sidebar rows, editor tabs, panel tabs. Press <kbd>space</kbd> (which-key), <kbd>:</kbd> (command palette), <kbd>Ctrl-w</kbd> then <kbd>h/j/k/l</kbd> (pane flash) inside the frame. Amber = Helix cursor/mode, unchanged in every variant.</p>
+
+  <div class="switch" role="group" aria-label="variant">
+    <button type="button" data-set="A" aria-pressed="true">A — VS Code chrome, same panes</button>
+    <button type="button" data-set="B" aria-pressed="false">B — Literal SCM sidebar</button>
+    <button type="button" data-set="C" aria-pressed="false">C — Editor-first, no rail</button>
+    <button type="button" id="paletteBtn" class="chipbtn">toggle <kbd>:</kbd> palette</button>
+    <button type="button" id="whichBtn" class="chipbtn">toggle <kbd>space</kbd> menu</button>
+  </div>
+
+  <div class="frame">
+  <div class="vs" id="vs" data-variant="A" tabindex="0" aria-label="pgx VS Code layout mock">
+
+    <div class="titlebar onlyC">
+      <span>pgx</span><span>File&nbsp; Edit&nbsp; View…</span>
+      <span class="cmdcenter">dev @ localhost:5432 — search or <kbd>:</kbd> command</span>
+      <span>— ▢ ✕</span>
+    </div>
+
+    <div class="work">
+      <!-- activity rail -->
+      <nav class="rail" aria-label="activity">
+        <button type="button" class="on" data-side="schema" title="Schema (space t)">▦<span class="lbl">schema</span></button>
+        <button type="button" data-side="history" title="History (space h)">↺<span class="lbl">history</span><span class="badge">3</span></button>
+        <button type="button" data-side="conn" title="Connections (space c)">⌘<span class="lbl">conn</span></button>
+        <button type="button" data-side="snip" title="Snippets (space s)">{ }<span class="lbl">snip</span></button>
+        <span class="sp"></span>
+        <button type="button" data-side="help" title="Help (space ?)">?<span class="lbl">help</span></button>
+      </nav>
+
+      <!-- ============ SIDEBAR ============ -->
+      <aside class="side" id="side" aria-label="primary side bar">
+        <!-- A-only chrome -->
+        <div class="onlyA">
+          <div class="side-head"><span class="t" id="sideTitle">SCHEMA</span><button type="button" title="refresh (r)">⟳</button><button type="button" title="more">⋯</button></div>
+          <div class="conn"><span class="dot">●</span> dev <span class="url">postgres://…@localhost:5432/dev</span></div>
+          <input id="filter" placeholder="Filter…  ( / )" aria-label="filter sidebar">
+        </div>
+        <!-- B-only SCM box -->
+        <div class="onlyB">
+          <div class="side-head"><span class="t">QUERY</span><button type="button">⟳</button><button type="button">⋯</button></div>
+          <div class="scm-box">Statement to run…<br><span style="color:#6A9955">-- like SCM “message” box</span></div>
+          <div class="runbtn">▶ Run&nbsp; <span style="opacity:.75">Alt-Enter</span></div>
+        </div>
+        <!-- C-only slim head -->
+        <div class="onlyC">
+          <div class="side-head"><span class="t">SCHEMA</span><button type="button">⟳</button></div>
+        </div>
+
+        <div class="side-scroll">
+          <!-- schema view (A + C) -->
+          <div class="onlyA onlyC" data-view="schema">
+            <div class="sect"><div class="h">▾ PUBLIC<span class="n">42</span></div>
+              <div class="row">▾ tables<span class="cnt">42</span></div>
+              <div class="row sel">customers<span class="cnt">1.2m</span></div>
+              <div class="row">orders<span class="cnt">8.4m</span></div>
+              <div class="row">line_items<span class="cnt">31m</span></div>
+              <div class="row">events<span class="cnt">62m</span></div>
+              <div class="row">▸ views<span class="cnt">6</span></div>
+              <div class="row">▸ functions<span class="cnt">18</span></div>
+            </div>
+            <div class="sect"><div class="h">▸ AUTH<span class="n">3</span></div>
+              <div class="row">▸ sequences<span class="cnt">4</span></div>
+            </div>
+          </div>
+          <!-- B literal SCM groups -->
+          <div class="onlyB">
+            <div class="sect"><div class="h">▾ MODIFIED BUFFER<span class="n">1</span></div>
+              <div class="row sel">query.sql<span class="kind k-M">M</span></div></div>
+            <div class="sect"><div class="h">▾ SCHEMAS — CHANGES<span class="n">42</span></div>
+              <div class="row">customers<span class="kind k-T">T</span></div>
+              <div class="row sel">orders<span class="kind k-T">T</span></div>
+              <div class="row">v_active_users<span class="kind k-V">V</span></div>
+              <div class="row">fn_order_total()<span class="kind k-F">F</span></div>
+              <div class="row">events<span class="kind k-T">T</span></div></div>
+            <div class="sect"><div class="h">▾ HISTORY<span class="n">3</span></div>
+              <div class="row">select … where …<span class="kind" style="color:var(--grn)">✓</span></div>
+              <div class="row">update …<span class="kind" style="color:var(--red)">✗</span></div></div>
+          </div>
+          <!-- A alternate rail views -->
+          <div class="onlyA" data-view="history" hidden>
+            <div class="sect"><div class="h">▾ RECENT<span class="n">128</span></div>
+              <div class="row sel">select c.id, count(…)<span class="cnt">18ms</span></div>
+              <div class="row">\d customers<span class="cnt">4ms</span></div>
+              <div class="row">update orders set…<span class="cnt">✗</span></div>
+              <div class="row">explain select…<span class="cnt">41ms</span></div></div>
+          </div>
+          <div class="onlyA" data-view="conn" hidden>
+            <div class="sect"><div class="h">▾ CONNECTIONS<span class="n">2</span></div>
+              <div class="row sel"><span style="color:var(--grn)">●</span> dev<span class="cnt">localhost</span></div>
+              <div class="row"><span style="color:var(--mut)">○</span> prod-ro<span class="cnt">db.internal</span></div></div>
+          </div>
+          <div class="onlyA" data-view="snip" hidden>
+            <div class="sect"><div class="h">▾ SNIPPETS<span class="n">5</span></div>
+              <div class="row sel">top customers</div><div class="row">slow queries</div><div class="row">table sizes</div></div>
+          </div>
+          <div class="onlyA" data-view="help" hidden>
+            <div class="sect"><div class="h">KEYS</div>
+              <div class="row">space … which-key</div><div class="row">Ctrl-w h/j/k/l panes</div><div class="row">: … commands</div></div>
+          </div>
+        </div>
+        <div class="onlyA onlyB" style="padding:7px 12px;border-top:1px solid var(--line);color:var(--mut);font-size:11px">⤓ export&nbsp;&nbsp;·&nbsp;&nbsp;space e</div>
+      </aside>
+
+      <!-- ============ MAIN ============ -->
+      <section class="main">
+        <div class="etabs" role="tablist" aria-label="editor tabs">
+          <button type="button" class="etab on" data-etab>▣ query.sql <span class="unsaved">●</span></button>
+          <button type="button" class="etab" data-etab>scratch.sql</button>
+          <button type="button" class="etab" data-etab>+</button>
+          <span class="sp"></span>
+          <span class="runhint">▶ Alt-Enter run · space r</span>
+        </div>
+        <div class="crumbs">dev <span>›</span> public <span>›</span> <b>customers</b> <span style="margin-left:auto">Helix: normal</span></div>
+        <div class="editor" data-pane="editor">
+          <div class="code">
+            <div class="cl"><span class="no">1</span><code><span class="cm">-- last 30 days of paying customers</span></code></div>
+            <div class="cl act"><span class="no">2</span><code><span class="kw">select</span> c.id, c.email,</code></div>
+            <div class="cl act"><span class="no">3</span><code>  <span class="fn">count</span>(o.id) <span class="kw">as</span> orders, <span class="fn">sum</span>(o.total_cents)/<span class="num">100.0</span> <span class="kw">as</span> spend</code></div>
+            <div class="cl act"><span class="no">4</span><code><span class="kw">from</span> customers c <span class="kw">join</span> orders o <span class="kw">on</span> o.customer_id = c.id</code></div>
+            <div class="cl act"><span class="no">5</span><code><span class="kw">where</span> o.created_at &gt; <span class="fn">now</span>() - <span class="kw">interval</span> <span class="str">'30 days'</span></code></div>
+            <div class="cl act"><span class="no">6</span><code><span class="kw">group by</span> c.id, c.email <span class="kw">order by</span> spend <span class="kw">desc</span><span class="cur"></span></code></div>
+            <div class="cl"><span class="no">7</span><code><span class="kw">limit</span> <span class="num">25</span>;</code></div>
+          </div>
+          <div class="minimap" aria-hidden="true"><i style="width:80%"></i><i style="width:55%"></i><i style="width:70%"></i><i style="width:40%"></i><i style="width:65%"></i><i style="width:30%"></i></div>
+        </div>
+
+        <div class="panel" data-pane="results">
+          <div class="ptabs" role="tablist" aria-label="panel">
+            <button type="button" class="ptab on" data-ptab="results">RESULTS<span class="n">3</span></button>
+            <button type="button" class="ptab" data-ptab="output">OUTPUT</button>
+            <button type="button" class="ptab" data-ptab="problems">PROBLEMS<span class="n">0</span></button>
+            <button type="button" class="ptab" data-ptab="plan">PLAN</button>
+            <span class="sp"></span><span style="color:var(--mut)" id="pmeta">50,000 rows · 18 ms</span>
+            <button type="button" title="export (space e)">⤓</button><button type="button" title="close panel">✕</button>
+          </div>
+          <div class="pbody" data-pview="results">
+            <table class="grid"><thead><tr><th>id</th><th>email</th><th class="r">orders</th><th class="r">spend</th></tr></thead>
+            <tbody>
+              <tr><td>1042</td><td>ada@northwind.dev</td><td class="r">37</td><td class="r cell-on">1,284.50</td></tr>
+              <tr><td>1187</td><td>grace@northwind.dev</td><td class="r">29</td><td class="r">998.00</td></tr>
+              <tr><td>1204</td><td>linus@northwind.dev</td><td class="r">22</td><td class="r null">null</td></tr>
+            </tbody></table>
+          </div>
+          <div class="pbody" data-pview="output" hidden>
+            <div class="log"><b>SELECT 3</b>  18 ms  ·  50,000 rows (truncated)
+[conn] dev @ localhost:5432  idle
+[hint] space e to export full result via COPY</div>
+          </div>
+          <div class="pbody" data-pview="problems" hidden><div class="log">no problems — last statement ok</div></div>
+          <div class="pbody" data-pview="plan" hidden>
+            <div class="log">Limit  cost=1842.30..1842.55 rows=25  41.4 ms
+ └ Sort 41.2 ms
+   └ HashAggregate 40.2 ms
+     └ Hash Join <span style="color:var(--amber)">26.4 ms ← slowest</span></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <footer class="status">
+      <span class="it">⌘ dev*</span><span class="it">⊘ 0 ⚠ 0</span><span class="it" id="txn">idle</span>
+      <span class="it mode" id="modeChip">NORMAL</span><span class="it" id="focusChip">editor</span>
+      <span class="sp"></span>
+      <span class="it">Ln 6, Col 42</span><span class="it">Spaces: 2</span><span class="it">UTF-8</span><span class="it">SQL</span><span class="it">pgx</span>
+    </footer>
+
+    <div class="palette" id="palette" hidden role="dialog" aria-label="command palette">
+      <div class="in">:<span id="palText"></span><span style="color:var(--amber)">▏</span></div>
+      <div class="opt on">run<span>run selection / statement</span><kbd>Alt-Enter</kbd></div>
+      <div class="opt">export csv …<kbd>space e</kbd></div>
+      <div class="opt">connect …<kbd>space c</kbd></div>
+    </div>
+    <div class="which" id="which" hidden role="dialog" aria-label="space menu">
+      <div class="t">space</div>
+      <div class="g">
+        <div><kbd>t</kbd><span>tables</span></div><div><kbd>h</kbd><span>history</span></div>
+        <div><kbd>e</kbd><span>export</span></div><div><kbd>c</kbd><span>connections</span></div>
+        <div><kbd>s</kbd><span>snippets</span></div><div><kbd>r</kbd><span>run</span></div>
+        <div><kbd>x</kbd><span>expanded</span></div><div><kbd>?</kbd><span>help</span></div>
+      </div>
+    </div>
+  </div>
+  </div>
+
+  <div class="caption" id="capA">
+    <b>A — VS Code chrome, same panes.</b> Rail switches sidebar views (schema/history/connections/snippets — all already exist as pickers/panes, no invented views). Sidebar gets SCM-style header + connection row + filter box + collapsible sections. Editor gets real tab bar + breadcrumb; results become a bottom <b>panel</b> with tabs (Results/Output/Problems/Plan); status bar is full-width VS Code blue, Helix mode as amber chip. <kbd>:</kbd> becomes top-center palette. Cost: tallest build, ~150–250 lines reworked in <code>layout.rs</code> + <code>main.rs draw()</code> + new <code>rail</code>/<code>panel</code> widgets; sidebar/pane state model unchanged.
+  </div>
+  <div class="caption" id="capB" hidden>
+    <b>B — Literal SCM sidebar.</b> Sidebar is a near-copy of VS Code Source Control: “message” box becomes quick-statement box + Run button; schema rows grouped like CHANGES with kind letters (T/V/F) where SCM puts M/A/D; buffer shown as modified file. Cost/risk: semantics are forced — a table is not a change, “run box” duplicates <kbd>Alt-Enter</kbd>, history grouping fights existing picker. Most recognisable as SCM, least honest as a DB tool.
+  </div>
+  <div class="caption" id="capC" hidden>
+    <b>C — Editor-first, no rail.</b> Title/command-center bar on top, slim flat sidebar (current tree, less chrome), editor maximal, smaller bottom panel, blue status bar. <kbd>Ctrl-w</kbd> + sidebar toggle (<kbd>space t</kbd>) reclaim space. Cost: smallest — mostly <code>layout.rs</code> rects + status/tab rendering, no new view-switching state. Least “SCM”, closest to daily-driver VS Code.
+  </div>
+  <p class="sub" style="margin-top:10px">All variants: Helix keys untouched — <kbd>h j k l w b e</kbd>, <kbd>i a d c y p u</kbd>, <kbd>space</kbd> menu, <kbd>Ctrl-w h/j/k/l</kbd> pane focus (rail adds mouse path only), <kbd>Alt-Enter</kbd>/<kbd>space r</kbd> run, <kbd>:</kbd> commands, <kbd>/</kbd> search/filter. Tell me A / B / C (or mix) and I’ll build that one in Rust.</p>
+</div>
+<script>
+(function(){
+  var vs=document.getElementById('vs');
+  var caps={A:'capA',B:'capB',C:'capC'};
+  document.querySelectorAll('[data-set]').forEach(function(b){
+    b.addEventListener('click',function(){
+      document.querySelectorAll('[data-set]').forEach(function(x){x.setAttribute('aria-pressed','false')});
+      b.setAttribute('aria-pressed','true');
+      vs.dataset.variant=b.dataset.set;
+      Object.keys(caps).forEach(function(k){document.getElementById(caps[k]).hidden=k!==b.dataset.set});
+    });
+  });
+  var titles={schema:'SCHEMA',history:'HISTORY',conn:'CONNECTIONS',snip:'SNIPPETS',help:'HELP'};
+  document.querySelectorAll('.rail button').forEach(function(b){
+    b.addEventListener('click',function(){
+      document.querySelectorAll('.rail button').forEach(function(x){x.classList.remove('on')});
+      b.classList.add('on');
+      document.getElementById('sideTitle').textContent=titles[b.dataset.side]||'SCHEMA';
+      document.querySelectorAll('[data-view]').forEach(function(v){v.hidden=v.dataset.view!==b.dataset.side});
+      vs.dataset.variant='A';
+      document.querySelectorAll('[data-set]').forEach(function(x){x.setAttribute('aria-pressed',String(x.dataset.set==='A'))});
+      Object.keys(caps).forEach(function(k){document.getElementById(caps[k]).hidden=k!=='A'});
+      document.getElementById('focusChip').textContent='sidebar';
+    });
+  });
+  document.querySelectorAll('[data-ptab]').forEach(function(b){
+    b.addEventListener('click',function(){
+      document.querySelectorAll('[data-ptab]').forEach(function(x){x.classList.remove('on')});
+      b.classList.add('on');
+      document.querySelectorAll('[data-pview]').forEach(function(v){v.hidden=v.dataset.pview!==b.dataset.ptab});
+      document.getElementById('focusChip').textContent='panel:'+b.dataset.ptab;
+    });
+  });
+  document.querySelectorAll('[data-etab]').forEach(function(b){
+    b.addEventListener('click',function(){
+      document.querySelectorAll('[data-etab]').forEach(function(x){x.classList.remove('on')});
+      b.classList.add('on'); document.getElementById('focusChip').textContent='editor';
+    });
+  });
+  document.querySelectorAll('.row').forEach(function(r){
+    r.addEventListener('click',function(){
+      var sib=r.parentElement.querySelectorAll('.row'); sib.forEach(function(x){x.classList.remove('sel')});
+      r.classList.add('sel');
+    });
+  });
+  var pal=document.getElementById('palette'), which=document.getElementById('which');
+  function togglePal(){pal.hidden=!pal.hidden; if(!pal.hidden){which.hidden=true; vs.focus();}}
+  function toggleWhich(){which.hidden=!which.hidden; if(!which.hidden){pal.hidden=true; vs.focus();}}
+  document.getElementById('paletteBtn').addEventListener('click',togglePal);
+  document.getElementById('whichBtn').addEventListener('click',toggleWhich);
+  function flash(sel){
+    document.querySelectorAll('.paneflash').forEach(function(x){x.classList.remove('paneflash')});
+    var el=document.querySelector(sel); if(el){el.classList.add('paneflash'); setTimeout(function(){el.classList.remove('paneflash')},700);}
+    var name=sel==='[data-pane="editor"]'?'editor':(sel==='.side'?'sidebar':'results');
+    document.getElementById('focusChip').textContent=name;
+  }
+  var pendingW=false;
+  vs.addEventListener('keydown',function(e){
+    if(e.key==='Escape'){pal.hidden=true;which.hidden=true;pendingW=false;return;}
+    if(e.key===':'){e.preventDefault();togglePal();return;}
+    if(e.key===' '){e.preventDefault();toggleWhich();return;}
+    if(e.ctrlKey&&e.key.toLowerCase()==='w'){e.preventDefault();pendingW=true;return;}
+    if(pendingW){
+      pendingW=false;
+      var m={h:'.side',j:'[data-pane="results"]',k:'[data-pane="editor"]',l:'[data-pane="editor"]'};
+      if(m[e.key]){e.preventDefault();flash(m[e.key]);}
+    }
+  });
+})();
+</script>
+</body>
+</html>

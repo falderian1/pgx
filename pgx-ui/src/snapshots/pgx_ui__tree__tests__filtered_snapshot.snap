@@ -2,7 +2,7 @@
 source: pgx-ui/src/tree.rs
 expression: rendered
 ---
-┌schema────────────────────────────────┐
+┌schema /sessions──────────────────────┐
 │▸ auth                                │
 │    sessions                          │
 │                                      │

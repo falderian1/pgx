@@ -10,6 +10,10 @@ pub struct Theme {
     pub muted: String,
     pub accent: String,
     pub border: String,
+    /// VS Code-style blue status bar fill.
+    pub status: String,
+    /// Sidebar / tab-bar background.
+    pub sidebar: String,
 }
 
 impl Default for Theme {
@@ -20,6 +24,8 @@ impl Default for Theme {
             muted: "#8AA0AB".into(),
             accent: "#E9B44C".into(),
             border: "#2B3E49".into(),
+            status: "#007ACC".into(),
+            sidebar: "#16212A".into(),
         }
     }
 }
@@ -40,6 +46,8 @@ impl Theme {
             muted: "#7F9AA6".into(),
             accent: "#5B9BD5".into(),
             border: "#253742".into(),
+            status: "#007ACC".into(),
+            sidebar: "#1B2B35".into(),
         }
     }
 
@@ -57,6 +65,14 @@ impl Theme {
 
     pub fn border(&self) -> Color {
         self.color(&self.border)
+    }
+
+    pub fn status(&self) -> Color {
+        self.color(&self.status)
+    }
+
+    pub fn sidebar(&self) -> Color {
+        self.color(&self.sidebar)
     }
 
     pub fn background(&self) -> Color {

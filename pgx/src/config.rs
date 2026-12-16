@@ -7,6 +7,7 @@ pub struct Config {
     pub theme: String,
     pub tree_width: f32,
     pub editor_height: f32,
+    pub confirm_dangerous: bool,
 }
 
 impl Default for Config {
@@ -15,6 +16,7 @@ impl Default for Config {
             theme: "default".into(),
             tree_width: 0.20,
             editor_height: 0.45,
+            confirm_dangerous: true,
         }
     }
 }

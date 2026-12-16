@@ -1,12 +1,14 @@
 use crate::theme::Theme;
 use ratatui::{
     Frame,
-    layout::Rect,
-    style::Style,
+    layout::{Alignment, Rect},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
 
+/// VS Code-style status bar: solid blue fill across the width, mode as an
+/// amber chip on the left, position/page on the right.
 pub fn render(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -14,20 +16,45 @@ pub fn render(
     mode: &str,
     theme: &Theme,
     details: &[&str],
+    right: &str,
 ) {
+    let bar = Style::new()
+        .bg(theme.status())
+        .fg(ratatui::style::Color::White);
     let mut spans = vec![
-        Span::styled(format!(" {mode} "), Style::new().fg(theme.accent())),
-        Span::raw("  "),
-        Span::styled(focus, Style::new().fg(theme.foreground())),
+        Span::styled(
+            format!(" {} ", mode.to_uppercase()),
+            Style::new()
+                .bg(theme.accent())
+                .fg(theme.background())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {focus} "), bar),
     ];
     for detail in details {
-        spans.push(Span::styled(
-            format!("  {detail}"),
-            Style::new().fg(theme.muted()),
-        ));
+        if detail.is_empty() {
+            continue;
+        }
+        spans.push(Span::styled(format!(" {detail} "), bar));
     }
-    let line = Line::from(spans);
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
+    if !right.is_empty() {
+        let width = right.chars().count() as u16 + 2;
+        if area.width > width {
+            let rect = Rect {
+                x: area.x + area.width - width,
+                y: area.y,
+                width,
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{right} "))
+                    .style(bar)
+                    .alignment(Alignment::Right),
+                rect,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -45,6 +72,7 @@ mod tests {
                 "normal",
                 &Theme::default(),
                 &["idle"],
+                "Ln 1, Col 1",
             );
         });
         insta::assert_snapshot!(rendered);
