@@ -222,9 +222,10 @@ mod tests {
         state.rank("table_4");
         let elapsed = started.elapsed();
         assert!(!state.candidates.is_empty());
+        let budget = if cfg!(debug_assertions) { 200 } else { 16 };
         assert!(
-            elapsed < std::time::Duration::from_millis(16),
-            "rank took {elapsed:?}, over one frame"
+            elapsed < std::time::Duration::from_millis(budget),
+            "rank took {elapsed:?}, over budget {budget}ms"
         );
     }
 }

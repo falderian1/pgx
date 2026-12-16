@@ -261,7 +261,8 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('E') => Some(Action::GridExport(pgx_db::export::Format::Csv)),
             KeyCode::Char('P') => Some(Action::PagerOpen),
             KeyCode::Enter => Some(Action::GridInspect(true)),
-            KeyCode::Char('[' | ']') => Some(Action::PanelSwitch(state.panel_tab.next())),
+            KeyCode::Char(']') => Some(Action::PanelSwitch(state.panel_tab.next())),
+            KeyCode::Char('[') => Some(Action::PanelSwitch(state.panel_tab.prev())),
             KeyCode::Char('/') => Some(Action::GridSearchStart),
             KeyCode::Esc => Some(Action::GridCancel),
             _ => None,
@@ -1002,6 +1003,17 @@ mod tests {
         assert!(matches!(
             actions[0],
             Action::PanelSwitch(pgx_ui::pages::PanelTab::Output)
+        ));
+        state.reduce(actions[0].clone());
+        let actions = from_event(
+            key(KeyCode::Char('['), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::PanelSwitch(pgx_ui::pages::PanelTab::Results)
         ));
     }
 

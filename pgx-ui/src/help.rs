@@ -42,7 +42,7 @@ pub fn rows(keymap: &Keymap) -> Vec<HelpRow> {
             "Enter/n/e/d (conn.)",
             "connect / new / edit / delete connection",
         ),
-        row("[ / ] (results)", "results / output panel"),
+        row("[ / ] (results)", "previous / next panel"),
         row("Space x", "toggle expanded"),
         row("Space n", "new tab"),
         row("Space w", "close tab"),

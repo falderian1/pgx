@@ -160,6 +160,10 @@ impl PanelTab {
             PanelTab::Output => PanelTab::Results,
         }
     }
+
+    pub fn prev(self) -> PanelTab {
+        self.next()
+    }
 }
 
 /// Render the bottom-panel tab row above the results/output body.
