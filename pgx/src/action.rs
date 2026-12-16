@@ -51,6 +51,7 @@ pub struct RunRequest {
 #[derive(Debug, Clone)]
 pub enum Action {
     Focus(Pane),
+    FocusCycle(bool),
     PanePrefix,
     SetMode(Mode),
     CommandInsert(char),
@@ -339,6 +340,18 @@ impl AppState {
                 self.pane_prefix = false;
                 self.dirty = true;
             }
+            Action::FocusCycle(back) => {
+                self.focus = match (self.focus, back) {
+                    (Pane::Tree, false) => Pane::Editor,
+                    (Pane::Editor, false) => Pane::Results,
+                    (Pane::Results, false) => Pane::Tree,
+                    (Pane::Tree, true) => Pane::Results,
+                    (Pane::Editor, true) => Pane::Tree,
+                    (Pane::Results, true) => Pane::Editor,
+                };
+                self.pane_prefix = false;
+                self.dirty = true;
+            }
             Action::PanePrefix => {
                 self.pane_prefix = !self.pane_prefix;
                 self.dirty = true;
@@ -490,12 +503,20 @@ impl AppState {
                 self.dirty = true;
             }
             Action::GridToggleExpanded => {
-                self.grid.expanded = !self.grid.expanded;
-                self.grid.inspecting = false;
+                if self.first_set().is_none() {
+                    self.status_message = "no results yet — run a query first".into();
+                } else {
+                    self.grid.expanded = !self.grid.expanded;
+                    self.grid.inspecting = false;
+                }
                 self.dirty = true;
             }
             Action::GridToggleFreeze => {
-                self.grid.frozen = !self.grid.frozen;
+                if self.first_set().is_none() {
+                    self.status_message = "no results yet — run a query first".into();
+                } else {
+                    self.grid.frozen = !self.grid.frozen;
+                }
                 self.dirty = true;
             }
             Action::GridPointer { row, col } => {
@@ -618,6 +639,11 @@ impl AppState {
             Action::PagerOpen => {
                 // Page the current results pane content.
                 let text = self.results_text();
+                if text.trim().is_empty() {
+                    self.status_message = "nothing to page — run a query first".into();
+                    self.dirty = true;
+                    return;
+                }
                 self.pager.open(&text);
                 self.status_message = "pager open".into();
                 self.dirty = true;
@@ -796,6 +822,9 @@ impl AppState {
                     self.pending_tree_refresh = true;
                     self.status_message = "refreshing schema".into();
                     self.dirty = true;
+                } else {
+                    self.status_message = "not connected — cannot refresh schema".into();
+                    self.dirty = true;
                 }
             }
             Action::TreeInsertSelect => {
@@ -851,6 +880,11 @@ impl AppState {
                             .unwrap_or_default(),
                     })
                     .collect();
+                if items.is_empty() {
+                    self.status_message = "no snippets — add them to snippets.toml".into();
+                    self.dirty = true;
+                    return;
+                }
                 self.picker.set_items(items, "snippets");
                 self.picker.open = true;
                 self.picker_mode = PickerMode::Snippets;
@@ -916,12 +950,18 @@ impl AppState {
                 self.dirty = true;
             }
             Action::TabSwitch(index) => {
+                if index >= self.tabs.len() {
+                    self.status_message = format!("no tab {} — Space n creates one", index + 1);
+                    self.dirty = true;
+                    return;
+                }
                 if index != self.tabs.active {
                     self.sync_active_tab();
                     self.tabs.switch(index);
                     self.load_active_tab();
-                    self.dirty = true;
                 }
+                self.status_message = format!("tab {}/{}", index + 1, self.tabs.len());
+                self.dirty = true;
             }
             Action::TabClose => {
                 self.tabs.close_active();
@@ -1583,7 +1623,14 @@ impl AppState {
 
     /// Guard-check a run: dangerous SQL prompts first (R10).
     fn start_run(&mut self, whole: bool, confirmed: bool) {
-        if !self.connected || self.running {
+        if !self.connected {
+            self.status_message = "not connected — :connect <url>".into();
+            self.dirty = true;
+            return;
+        }
+        if self.running {
+            self.status_message = "query already running — Ctrl-c cancels".into();
+            self.dirty = true;
             return;
         }
         if confirmed {
@@ -2149,6 +2196,56 @@ mod tests {
     }
 
     #[test]
+    fn focus_cycle_walks_panes_both_ways() {
+        let mut state = AppState::default();
+        state.reduce(Action::FocusCycle(false));
+        assert_eq!(state.focus, Pane::Results);
+        state.reduce(Action::FocusCycle(false));
+        assert_eq!(state.focus, Pane::Tree);
+        state.reduce(Action::FocusCycle(false));
+        assert_eq!(state.focus, Pane::Editor);
+        state.reduce(Action::FocusCycle(true));
+        assert_eq!(state.focus, Pane::Tree);
+    }
+
+    #[test]
+    fn menu_actions_report_when_they_cannot_run() {
+        let mut state = AppState::default();
+        state.reduce(Action::Run(false));
+        assert!(
+            state.status_message.contains("not connected"),
+            "{}",
+            state.status_message
+        );
+        state.reduce(Action::PagerOpen);
+        assert_eq!(state.status_message, "nothing to page — run a query first");
+        state.reduce(Action::GridToggleExpanded);
+        assert!(
+            state.status_message.contains("no results"),
+            "{}",
+            state.status_message
+        );
+        state.reduce(Action::TreeRefresh);
+        assert!(
+            state.status_message.contains("not connected"),
+            "{}",
+            state.status_message
+        );
+        state.reduce(Action::TabSwitch(4));
+        assert!(
+            state.status_message.contains("no tab 5"),
+            "{}",
+            state.status_message
+        );
+        state.reduce(Action::PickerOpenSnippets);
+        assert!(
+            state.status_message.contains("no snippets"),
+            "{}",
+            state.status_message
+        );
+    }
+
+    #[test]
     fn page_switches_and_history_open_inserts_sql() {
         use pgx_db::history::HistoryEntry;
         let mut state = AppState::default();
@@ -2279,7 +2376,7 @@ mod tests {
             state.reduce(Action::CommandInsert(ch));
         }
         state.reduce(Action::CommandSubmit);
-        // Disconnected: start_run is a no-op, but the verb is understood.
+        // Disconnected: no query starts, but the verb is understood and says why.
         assert!(state.pending_run.is_none());
         assert_ne!(state.status_message, "unknown command: run");
     }

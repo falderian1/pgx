@@ -261,7 +261,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('E') => Some(Action::GridExport(pgx_db::export::Format::Csv)),
             KeyCode::Char('P') => Some(Action::PagerOpen),
             KeyCode::Enter => Some(Action::GridInspect(true)),
-            KeyCode::Tab => Some(Action::PanelSwitch(state.panel_tab.next())),
+            KeyCode::Char('[' | ']') => Some(Action::PanelSwitch(state.panel_tab.next())),
             KeyCode::Char('/') => Some(Action::GridSearchStart),
             KeyCode::Esc => Some(Action::GridCancel),
             _ => None,
@@ -336,6 +336,16 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         };
     }
 
+    // Tab / Shift-Tab cycle pane focus like a VS Code editor group; the
+    // editor keeps Tab for indentation while inserting text.
+    if !state.space_prefix
+        && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+        && !(state.focus == Pane::Editor && state.editor.mode == pgx_edit::mode::Mode::Insert)
+    {
+        let back = key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+        return vec![Action::FocusCycle(back)];
+    }
+
     match key.code {
         KeyCode::F(12) => vec![Action::ForcePanic],
         KeyCode::Enter if state.connection_lost => vec![Action::Reconnect],
@@ -349,7 +359,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         KeyCode::Char('?') if state.editor.mode != pgx_edit::mode::Mode::Insert => {
             vec![Action::HelpOpen]
         }
-        KeyCode::Char('q') | KeyCode::Esc if normal_mode => vec![Action::Quit],
+        KeyCode::Char('q') if normal_mode => vec![Action::Quit],
         KeyCode::Char('c') if ctrl => {
             if state.running {
                 vec![Action::CancelQuery]
@@ -635,6 +645,7 @@ mod tests {
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
     };
+    use pgx_edit::command::Command;
     use pgx_ui::layout::{LayoutState, compute};
     use ratatui::layout::Rect;
 
@@ -927,6 +938,69 @@ mod tests {
         ));
         assert!(matches!(
             actions[1],
+            Action::PanelSwitch(pgx_ui::pages::PanelTab::Output)
+        ));
+    }
+
+    #[test]
+    fn tab_cycles_pane_focus() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        assert_eq!(state.focus, pgx_ui::layout::Pane::Editor);
+        let actions = from_event(
+            key(KeyCode::Tab, KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::FocusCycle(false)));
+        state.reduce(Action::FocusCycle(false));
+        assert_eq!(state.focus, pgx_ui::layout::Pane::Results);
+        state.reduce(Action::FocusCycle(false));
+        assert_eq!(state.focus, pgx_ui::layout::Pane::Tree);
+        state.reduce(Action::FocusCycle(false));
+        assert_eq!(state.focus, pgx_ui::layout::Pane::Editor);
+        // Shift-Tab walks backwards.
+        let actions = from_event(
+            key(KeyCode::BackTab, KeyModifiers::SHIFT),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::FocusCycle(true)));
+        state.reduce(Action::FocusCycle(true));
+        assert_eq!(state.focus, pgx_ui::layout::Pane::Tree);
+    }
+
+    #[test]
+    fn tab_inserts_in_editor_insert_mode() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::EditorCommand(Command::Mode(
+            pgx_edit::mode::Mode::Insert,
+        )));
+        let actions = from_event(
+            key(KeyCode::Tab, KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::EditorKey(_)));
+    }
+
+    #[test]
+    fn bracket_keys_switch_results_and_output_panel() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::Focus(pgx_ui::layout::Pane::Results));
+        let actions = from_event(
+            key(KeyCode::Char(']'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
             Action::PanelSwitch(pgx_ui::pages::PanelTab::Output)
         ));
     }

@@ -961,7 +961,8 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         let width = 42.min(area.width.saturating_sub(2));
         let popup = Rect {
             x: area.x + area.width.saturating_sub(width + 1),
-            y: area.y + area.height.saturating_sub(height + 1),
+            // Keep the status and command lines visible below the menu.
+            y: area.y + area.height.saturating_sub(height + 2),
             width,
             height,
         };
