@@ -19,6 +19,7 @@ pub struct EditorState {
     pub register: Register,
     pub pending_operator: Option<Operator>,
     pub scroll: usize,
+    pub left_col: usize,
     undo: UndoStack<Snapshot>,
 }
 
@@ -32,6 +33,7 @@ impl EditorState {
             register: Register::default(),
             pending_operator: None,
             scroll: 0,
+            left_col: 0,
             undo: UndoStack::default(),
         }
     }

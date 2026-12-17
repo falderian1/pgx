@@ -42,7 +42,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('h') => Pane::Tree,
             KeyCode::Char('j') => Pane::Results,
             KeyCode::Char('k') | KeyCode::Char('l') => Pane::Editor,
-            _ => return vec![Action::Redraw],
+            _ => return vec![Action::PanePrefix, Action::Redraw],
         };
         return vec![Action::Focus(pane)];
     }
@@ -260,9 +260,21 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('Y') => Some(Action::GridCopyRow),
             KeyCode::Char('E') => Some(Action::GridExport(pgx_db::export::Format::Csv)),
             KeyCode::Char('P') => Some(Action::PagerOpen),
+            KeyCode::Char('[') => {
+                if state.results.len() > 1 {
+                    Some(Action::ResultMove(-1))
+                } else {
+                    Some(Action::PanelSwitch(state.panel_tab.prev()))
+                }
+            }
+            KeyCode::Char(']') => {
+                if state.results.len() > 1 {
+                    Some(Action::ResultMove(1))
+                } else {
+                    Some(Action::PanelSwitch(state.panel_tab.next()))
+                }
+            }
             KeyCode::Enter => Some(Action::GridInspect(true)),
-            KeyCode::Char(']') => Some(Action::PanelSwitch(state.panel_tab.next())),
-            KeyCode::Char('[') => Some(Action::PanelSwitch(state.panel_tab.prev())),
             KeyCode::Char('/') => Some(Action::GridSearchStart),
             KeyCode::Esc => Some(Action::GridCancel),
             _ => None,
@@ -368,7 +380,9 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
                 vec![Action::Quit]
             }
         }
-        KeyCode::Char(':') => vec![Action::SetMode(Mode::Command), Action::CommandClear],
+        KeyCode::Char(':') if normal_mode => {
+            vec![Action::SetMode(Mode::Command), Action::CommandClear]
+        }
         _ if state.focus == Pane::Editor => to_edit_key(key)
             .map(|mapped| vec![Action::EditorKey(mapped)])
             .unwrap_or_else(|| vec![Action::Tick]),
@@ -695,6 +709,64 @@ mod tests {
             (100, 40),
         );
         assert!(matches!(actions[0], Action::SetMode(Mode::Command)));
+    }
+
+    #[test]
+    fn colon_in_insert_mode_is_text_not_command() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.editor.set_mode(pgx_edit::mode::Mode::Insert);
+        let actions = from_event(
+            key(KeyCode::Char(':'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(!matches!(actions[0], Action::SetMode(Mode::Command)));
+    }
+
+    #[test]
+    fn ctrl_w_unknown_key_clears_pane_prefix() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::PanePrefix);
+        assert!(state.pane_prefix);
+        let actions = from_event(
+            key(KeyCode::Char('q'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::PanePrefix));
+        state.reduce(actions[0].clone());
+        assert!(!state.pane_prefix);
+    }
+
+    #[test]
+    fn result_switch_keys_map_to_result_move() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState {
+            results: vec![
+                pgx_db::result::ResultSet::new("SELECT 1".into(), std::time::Duration::ZERO),
+                pgx_db::result::ResultSet::new("SELECT 2".into(), std::time::Duration::ZERO),
+            ],
+            ..AppState::default()
+        };
+        state.reduce(Action::Focus(pgx_ui::layout::Pane::Results));
+        let next = from_event(
+            key(KeyCode::Char(']'), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(next[0], Action::ResultMove(1)));
+        let prev = from_event(
+            key(KeyCode::Char('['), KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(prev[0], Action::ResultMove(-1)));
     }
 
     #[test]
@@ -1080,6 +1152,19 @@ mod tests {
         assert_eq!(form.values[pgx_ui::pages::CONN_NAME], "app");
         assert_eq!(form.values[pgx_ui::pages::CONN_USER], "ada");
         assert_eq!(form.values[pgx_ui::pages::CONN_URL], "");
+    }
+
+    #[test]
+    fn escape_in_normal_mode_does_not_quit() {
+        let state = AppState::default();
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let actions = from_event(
+            key(KeyCode::Esc, KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(!actions.iter().any(|action| matches!(action, Action::Quit)));
     }
 
     #[test]

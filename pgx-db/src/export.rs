@@ -1,12 +1,11 @@
 //! Result-set export in six formats: csv, tsv, json, ndjson, markdown,
 //! sql (INSERT statements).
 //!
-//! Pure functions over [`ResultSet`]; file writing and the streaming COPY
-//! path live in the caller so this module stays allocation-cheap and
-//! testable. NULL renders as empty in text formats, `null` in JSON.
+//! Pure functions over [`ResultSet`] plus a small append helper for `\o`;
+//! the streaming COPY path stays in `copy` for bounded memory.
 
 use crate::result::ResultSet;
-use std::io::Write;
+use std::{io::Write, path::Path};
 
 /// Export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +90,21 @@ pub fn write_set(writer: &mut dyn Write, set: &ResultSet, format: Format) -> std
         Format::Markdown => write_markdown(writer, set),
         Format::Sql => write_inserts(writer, set),
     }
+}
+
+/// Append one or more result sets to `path` in `format` (`\o` redirection).
+pub fn append_sets_to_file(path: &Path, sets: &[ResultSet], format: Format) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    for set in sets {
+        write_set(&mut file, set, format)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    file.flush()
+        .map_err(|error| format!("cannot flush {}: {error}", path.display()))
 }
 
 fn write_delimited(writer: &mut dyn Write, set: &ResultSet, sep: u8) -> std::io::Result<()> {
@@ -381,6 +395,33 @@ mod tests {
         set.rows = vec![vec![Some(huge.clone())]];
         let text = rendered_sql(&set);
         assert!(text.contains(&huge));
+    }
+
+    #[test]
+    fn append_sets_to_file_keeps_previous_content_and_uses_format() {
+        let path = std::env::temp_dir().join(format!(
+            "pgx-export-append-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        append_sets_to_file(&path, &[set()], Format::Csv).unwrap();
+        append_sets_to_file(&path, &[set()], Format::Csv).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(text.matches("id,name,note").count(), 2);
+        assert!(text.ends_with('\n'));
+        let missing_parent = std::env::temp_dir()
+            .join(format!(
+                "pgx-missing-dir-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ))
+            .join("out.csv");
+        assert!(append_sets_to_file(&missing_parent, &[set()], Format::Csv).is_err());
     }
 
     fn rendered_sql(set: &ResultSet) -> String {

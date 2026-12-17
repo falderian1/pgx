@@ -13,8 +13,11 @@ use std::time::Duration;
 pub enum Outcome {
     /// Table output for the results pane.
     Rows(Vec<ResultSet>),
-    /// Text printed as a single-column pseudo-result (echo, conninfo, help).
+    /// Text output that follows `\o` redirection (`\conninfo`, relation detail).
     Text(String),
+    /// Status chatter printed to the terminal even while `\o` redirects
+    /// (`\echo`, `\timing`, `\?`, `\pset`).
+    Message(String),
     /// Client-side failure (bad arity, unknown command, missing connection).
     Error(String),
     /// `\x`: toggle expanded output (`None`) or set it explicitly.
@@ -27,13 +30,14 @@ pub enum Outcome {
     Output(Option<String>),
     /// `\watch N`: re-run the previous query N times.
     Watch(u32),
-    /// `\e`: open `$EDITOR` on the buffer (interactive only).
+    /// `\e`: open `$EDITOR` on the current buffer (interactive only).
     Edit,
-    /// `\pset`: set a display option.
-    Pset(String, String),
     /// `\copy`: client-side CSV import or export; the caller runs the
     /// streaming COPY against the parsed arguments.
     Copy(Vec<String>),
+    /// `\g` / `\gx`: re-run the last SQL statement; `true` forces expanded
+    /// output.
+    Run(bool),
     /// `\q`: quit the app.
     Quit,
     /// Nothing to show.
@@ -74,14 +78,14 @@ async fn run_meta(
 ) -> Outcome {
     match command.name.as_str() {
         "q" | "quit" => Outcome::Quit,
-        "echo" => Outcome::Text(command.args.join(" ")),
+        "echo" => Outcome::Message(command.args.join(" ")),
         "timing" => {
             let enabled = !matches!(
                 command.args.first().map(String::as_str),
                 Some("off") | Some("false")
             );
             vars.set_timing(enabled);
-            Outcome::Text(format!("Timing is {}.", if enabled { "on" } else { "off" }))
+            Outcome::Message(format!("Timing is {}.", if enabled { "on" } else { "off" }))
         }
         "conninfo" => match config {
             Some(config) => Outcome::Text(format!(
@@ -124,7 +128,7 @@ async fn run_meta(
         "df" => list_functions(connection, command.args.first()).await,
         "du" => list_roles(connection).await,
         "d" | "d+" => describe(connection, &command.args, command.name == "d+").await,
-        "help" | "?" => Outcome::Text(help_text()),
+        "help" | "?" => Outcome::Message(help_text()),
         "i" => match command.args.first() {
             Some(path) => Outcome::Include(path.clone()),
             None => Outcome::Error("\\i requires a file path".into()),
@@ -146,11 +150,18 @@ async fn run_meta(
                 Outcome::Copy(command.args.clone())
             }
         }
-        "pset" => match command.args.len() {
-            0 => Outcome::Error("\\pset requires name [value]".into()),
-            1 => Outcome::Pset(command.args[0].clone(), String::new()),
-            _ => Outcome::Pset(command.args[0].clone(), command.args[1].clone()),
+        "pset" => match command.args.first() {
+            None => Outcome::Error("\\pset requires name [value]".into()),
+            Some(name) => {
+                let value = command.args.get(1).map(String::as_str);
+                match vars.set_pset(name, value) {
+                    Ok(text) => Outcome::Message(text),
+                    Err(message) => Outcome::Error(message),
+                }
+            }
         },
+        "g" => Outcome::Run(false),
+        "gx" => Outcome::Run(true),
         other => Outcome::Error(format!("unsupported command \\{other} (see \\?)")),
     }
 }
@@ -335,6 +346,7 @@ pub fn help_text() -> String {
         "\\set / \\unset variables   \\echo text          \\q quit",
         "\\copy table from/to file  \\o [file] output    \\i file run script",
         "\\watch N repeat query     \\pset name value    \\e open $EDITOR",
+        "\\g / \\gx re-run last query (\\gx expanded)",
         "SQL lines run normally; :var interpolates in SQL and backslash commands.",
     ]
     .join("\n")
@@ -380,8 +392,8 @@ mod tests {
     #[tokio::test]
     async fn echo_joins_arguments() {
         match run("echo", &["hello", "world"]).await.0 {
-            Outcome::Text(text) => assert_eq!(text, "hello world"),
-            other => panic!("expected text, got {other:?}"),
+            Outcome::Message(text) => assert_eq!(text, "hello world"),
+            other => panic!("expected message, got {other:?}"),
         }
     }
 
@@ -419,10 +431,10 @@ mod tests {
     #[tokio::test]
     async fn timing_reports_and_stores_the_flag() {
         let (outcome, vars) = run("timing", &[]).await;
-        assert!(matches!(outcome, Outcome::Text(text) if text == "Timing is on."));
+        assert!(matches!(outcome, Outcome::Message(text) if text == "Timing is on."));
         assert!(vars.timing());
         let (outcome, vars) = run("timing", &["off"]).await;
-        assert!(matches!(outcome, Outcome::Text(text) if text == "Timing is off."));
+        assert!(matches!(outcome, Outcome::Message(text) if text == "Timing is off."));
         assert!(!vars.timing());
     }
 
@@ -439,10 +451,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g_and_gx_map_to_run() {
+        assert!(matches!(run("g", &[]).await.0, Outcome::Run(false)));
+        assert!(matches!(run("gx", &[]).await.0, Outcome::Run(true)));
+    }
+
+    #[tokio::test]
+    async fn pset_sets_display_options_and_reports_errors() {
+        let mut vars = Vars::default();
+        let outcome = run_meta(None, None, &mut vars, &command("pset", &["format", "tsv"])).await;
+        assert!(matches!(outcome, Outcome::Message(text) if text == "format = tsv"));
+        assert_eq!(vars.pset_format(), "tsv");
+        let outcome = run_meta(None, None, &mut vars, &command("pset", &["null", "∅"])).await;
+        assert!(matches!(outcome, Outcome::Message(_)));
+        assert_eq!(vars.pset_null(), "∅");
+        let outcome = run_meta(None, None, &mut vars, &command("pset", &["border", "2"])).await;
+        assert!(matches!(outcome, Outcome::Message(_)));
+        assert_eq!(vars.pset_border(), 2);
+        assert!(matches!(
+            run("pset", &["format", "bogus"]).await.0,
+            Outcome::Error(_)
+        ));
+        assert!(matches!(run("pset", &[]).await.0, Outcome::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn watch_o_and_edit_map_to_outcomes() {
+        assert!(matches!(run("watch", &["2"]).await.0, Outcome::Watch(2)));
+        assert!(matches!(run("watch", &["0"]).await.0, Outcome::Error(_)));
+        assert!(matches!(run("watch", &[]).await.0, Outcome::Error(_)));
+        assert!(matches!(run("o", &[]).await.0, Outcome::Output(None)));
+        assert!(matches!(run("o", &["-"]).await.0, Outcome::Output(None)));
+        assert!(matches!(
+            run("o", &["out.csv"]).await.0,
+            Outcome::Output(Some(path)) if path == "out.csv"
+        ));
+        assert!(matches!(run("e", &[]).await.0, Outcome::Edit));
+    }
+
+    #[tokio::test]
     async fn help_lists_commands() {
         match run("?", &[]).await.0 {
-            Outcome::Text(text) => assert!(text.contains("\\dt")),
-            other => panic!("expected text, got {other:?}"),
+            Outcome::Message(text) => assert!(text.contains("\\dt")),
+            other => panic!("expected message, got {other:?}"),
         }
     }
 }

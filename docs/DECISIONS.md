@@ -77,7 +77,7 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-05 — variables — `Vars` travels back to the UI as one snapshot in `DbEvent::BatchDone` — a per-key diff lost `\timing` and turned a bare `\set x` into `\unset x`.
 - 2026-12-05 — relation detail — `\d`/`\d+` call `DbConnection::detail_by_name`, the same four-query builder the tree uses; only `\d+` adds total size — one implementation, no drift between tree and meta output.
 - 2026-12-05 — expanded output — `\x` returns an `Outcome::Expanded` signal and the grid flag lives in UI state, applied via `DbEvent::SetExpanded` — keeps `pgx-db` free of UI state.
-- 2026-12-05 — deferral — `\c`, `\g`, `\gx` go to the backlog — `\c` needs reconnect plumbing and `\g`/`\gx` need a query-buffer model the editor does not have yet.
+- 2026-12-05 — resolved — `\c`, `\g`, `\gx` — implemented after initial M6 deferral: `\c`/`:connect` reconnect via `ConnectionConfig::from_target` (URL, keyword string, service, or bare dbname), and `\g`/`\gx` re-run the tracked last SQL, with `\gx` forcing expanded output.
 
 ## M6 — psql compatibility, Tier 1
 
@@ -88,7 +88,7 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-05 — `:var` — interpolates in SQL lines and backslash lines alike, outside single quotes; unknown vars stay literal — matches psql and keeps `::` casts safe.
 - 2026-12-05 — error text — `DbError::message` unwraps `tokio_postgres::Error` to the server's DB error text; the default Display is just "db error" and useless to users.
 - 2026-12-05 — CLI — `-c`/`-f` run through the same meta pipeline as the TUI and exit non-zero on any failure; `--read-only` is rejected until M10 rather than silently ignored.
-- 2026-12-05 — Tier 2 deferred — `\copy`, `\o`, `\i`, `\watch`, `\pset`, `\e` stay out, as specified for M9.
+- 2026-12-05 — Tier 2 — initially deferred from M6; implemented in M9 (`\copy`, `\o`, `\i`, `\watch`, `\pset`, `\e`).
 
 ## M7 — autocomplete
 
@@ -115,7 +115,7 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-05 — deps — `bytes` and `futures-util` added to `pgx-db`: both are tokio-postgres' own copy-API surface (`CopyOutStream`/`CopyInSink` are `!Unpin`, need `StreamExt`/`SinkExt`); no new functionality beyond the locked COPY decision.
 - 2026-12-05 — pager — full text held in memory, line count cached on open; scrolling walks only the visible window. 10 MB opens and scrolls within budget. Search highlights matches, `n`/`N` jump.
 - 2026-12-05 — clipboard — arboard for local sessions; when it fails (typical over SSH) an OSC 52 base64 escape goes to stdout instead. Unsupported terminals ignore it.
-- 2026-12-05 — tier 2 honesty — `\i`, `\o`, `\copy` fully implemented (CLI and TUI); `\watch N` repeats the last SQL line in the batch (no query-history model yet); `\e` and `\pset` rendering report backlog status instead of faking it.
+- 2026-12-05 — tier 2 — `\i`, `\o`, `\copy` implemented in CLI and TUI (`\o` persists per session); `\watch N` immediately re-runs the tracked previous query and repeats every N seconds (cancelable); `\e` hands the buffer to `$VISUAL`/`$EDITOR`; `\pset format|null|border` drives output format, grid null marker and grid border; `\g`/`\gx` re-run tracked SQL.
 - 2026-12-05 — export keys — grid `E` and `<space>e` export the current result set as CSV next to the working directory; `<space>p` / grid `P` open the pager.
 
 ## M10 — polish and release

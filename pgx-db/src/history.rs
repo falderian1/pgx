@@ -132,75 +132,84 @@ impl History {
 /// Everything else is left alone: SQL itself is assumed secret-free by the
 /// operator, and over-masking would corrupt recorded statements.
 pub fn mask_secrets(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
     let bytes = sql.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         // URL passwords: scheme://user:password@host
-        if sql[i..].starts_with("://") {
-            out.push_str("://");
+        if bytes[i..].starts_with(b"://") {
+            out.extend_from_slice(b"://");
             i += 3;
-            // Read until '@' or end; mask everything after the first ':'.
-            let mut userinfo = String::new();
+            let start = i;
             while i < bytes.len() && bytes[i] != b'@' {
-                userinfo.push(bytes[i] as char);
                 i += 1;
             }
-            match userinfo.split_once(':') {
-                Some((user, _)) => {
-                    out.push_str(user);
-                    out.push_str(":***");
+            let userinfo = &bytes[start..i];
+            match userinfo.iter().position(|&byte| byte == b':') {
+                Some(colon) => {
+                    out.extend_from_slice(&userinfo[..colon]);
+                    out.extend_from_slice(b":***");
                 }
-                None => out.push_str(&userinfo),
+                None => out.extend_from_slice(userinfo),
             }
             if i < bytes.len() {
-                out.push('@');
+                out.push(b'@');
                 i += 1;
             }
             continue;
         }
         // password='...' / password = '...' / identified by '...'
-        let lower = &sql[i..].to_ascii_lowercase();
-        let keyword = if lower.starts_with("password") {
-            Some("password")
-        } else if lower.starts_with("identified by") {
-            Some("identified by")
+        let rest = &bytes[i..];
+        let keyword: Option<&[u8]> = if starts_with_ignore_ascii_case(rest, b"password") {
+            Some(b"password")
+        } else if starts_with_ignore_ascii_case(rest, b"identified by") {
+            Some(b"identified by")
         } else {
             None
         };
         if let Some(keyword) = keyword {
-            out.push_str(&sql[i..i + keyword.len()]);
-            i += keyword.len();
-            // Skip spaces and optional '='.
-            let mut j = i;
-            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+            let mut j = i + keyword.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j < bytes.len() && bytes[j] == b'=' {
-                out.push('=');
+            let has_equals = j < bytes.len() && bytes[j] == b'=';
+            if has_equals {
                 j += 1;
-            }
-            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
             }
             if j < bytes.len() && bytes[j] == b'\'' {
+                out.extend_from_slice(&bytes[i..i + keyword.len()]);
+                if has_equals {
+                    out.push(b'=');
+                }
                 j += 1;
                 while j < bytes.len() && bytes[j] != b'\'' {
                     j += 1;
                 }
                 if j < bytes.len() {
-                    j += 1; // closing quote
+                    j += 1;
                 }
-                out.push_str("'***'");
+                out.extend_from_slice(b"'***'");
                 i = j;
                 continue;
             }
+            // Not a quoted password clause: copy the keyword and continue
+            // scanning right after it (whitespace is preserved verbatim).
+            out.extend_from_slice(&bytes[i..i + keyword.len()]);
+            i += keyword.len();
             continue;
         }
-        out.push(bytes[i] as char);
+        // Copy raw bytes so multi-byte UTF-8 scalars stay intact.
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|_| sql.to_owned())
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
 #[cfg(test)]
@@ -300,6 +309,24 @@ mod tests {
     fn leaves_plain_sql_alone() {
         let sql = "select * from users where id = 1";
         assert_eq!(mask_secrets(sql), sql);
+    }
+
+    #[test]
+    fn preserves_unicode_sql_without_panicking() {
+        let sql = "select '漢字テスト' as cjk, '🙂' as emoji";
+        assert_eq!(mask_secrets(sql), sql);
+        let mixed = "select '漢字' from t where password = '秘密'";
+        let masked = mask_secrets(mixed);
+        assert!(!masked.contains("秘密"));
+        assert!(masked.contains("select '漢字' from t where password='***'"));
+    }
+
+    #[test]
+    fn password_without_quoted_value_is_not_mangled() {
+        assert_eq!(
+            mask_secrets("select password from users"),
+            "select password from users"
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ pgx-db = { path = "../pgx-db" }
 pgx-edit = { path = "../pgx-edit" }
 ratatui.workspace = true
 serde.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

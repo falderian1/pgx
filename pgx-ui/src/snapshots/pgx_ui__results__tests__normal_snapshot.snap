@@ -4,9 +4,9 @@ expression: rendered
 ---
 ┌results───────────────────────────────────────────────────┐
 │id             email          spend                       │
-│          1042 ada@example.dev        1284.50             │
+│          1042 ada@example.d…        1284.50              │
 │          1187 null                   998.00              │
-│          1204 linus@example.dev           null           │
+│          1204 linus@example…           null              │
 │                                                          │
 │                                                          │
 └──────────────────────────────────────────────────────────┘

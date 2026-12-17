@@ -25,7 +25,21 @@ use pgx_ui::picker::{PickerItem, PickerState};
 use pgx_ui::results::GridState;
 use pgx_ui::tabs::TabsState;
 use pgx_ui::tree::{TreeNode, TreeState};
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+#[derive(Debug, Clone)]
+pub struct ExportRequest {
+    pub sql: String,
+    pub path: String,
+    pub format: pgx_db::export::Format,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -90,6 +104,7 @@ pub enum Action {
     GridCopyCell,
     GridCopyRow,
     GridExport(pgx_db::export::Format),
+    ResultMove(i32),
     PagerOpen,
     ConnInfo,
     PagerClose,
@@ -161,6 +176,7 @@ pub enum Action {
     ConnFormBackspace,
     ConnFormSave,
     ConnFormCancel,
+    ReplaceBuffer(String),
     Redraw,
     Tick,
     ForcePanic,
@@ -186,6 +202,8 @@ pub struct AppState {
     pub txn: String,
     pub status_message: String,
     pub results: Vec<ResultSet>,
+    /// Active result set when one run returns several statements.
+    pub result_index: usize,
     pub grid: GridState,
     pub grid_prefix: bool,
     pub grid_searching: bool,
@@ -194,6 +212,18 @@ pub struct AppState {
     pub pending_run: Option<RunRequest>,
     pub pending_history: Option<RunRequest>,
     pub pending_confirm: Option<RunRequest>,
+    /// Last SQL the user ran (for `\g` / `\gx` and `\watch`).
+    pub last_sql: Option<String>,
+    /// SQL that produced the currently displayed result sets, if applicable.
+    pub result_sql: Option<String>,
+    /// Set by cancellation to stop loops such as `\watch`.
+    pub cancel_flag: Arc<AtomicBool>,
+    /// Full-result COPY export waiting for the main loop to spawn.
+    pub pending_export: Option<ExportRequest>,
+    /// Buffer text to hand to `$EDITOR` from the main loop.
+    pub pending_edit: Option<String>,
+    /// Session-level `\o` redirection target.
+    pub output_file: Option<PathBuf>,
     pub read_only: bool,
     pub help_open: bool,
     pub pending_listen: Option<Vec<String>>,
@@ -239,6 +269,10 @@ pub struct AppState {
     pub pending_connect_saved: Option<SavedConnection>,
     pub dirty: bool,
     pub quit: bool,
+    /// First quit request with an open transaction was warned; next one quits.
+    pub quit_pending: bool,
+    /// Last known terminal size, used to keep the editor cursor visible.
+    pub term_size: (u16, u16),
 }
 
 /// Which picker is open: query history or snippets.
@@ -270,6 +304,7 @@ impl Default for AppState {
             txn: "idle".into(),
             status_message: "ready".into(),
             results: Vec::new(),
+            result_index: 0,
             grid: GridState::default(),
             grid_prefix: false,
             grid_searching: false,
@@ -278,6 +313,12 @@ impl Default for AppState {
             pending_run: None,
             pending_history: None,
             pending_confirm: None,
+            last_sql: None,
+            result_sql: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            pending_export: None,
+            pending_edit: None,
+            output_file: None,
             read_only: false,
             help_open: false,
             pending_listen: None,
@@ -327,6 +368,8 @@ impl Default for AppState {
             pending_connect_saved: None,
             dirty: true,
             quit: false,
+            quit_pending: false,
+            term_size: (100, 40),
         }
     }
 }
@@ -334,6 +377,10 @@ impl Default for AppState {
 impl AppState {
     /// Pure reducer: every input becomes an Action, UI state is mutated here only.
     pub fn reduce(&mut self, action: Action) {
+        let follow_cursor = !matches!(action, Action::EditorScroll(_));
+        if !matches!(action, Action::Quit | Action::Tick | Action::Redraw) {
+            self.quit_pending = false;
+        }
         match action {
             Action::Focus(pane) => {
                 self.focus = pane;
@@ -420,7 +467,7 @@ impl AppState {
                         .sort
                         .is_some_and(|(column, desc)| column == self.grid.col && desc);
                     self.grid.sort = Some((self.grid.col, !descending));
-                    if let Some(set) = self.results.first_mut() {
+                    if let Some(set) = self.results.get_mut(self.result_index) {
                         grid::sort_rows(&mut set.rows, self.grid.col, !descending);
                     }
                     self.status_message = "sorted".into();
@@ -557,9 +604,28 @@ impl AppState {
             }
             Action::GridExport(format) => {
                 let path = format!("export.{}", format.extension());
-                self.export_to(format, &path);
+                self.start_export(format, path);
             }
-            Action::ExportTo(format, path) => self.export_to(format, &path),
+            Action::ExportTo(format, path) => self.start_export(format, path),
+            Action::ResultMove(delta) => {
+                let count = self.results.len();
+                if count > 1 {
+                    let current = self.result_index.min(count - 1) as i32;
+                    let next = (current + delta).rem_euclid(count as i32) as usize;
+                    if next != self.result_index {
+                        self.result_index = next;
+                        self.grid.row = 0;
+                        self.grid.top = 0;
+                        self.grid.col = 0;
+                        self.grid.sort = None;
+                        self.clamp_grid();
+                        self.status_message = format!("result {}/{}", next + 1, count);
+                    }
+                } else {
+                    self.status_message = "only one result set".into();
+                }
+                self.dirty = true;
+            }
             Action::SetTheme(name) => {
                 self.theme = pgx_ui::theme::Theme::builtin(&name);
                 self.theme_name = name.clone();
@@ -829,7 +895,16 @@ impl AppState {
             }
             Action::TreeInsertSelect => {
                 if let Some(sql) = self.tree.insert_select_sql(&self.tree.selected) {
-                    command::apply(&mut self.editor, Command::InsertText(sql));
+                    let text = self.editor.buffer.text();
+                    let prefix = if text.is_empty() || text.ends_with('\n') {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                    command::apply(
+                        &mut self.editor,
+                        Command::InsertText(format!("{prefix}{sql}\n")),
+                    );
                     self.status_message = "SELECT inserted".into();
                     self.dirty = true;
                 }
@@ -946,6 +1021,7 @@ impl AppState {
                 self.sync_active_tab();
                 self.tabs.create();
                 self.load_active_tab();
+                self.focus = Pane::Editor;
                 self.status_message = "tab created".into();
                 self.dirty = true;
             }
@@ -959,6 +1035,8 @@ impl AppState {
                     self.sync_active_tab();
                     self.tabs.switch(index);
                     self.load_active_tab();
+                    self.focus = Pane::Editor;
+                    self.dirty = true;
                 }
                 self.status_message = format!("tab {}/{}", index + 1, self.tabs.len());
                 self.dirty = true;
@@ -1265,6 +1343,13 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            Action::ReplaceBuffer(text) => {
+                self.editor = EditorState::new(&text);
+                self.sync_active_tab();
+                self.completion.close();
+                self.status_message = "buffer edited".into();
+                self.dirty = true;
+            }
             Action::SpacePrefix => {
                 self.space_prefix = !self.space_prefix;
                 self.dirty = true;
@@ -1281,10 +1366,11 @@ impl AppState {
             }
             Action::CancelQuery => {
                 if self.running {
+                    self.cancel_flag.store(true, Ordering::SeqCst);
                     self.status_message = "cancelling".into();
                     self.dirty = true;
                 } else {
-                    self.quit = true;
+                    self.request_quit();
                 }
             }
             Action::Reconnect => {
@@ -1358,12 +1444,73 @@ impl AppState {
             }
             Action::Redraw | Action::Tick => self.dirty = true,
             Action::ForcePanic => self.dirty = true,
-            Action::Quit => self.quit = true,
+            Action::Quit => self.request_quit(),
+        }
+        if follow_cursor {
+            self.follow_editor();
         }
     }
 
+    /// Quit, unless a transaction is still open: warn once and require a
+    /// second quit request so an uncommitted transaction is not lost by
+    /// accident.
+    fn request_quit(&mut self) {
+        if self.txn == "idle" || self.quit_pending {
+            self.quit = true;
+        } else {
+            self.quit_pending = true;
+            self.status_message =
+                format!("open transaction ({}) — press q again to quit", self.txn);
+        }
+        self.dirty = true;
+    }
+
+    /// Keep the editor cursor inside the visible area: vertical scroll and
+    /// horizontal offset follow the cursor, using the last known terminal size.
+    fn follow_editor(&mut self) {
+        let (cols, rows) = self.term_size;
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let rects =
+            pgx_ui::layout::compute(ratatui::layout::Rect::new(0, 0, cols, rows), &self.layout);
+        let inner_h = usize::from(rects.editor.height.saturating_sub(2)).max(1);
+        let inner_w = usize::from(rects.editor.width.saturating_sub(2)).max(1);
+        // Four columns for the line-number gutter.
+        let text_w = inner_w.saturating_sub(4).max(1);
+        let head = self.editor.selection.head();
+        let line = self.editor.buffer.line_of(head);
+        let col = self.editor.buffer.visual_column(head);
+
+        let mut scroll = self.editor.scroll;
+        if line < scroll {
+            scroll = line;
+        }
+        if line >= scroll + inner_h {
+            scroll = line + 1 - inner_h;
+        }
+        let max_scroll = self.editor.buffer.line_count().saturating_sub(inner_h);
+        self.editor.scroll = scroll.min(max_scroll);
+
+        let mut left = self.editor.left_col;
+        if col < left {
+            left = col;
+        }
+        if col + 1 > left + text_w {
+            left = col + 1 - text_w;
+        }
+        self.editor.left_col = left;
+    }
+
+    /// Active result set (the one the grid is showing).
+    pub fn active_set(&self) -> Option<&ResultSet> {
+        self.first_set()
+    }
+
     fn first_set(&self) -> Option<&ResultSet> {
-        self.results.first()
+        self.results
+            .get(self.result_index)
+            .or_else(|| self.results.first())
     }
 
     /// History entries for the History page: newest first, filtered by
@@ -1452,7 +1599,10 @@ impl AppState {
     /// Plain-text rendering of the current results for the pager.
     fn results_text(&self) -> String {
         let mut out = String::new();
-        for set in &self.results {
+        for (index, set) in self.results.iter().enumerate() {
+            if self.results.len() > 1 {
+                out.push_str(&format!("-- result {}/{}\n", index + 1, self.results.len()));
+            }
             if !set.columns.is_empty() {
                 out.push_str(&set.columns.join(" | "));
                 out.push('\n');
@@ -1633,17 +1783,15 @@ impl AppState {
             self.dirty = true;
             return;
         }
-        if confirmed {
-            if let Some(request) = self.pending_confirm.take() {
-                self.pending_history = Some(request.clone());
-                self.pending_run = Some(request);
-                self.running = true;
-                self.status_message = "running".into();
-                self.dirty = true;
-            }
-            return;
-        }
         let request = self.run_request(whole);
+        // A confirmation only applies to the exact same statement that was
+        // prompted. If the buffer changed in between, evaluate the new SQL.
+        let pending_confirmed = confirmed
+            && self
+                .pending_confirm
+                .as_ref()
+                .is_some_and(|pending| pending.sql == request.sql);
+        self.pending_confirm = None;
         if self.read_only && crate::guard::is_write(&request.sql) {
             self.status_message = "read-only: write rejected".into();
             self.dirty = true;
@@ -1651,6 +1799,7 @@ impl AppState {
         }
         if !self.read_only
             && self.confirm_dangerous
+            && !pending_confirmed
             && crate::guard::classify(&request.sql).is_some()
         {
             self.pending_confirm = Some(request);
@@ -1661,6 +1810,7 @@ impl AppState {
         self.pending_history = Some(request.clone());
         self.pending_run = Some(request);
         self.running = true;
+        self.cancel_flag.store(false, Ordering::SeqCst);
         self.status_message = "running".into();
         self.dirty = true;
     }
@@ -1674,13 +1824,14 @@ impl AppState {
         let mut parts = command.split_whitespace();
         let verb = parts.next().unwrap_or("");
         match verb {
-            "q" | "quit" => self.quit = true,
+            "q" | "quit" => self.request_quit(),
             "run" => {
                 let whole = matches!(parts.next(), Some("all") | Some("buffer"));
                 self.start_run(whole, false);
             }
             "cancel" => {
                 if self.running {
+                    self.cancel_flag.store(true, Ordering::SeqCst);
                     self.status_message = "cancelling".into();
                     self.pending_cancel = true;
                 } else {
@@ -1847,6 +1998,33 @@ impl AppState {
         }
     }
 
+    /// Write the active result set to `path` in `format`. Truncated CSV/TSV
+    /// results are re-run through server-side `COPY` in the main loop so the
+    /// file contains the full result rather than the capped rows.
+    fn start_export(&mut self, format: pgx_db::export::Format, path: String) {
+        let truncated = self.first_set().is_some_and(|set| set.truncated);
+        let streamable = matches!(
+            format,
+            pgx_db::export::Format::Csv | pgx_db::export::Format::Tsv
+        );
+        if truncated
+            && streamable
+            && self.results.len() == 1
+            && let Some(sql) = self.result_sql.clone()
+            && splitter::split(&sql).len() == 1
+        {
+            self.pending_export = Some(ExportRequest {
+                sql,
+                path: path.clone(),
+                format,
+            });
+            self.status_message = format!("exporting full result to {path}");
+            self.dirty = true;
+            return;
+        }
+        self.export_to(format, &path);
+    }
+
     /// Write the first result set to `path` in `format`.
     fn export_to(&mut self, format: pgx_db::export::Format, path: &str) {
         let Some(set) = self.first_set() else {
@@ -1911,19 +2089,38 @@ impl AppState {
                 self.connected = true;
                 self.connection_lost = false;
                 self.connection_label = label;
+                self.txn = "idle".into();
                 self.status_message = "connected".into();
                 self.pending_tree_refresh = true;
+                self.running = false;
             }
-            DbEvent::Results { sets, elapsed, txn } => {
+            DbEvent::Results {
+                sets,
+                elapsed,
+                txn,
+                sql,
+            } => {
                 self.record_history(elapsed, true);
                 self.results = sets;
+                self.result_index = 0;
+                self.grid.sort = None;
+                self.grid.row = 0;
+                self.grid.col = 0;
+                self.grid.top = 0;
+                if let Some(sql) = sql {
+                    self.last_sql = Some(sql.clone());
+                    self.result_sql = Some(sql);
+                } else {
+                    self.result_sql = None;
+                }
                 if let Some(set) = self.results.first() {
                     self.grid.ensure_widths(set.columns.len());
                     self.clamp_grid();
                 }
                 self.error_caret = None;
-                self.txn = txn;
+                self.txn = txn_label(&txn);
                 self.status_message = self.run_status(elapsed);
+                self.running = false;
             }
             DbEvent::Error {
                 message,
@@ -1934,19 +2131,28 @@ impl AppState {
                 self.record_history(std::time::Duration::ZERO, false);
                 self.error_caret = position.map(|offset| buffer_start + offset);
                 self.status_message = format!("query failed: {message}");
-                self.txn = txn;
+                self.txn = txn_label(&txn);
+                self.running = false;
             }
             DbEvent::Cancelled => {
                 self.status_message = "cancelled".into();
+                self.running = false;
             }
             DbEvent::Disconnected => {
                 self.connected = false;
                 self.connection_lost = true;
                 self.status_message = "connection lost — Enter to reconnect".into();
+                self.running = false;
             }
             DbEvent::CatalogSchemas(nodes) => {
                 self.set_tree_roots(nodes);
                 self.status_message = "schema loaded".into();
+            }
+            DbEvent::CatalogLoaded(nodes) => {
+                for node in nodes {
+                    self.tree_nodes.insert(node.id.clone(), node);
+                }
+                self.rebuild_completion_snapshot();
             }
             DbEvent::CatalogChildren { parent_id, nodes } => {
                 self.apply_tree_children(&parent_id, nodes);
@@ -1962,6 +2168,9 @@ impl AppState {
                     set.rows.push(vec![Some("(empty)".into())]);
                 }
                 self.results = vec![set];
+                self.result_index = 0;
+                self.result_sql = None;
+                self.grid.sort = None;
                 self.grid.ensure_widths(1);
                 self.grid.row = 0;
                 self.grid.col = 0;
@@ -1974,29 +2183,80 @@ impl AppState {
                 txn,
                 vars,
                 error,
+                last_sql,
+                cancelled,
+                output_file,
             } => {
-                self.vars = vars;
+                self.vars = *vars;
+                self.output_file = output_file;
+                self.grid.null_text = self.vars.pset_null().to_owned();
+                self.grid.border = self.vars.pset_border();
+                let had_sql = last_sql.is_some();
+                if let Some(sql) = last_sql {
+                    self.last_sql = Some(sql.clone());
+                    if !sets.is_empty() {
+                        self.result_sql = Some(sql);
+                    }
+                }
                 if !sets.is_empty() {
                     self.results = sets;
+                    self.result_index = 0;
+                    self.grid.sort = None;
+                    self.grid.row = 0;
+                    self.grid.col = 0;
+                    self.grid.top = 0;
+                    if !had_sql {
+                        self.result_sql = None;
+                    }
                     if let Some(set) = self.results.first() {
                         self.grid.ensure_widths(set.columns.len());
                         self.clamp_grid();
                     }
                 }
                 self.error_caret = None;
-                self.txn = txn;
-                self.status_message = match error {
-                    Some(message) => format!("query failed: {message}"),
-                    None => self.run_status(elapsed),
+                self.txn = txn_label(&txn);
+                self.running = false;
+                self.status_message = if cancelled {
+                    "cancelled".into()
+                } else {
+                    match error {
+                        Some(message) => format!("query failed: {message}"),
+                        None => self.run_status(elapsed),
+                    }
                 };
+            }
+            DbEvent::WatchUpdate { sets, elapsed, txn } => {
+                self.results = sets;
+                self.result_index = 0;
+                self.result_sql = None;
+                if let Some(set) = self.results.first() {
+                    self.grid.ensure_widths(set.columns.len());
+                    self.clamp_grid();
+                }
+                self.txn = txn_label(&txn);
+                self.status_message = format!("watching · {}", self.run_status(elapsed));
+            }
+            DbEvent::ExportDone { ok, message } => {
+                self.status_message = if ok {
+                    message
+                } else {
+                    format!("export failed: {message}")
+                };
+            }
+            DbEvent::EditRequest { text } => {
+                self.running = false;
+                self.pending_edit = Some(text);
+                self.status_message = "editing".into();
             }
             DbEvent::SetExpanded(value) => {
                 self.grid.expanded = value.unwrap_or(!self.grid.expanded);
             }
             DbEvent::Quit => {
-                self.quit = true;
+                self.running = false;
+                self.request_quit();
             }
             DbEvent::ReconnectRequest(url) => {
+                self.running = false;
                 self.pending_connect = Some(url);
                 self.status_message = "connecting".into();
             }
@@ -2004,7 +2264,6 @@ impl AppState {
                 self.toasts.show(&format!("{channel}: {payload}"), 180);
             }
         }
-        self.running = false;
         self.dirty = true;
     }
 
@@ -2164,6 +2423,15 @@ fn trailing_prefix(text: &str) -> String {
 
 /// `users` or `public.users` → `public.users` (best-effort: prepend the
 /// first schema found in the snapshot, else keep as-is).
+fn txn_label(raw: &str) -> String {
+    match raw {
+        "Idle" | "idle" => "idle".into(),
+        "InTransaction" | "in transaction" => "in transaction".into(),
+        "Failed" | "failed" => "failed".into(),
+        other => other.to_owned(),
+    }
+}
+
 fn normalize_relation(relation: &str) -> String {
     if relation.contains('.') {
         return relation.to_owned();
@@ -2351,6 +2619,18 @@ mod tests {
         }
         state.reduce(Action::CommandSubmit);
         assert!(!state.read_only);
+    }
+
+    #[test]
+    fn cancel_query_sets_flag() {
+        let mut state = AppState {
+            running: true,
+            ..AppState::default()
+        };
+        state.reduce(Action::CancelQuery);
+        assert!(state.cancel_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!state.pending_cancel);
+        assert_eq!(state.status_message, "cancelling");
     }
 
     #[test]
@@ -2629,6 +2909,213 @@ mod tests {
         }));
         let visible = state.tree.visible();
         assert!(visible.iter().any(|(id, _)| id == "public.users"));
+    }
+
+    #[test]
+    fn tree_insert_select_adds_newlines() {
+        let mut state = AppState::default();
+        state.tree.selected = "public.users".into();
+        state.editor = pgx_edit::editor::EditorState::new("select 1;");
+        state.reduce(Action::TreeInsertSelect);
+        assert_eq!(
+            state.editor.buffer.text(),
+            "select 1;\nSELECT * FROM \"public\".\"users\" LIMIT 100;\n"
+        );
+    }
+
+    #[test]
+    fn editor_scrolls_to_keep_cursor_visible() {
+        let mut state = AppState {
+            term_size: (60, 20),
+            editor: pgx_edit::editor::EditorState::new(&"x".repeat(200)),
+            ..AppState::default()
+        };
+        state.reduce(Action::Redraw);
+        assert!(state.editor.left_col > 0, "long line should scroll left");
+        assert!(state.editor.scroll == 0);
+
+        let mut text = String::new();
+        for i in 0..60 {
+            text.push_str(&format!("select {i};\n"));
+        }
+        state.editor = pgx_edit::editor::EditorState::new(&text);
+        state.reduce(Action::Redraw);
+        assert!(state.editor.scroll > 0, "long buffer should scroll down");
+
+        // Moving back to the top follows the cursor back.
+        state
+            .editor
+            .set_selection(pgx_edit::selection::Selection::point(0));
+        state.reduce(Action::Redraw);
+        assert_eq!(state.editor.scroll, 0);
+        assert_eq!(state.editor.left_col, 0);
+    }
+
+    #[test]
+    fn dangerous_run_prompts_then_confirms() {
+        let mut state = AppState {
+            connected: true,
+            ..AppState::default()
+        };
+        state.editor = pgx_edit::editor::EditorState::new("delete from t");
+        state.reduce(Action::Run(false));
+        assert!(state.pending_confirm.is_some());
+        assert!(state.pending_run.is_none());
+        state.reduce(Action::RunConfirmed);
+        assert!(state.pending_confirm.is_none());
+        assert!(state.pending_run.is_some());
+    }
+
+    #[test]
+    fn stale_confirm_does_not_run_old_sql() {
+        let mut state = AppState {
+            connected: true,
+            ..AppState::default()
+        };
+        state.editor = pgx_edit::editor::EditorState::new("delete from t");
+        state.reduce(Action::Run(false));
+        assert!(state.pending_confirm.is_some());
+
+        // Buffer edited to a safe statement: confirm runs the new statement.
+        state.editor = pgx_edit::editor::EditorState::new("select 1");
+        state.reduce(Action::RunConfirmed);
+        assert_eq!(
+            state.pending_run.expect("new sql runs").sql.trim(),
+            "select 1"
+        );
+
+        // Buffer edited to another dangerous statement: prompts again.
+        let mut state = AppState {
+            connected: true,
+            ..AppState::default()
+        };
+        state.editor = pgx_edit::editor::EditorState::new("delete from t");
+        state.reduce(Action::Run(false));
+        state.editor = pgx_edit::editor::EditorState::new("drop table t");
+        state.reduce(Action::RunConfirmed);
+        assert!(state.pending_run.is_none());
+        assert!(state.pending_confirm.is_some());
+    }
+
+    #[test]
+    fn quit_warns_once_with_open_transaction() {
+        let mut state = AppState {
+            txn: "in transaction".into(),
+            ..AppState::default()
+        };
+        state.reduce(Action::Quit);
+        assert!(!state.quit);
+        assert!(state.quit_pending);
+        assert!(state.status_message.contains("open transaction"));
+        state.reduce(Action::Quit);
+        assert!(state.quit);
+    }
+
+    #[test]
+    fn quit_is_immediate_when_idle() {
+        let mut state = AppState::default();
+        state.reduce(Action::Quit);
+        assert!(state.quit);
+    }
+
+    #[test]
+    fn edit_request_and_replace_buffer_update_editor() {
+        let mut state = AppState {
+            running: true,
+            ..AppState::default()
+        };
+        state.reduce(Action::DbEvent(DbEvent::EditRequest {
+            text: "select 1;\n".into(),
+        }));
+        assert!(!state.running);
+        assert_eq!(state.pending_edit.as_deref(), Some("select 1;\n"));
+        state.pending_edit = None;
+        state.reduce(Action::ReplaceBuffer("select 99;\n".into()));
+        assert_eq!(state.editor.buffer.text(), "select 99;\n");
+        assert_eq!(state.status_message, "buffer edited");
+    }
+
+    #[test]
+    fn batch_done_applies_pset_options_and_output_file() {
+        let mut vars = pgx_db::meta::Vars::default();
+        vars.set_pset("null", Some("∅")).expect("pset null");
+        vars.set_pset("border", Some("2")).expect("pset border");
+        let mut state = AppState::default();
+        state.reduce(Action::DbEvent(DbEvent::BatchDone {
+            sets: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+            txn: "Idle".into(),
+            vars: Box::new(vars),
+            error: None,
+            last_sql: None,
+            cancelled: false,
+            output_file: Some("/tmp/pgx-out.csv".into()),
+        }));
+        assert_eq!(state.grid.null_text, "∅");
+        assert_eq!(state.grid.border, 2);
+        assert_eq!(
+            state.output_file.as_deref(),
+            Some(std::path::Path::new("/tmp/pgx-out.csv"))
+        );
+    }
+
+    #[test]
+    fn result_navigation_cycles_active_sets() {
+        let mut first =
+            pgx_db::result::ResultSet::new("SELECT 1".into(), std::time::Duration::ZERO);
+        first.columns = vec!["a".into()];
+        first.rows = vec![vec![Some("one".into())]];
+        let mut second =
+            pgx_db::result::ResultSet::new("SELECT 2".into(), std::time::Duration::ZERO);
+        second.columns = vec!["b".into()];
+        second.rows = vec![vec![Some("two".into())]];
+        let mut state = AppState {
+            results: vec![first, second],
+            grid: pgx_ui::results::GridState {
+                row: 0,
+                col: 0,
+                top: 0,
+                ..pgx_ui::results::GridState::default()
+            },
+            ..AppState::default()
+        };
+        assert_eq!(state.active_set().map(|s| s.columns[0].as_str()), Some("a"));
+        state.reduce(Action::ResultMove(1));
+        assert_eq!(state.result_index, 1);
+        assert_eq!(state.status_message, "result 2/2");
+        assert_eq!(state.active_set().map(|s| s.columns[0].as_str()), Some("b"));
+        state.reduce(Action::ResultMove(1));
+        assert_eq!(state.result_index, 0);
+        assert_eq!(state.status_message, "result 1/2");
+    }
+
+    #[test]
+    fn db_events_normalize_txn_labels() {
+        let mut state = AppState::default();
+        state.reduce(Action::DbEvent(DbEvent::Results {
+            sets: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+            txn: "InTransaction".into(),
+            sql: None,
+        }));
+        assert_eq!(state.txn, "in transaction");
+        state.reduce(Action::DbEvent(DbEvent::Error {
+            message: "boom".into(),
+            position: None,
+            buffer_start: 0,
+            txn: "Failed".into(),
+        }));
+        assert_eq!(state.txn, "failed");
+    }
+
+    #[test]
+    fn tab_create_focuses_editor() {
+        let mut state = AppState {
+            focus: Pane::Results,
+            ..AppState::default()
+        };
+        state.reduce(Action::TabCreate);
+        assert_eq!(state.focus, Pane::Editor);
     }
 
     #[test]

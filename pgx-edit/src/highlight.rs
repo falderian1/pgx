@@ -170,7 +170,8 @@ pub fn lex(source: &str) -> Vec<Token> {
             continue;
         }
 
-        i += 1;
+        let len = source[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += len;
         tokens.push(Token {
             start,
             end: i,
@@ -202,5 +203,18 @@ mod tests {
         let tokens = lex(source);
         assert_eq!(&source[tokens[0].start..tokens[0].end], "select");
         assert_eq!(&source[tokens[2].start..tokens[2].end], "id");
+    }
+
+    #[test]
+    fn unicode_source_tokens_stay_on_char_boundaries() {
+        let source = "select 'привет' as ∅, 'a'";
+        let tokens = lex(source);
+        for token in &tokens {
+            assert!(source.is_char_boundary(token.start));
+            assert!(source.is_char_boundary(token.end));
+            let _ = &source[token.start..token.end];
+        }
+        let empty = lex("∅");
+        assert_eq!(&"∅"[empty[0].start..empty[0].end], "∅");
     }
 }

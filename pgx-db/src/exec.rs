@@ -6,6 +6,7 @@ use crate::{
     result::ResultSet,
 };
 use std::{
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -39,6 +40,8 @@ pub enum DbEvent {
         sets: Vec<ResultSet>,
         elapsed: std::time::Duration,
         txn: String,
+        /// Resolved SQL that produced these sets (for `\g` / full COPY export).
+        sql: Option<String>,
     },
     Error {
         message: String,
@@ -49,6 +52,8 @@ pub enum DbEvent {
     Cancelled,
     Disconnected,
     CatalogSchemas(Vec<CatalogNode>),
+    /// Full catalog loaded in background for autocomplete.
+    CatalogLoaded(Vec<CatalogNode>),
     CatalogChildren {
         parent_id: String,
         nodes: Vec<CatalogNode>,
@@ -63,8 +68,29 @@ pub enum DbEvent {
         sets: Vec<ResultSet>,
         elapsed: std::time::Duration,
         txn: String,
-        vars: Vars,
+        vars: Box<Vars>,
         error: Option<String>,
+        /// SQL that ran during this batch (updates `last_sql` and source).
+        last_sql: Option<String>,
+        cancelled: bool,
+        /// Active `\o` redirection target after this batch.
+        output_file: Option<PathBuf>,
+    },
+    /// Intermediate `\watch` iteration that updates results while staying
+    /// in the running state.
+    WatchUpdate {
+        sets: Vec<ResultSet>,
+        elapsed: std::time::Duration,
+        txn: String,
+    },
+    /// Full-result COPY export finished in a background task.
+    ExportDone {
+        ok: bool,
+        message: String,
+    },
+    /// `\e`: hand the current editor buffer to `$EDITOR`.
+    EditRequest {
+        text: String,
     },
     /// `\x`: toggle expanded output, or set it explicitly.
     SetExpanded(Option<bool>),
@@ -153,26 +179,16 @@ impl DbConnection {
 
     pub async fn run(&self, sql: &str, cap: usize) -> Result<Vec<ResultSet>, DbError> {
         let started = Instant::now();
-        let verb = sql
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match verb.as_str() {
-            "begin" => self.set_txn("InTransaction"),
-            "commit" | "rollback" => self.set_txn("Idle"),
-            _ => {}
-        }
-
         let messages = match self.client.simple_query(sql).await {
             Ok(messages) => messages,
             Err(error) => {
-                if matches!(
-                    self.transaction_status().as_str(),
-                    "InTransaction" | "Failed"
-                ) {
-                    self.set_txn("Failed");
-                }
+                let current = self.transaction_status();
+                let next = txn_after(&current, sql);
+                self.set_txn(if next == "InTransaction" {
+                    "Failed"
+                } else {
+                    &next
+                });
                 let position =
                     error
                         .as_db_error()
@@ -187,6 +203,7 @@ impl DbConnection {
             }
         };
         let elapsed = started.elapsed();
+        self.set_txn(&txn_after(&self.transaction_status(), sql));
 
         let mut sets = Vec::new();
         let mut current: Option<ResultSet> = None;
@@ -229,6 +246,55 @@ impl DbConnection {
     }
 }
 
+/// Apply transaction-control statements in `sql` to `current`.
+/// Light scan over the splitter; ignores leading SQL comments.
+fn txn_after(current: &str, sql: &str) -> String {
+    let mut state = current.to_owned();
+    for statement in crate::splitter::split(sql) {
+        let text = strip_leading_comments(&statement.sql);
+        let mut words = text.split_whitespace().map(|word| {
+            word.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                .to_ascii_lowercase()
+        });
+        let first = words.next().unwrap_or_default();
+        let second = words.next().unwrap_or_default();
+        match first.as_str() {
+            "begin" => state = "InTransaction".into(),
+            "start" if second == "transaction" => state = "InTransaction".into(),
+            "commit" | "end" | "abort" | "rollback" => {
+                if first == "rollback" && second == "to" {
+                    if state == "Failed" {
+                        state = "InTransaction".into();
+                    }
+                } else {
+                    state = "Idle".into();
+                }
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+fn strip_leading_comments(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after
+                .split_once('\n')
+                .map(|(_, tail)| tail.trim_start())
+                .unwrap_or("");
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            match after.split_once("*/") {
+                Some((_, tail)) => rest = tail.trim_start(),
+                None => return "",
+            }
+        } else {
+            return rest;
+        }
+    }
+}
+
 fn make_rustls_connector(config: &ConnectionConfig) -> Result<MakeRustlsConnect, DbError> {
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
@@ -240,4 +306,32 @@ fn make_rustls_connector(config: &ConnectionConfig) -> Result<MakeRustlsConnect,
         .with_no_client_auth();
     let _ = config;
     Ok(MakeRustlsConnect::new(client_config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn txn_after_tracks_control_statements() {
+        assert_eq!(txn_after("Idle", "begin"), "InTransaction");
+        assert_eq!(
+            txn_after("Idle", "  -- note\n start transaction;"),
+            "InTransaction"
+        );
+        assert_eq!(txn_after("InTransaction", "commit"), "Idle");
+        assert_eq!(txn_after("InTransaction", "END"), "Idle");
+        assert_eq!(txn_after("InTransaction", "rollback"), "Idle");
+        assert_eq!(
+            txn_after("Failed", "rollback to savepoint x"),
+            "InTransaction"
+        );
+        assert_eq!(
+            txn_after("Idle", "/* c */ begin; select 1;"),
+            "InTransaction"
+        );
+        assert_eq!(txn_after("InTransaction", "begin; commit;"), "Idle");
+        assert_eq!(txn_after("InTransaction", "select 1"), "InTransaction");
+        assert_eq!(txn_after("Idle", "select 'begin'"), "Idle");
+    }
 }

@@ -223,11 +223,11 @@ async fn run_line(
         meta::commands::Outcome::Rows(sets) => {
             match output {
                 Some(path) => {
-                    for set in &sets {
-                        if let Err(error) = write_set_to_file(path, set) {
-                            eprintln!("pgx: {error}");
-                            return Step::Failed;
-                        }
+                    let format = pgx_db::export::Format::parse(vars.pset_format())
+                        .unwrap_or(pgx_db::export::Format::Csv);
+                    if let Err(error) = pgx_db::export::append_sets_to_file(path, &sets, format) {
+                        eprintln!("pgx: {error}");
+                        return Step::Failed;
                     }
                 }
                 None => {
@@ -241,21 +241,17 @@ async fn run_line(
         meta::commands::Outcome::Text(text) => {
             match output {
                 Some(path) => {
-                    if let Err(error) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                        .and_then(|mut file| {
-                            use std::io::Write;
-                            writeln!(file, "{text}")
-                        })
-                    {
+                    if let Err(error) = append_text_to_file(path, &text) {
                         eprintln!("pgx: {error}");
                         return Step::Failed;
                     }
                 }
                 None => println!("{text}"),
             }
+            Step::Ok
+        }
+        meta::commands::Outcome::Message(text) => {
+            println!("{text}");
             Step::Ok
         }
         meta::commands::Outcome::Error(message) => {
@@ -285,7 +281,14 @@ async fn run_line(
             }
         },
         meta::commands::Outcome::Output(path) => {
-            *output = path.map(std::path::PathBuf::from);
+            let next = path.map(std::path::PathBuf::from);
+            if let Some(target) = next.as_ref()
+                && let Err(error) = truncate_output(target)
+            {
+                eprintln!("pgx: {error}");
+                return Step::Failed;
+            }
+            *output = next;
             match output {
                 Some(path) => println!("output redirected to {}", path.display()),
                 None => println!("output restored to stdout"),
@@ -294,16 +297,16 @@ async fn run_line(
         }
         meta::commands::Outcome::Copy(args) => run_copy(connection, &args).await,
         meta::commands::Outcome::Watch(count) => {
-            eprintln!("pgx: \\watch {count} needs a query-history model (backlog)");
+            eprintln!("pgx: \\watch {count} is interactive only");
+            Step::Failed
+        }
+        meta::commands::Outcome::Run(_) => {
+            eprintln!("pgx: \\g is interactive only; repeat the SQL in the script");
             Step::Failed
         }
         meta::commands::Outcome::Edit => {
-            eprintln!("pgx: \\e needs an interactive editor handoff (backlog)");
+            eprintln!("pgx: \\e is interactive only");
             Step::Failed
-        }
-        meta::commands::Outcome::Pset(name, value) => {
-            eprintln!("pgx: \\pset {name}={value} recorded; rendering ignores it (backlog)");
-            Step::Ok
         }
     }
 }
@@ -343,10 +346,21 @@ async fn run_copy(connection: &DbConnection, args: &[String]) -> Step {
     }
 }
 
-/// Write one result set to a file in CSV.
-fn write_set_to_file(path: &std::path::Path, set: &ResultSet) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    pgx_db::export::write_set(&mut file, set, pgx_db::export::Format::Csv)
+fn append_text_to_file(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    writeln!(file, "{text}").map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Truncate an `\o` output target, failing clearly when it cannot be created.
+fn truncate_output(path: &std::path::Path) -> Result<(), String> {
+    std::fs::File::create(path)
+        .map(|_| ())
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))
 }
 
 /// Print a result set as aligned plain text, psql-style enough for scripts.

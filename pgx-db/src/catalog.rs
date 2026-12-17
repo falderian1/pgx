@@ -159,6 +159,62 @@ impl DbConnection {
         Ok(nodes)
     }
 
+    /// Load the whole completion catalog in bulk: schemas, relations,
+    /// functions, types and columns. Used once on connect/refresh so
+    /// autocomplete works before the user expands anything in the tree.
+    pub async fn load_catalog(&self) -> Result<Vec<CatalogNode>, DbError> {
+        const USER_NS: &str = "n.nspname <> 'pg_catalog' \
+             AND n.nspname <> 'information_schema' \
+             AND n.nspname NOT LIKE 'pg_%'";
+        let mut nodes = self.list_schemas().await?;
+        let queries = [
+            format!(
+                "SELECT n.nspname AS ns, c.relname AS name, c.relkind AS kind \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE {USER_NS} AND c.relkind IN ('r','v','m','S') \
+                 ORDER BY n.nspname, c.relname"
+            ),
+            format!(
+                "SELECT n.nspname AS ns, p.proname AS name, 'f' AS kind \
+                 FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE {USER_NS} ORDER BY n.nspname, p.proname"
+            ),
+            format!(
+                "SELECT n.nspname AS ns, t.typname AS name, 't' AS kind \
+                 FROM pg_catalog.pg_type t \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+                 JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
+                 WHERE {USER_NS} AND t.typtype = 'c' AND c.relkind = 'c' \
+                 ORDER BY n.nspname, t.typname"
+            ),
+            format!(
+                "SELECT n.nspname AS ns, c.relname AS rel, a.attname AS name \
+                 FROM pg_catalog.pg_attribute a \
+                 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE {USER_NS} AND a.attnum > 0 AND NOT a.attisdropped \
+                   AND c.relkind IN ('r','v','m','f','p') \
+                 ORDER BY n.nspname, c.relname, a.attnum"
+            ),
+        ];
+        for (index, sql) in queries.iter().enumerate() {
+            let sets = self.run(sql, CATALOG_CAP).await?;
+            if let Some(set) = sets.first() {
+                if index == 3 {
+                    nodes.extend(parse_bulk_columns(&set.rows, &set.columns));
+                } else {
+                    nodes.extend(parse_bulk_relations(&set.rows, &set.columns));
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        nodes.retain(|node| seen.insert(node.id.clone()));
+        sort_nodes(&mut nodes);
+        Ok(nodes)
+    }
+
     /// List children of `parent`, dispatching on [`parent.kind`](CatalogNode::kind).
     pub async fn list_children(&self, parent: &CatalogNode) -> Result<Vec<CatalogNode>, DbError> {
         match parent.kind {
@@ -528,6 +584,51 @@ fn parse_columns(
             Some(make_node(
                 format!("{ns}.{name}"),
                 Some(parent.id.clone()),
+                NodeKind::Column,
+                name,
+                false,
+            ))
+        })
+        .collect()
+}
+
+/// Parse bulk `ns`, `name`, `kind` rows into schema children.
+fn parse_bulk_relations(rows: &[Vec<Option<String>>], columns: &[String]) -> Vec<CatalogNode> {
+    rows.iter()
+        .filter_map(|row| {
+            let ns = cell_str(row, columns, "ns")?;
+            let name = cell_str(row, columns, "name")?;
+            let kind = match cell_str(row, columns, "kind").as_deref() {
+                Some("v") => NodeKind::View,
+                Some("m") => NodeKind::MatView,
+                Some("S") => NodeKind::Sequence,
+                Some("f") => NodeKind::Function,
+                Some("t") => NodeKind::Type,
+                _ => NodeKind::Table,
+            };
+            let has_children = matches!(kind, NodeKind::Table | NodeKind::View | NodeKind::MatView);
+            Some(make_node(
+                format!("{ns}.{name}"),
+                Some(ns),
+                kind,
+                name,
+                has_children,
+            ))
+        })
+        .collect()
+}
+
+/// Parse bulk `ns`, `rel`, `name` rows into Column nodes.
+fn parse_bulk_columns(rows: &[Vec<Option<String>>], columns: &[String]) -> Vec<CatalogNode> {
+    rows.iter()
+        .filter_map(|row| {
+            let ns = cell_str(row, columns, "ns")?;
+            let rel = cell_str(row, columns, "rel")?;
+            let name = cell_str(row, columns, "name")?;
+            let relation = format!("{ns}.{rel}");
+            Some(make_node(
+                format!("{relation}.{name}"),
+                Some(relation),
                 NodeKind::Column,
                 name,
                 false,

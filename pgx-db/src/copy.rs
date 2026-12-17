@@ -23,7 +23,22 @@ pub async fn copy_query_to_csv(
     query: &str,
     path: &Path,
 ) -> Result<u64, DbError> {
-    let wrapped = format!("COPY ({query}) TO STDOUT WITH (FORMAT csv, HEADER true)");
+    copy_query_to_file(connection, query, path, crate::export::Format::Csv).await
+}
+
+/// Stream `COPY (query) TO STDOUT` in CSV or TSV with a header row.
+pub async fn copy_query_to_file(
+    connection: &DbConnection,
+    query: &str,
+    path: &Path,
+    format: crate::export::Format,
+) -> Result<u64, DbError> {
+    let options = match format {
+        crate::export::Format::Tsv => "FORMAT csv, HEADER true, DELIMITER E'\\t'",
+        _ => "FORMAT csv, HEADER true",
+    };
+    let query = query.trim().trim_end_matches(';').trim_end();
+    let wrapped = format!("COPY ({query}) TO STDOUT WITH ({options})");
     copy_out_to_file(connection, &wrapped, path).await
 }
 

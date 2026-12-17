@@ -16,6 +16,27 @@ async fn connection() -> Option<DbConnection> {
 }
 
 #[tokio::test]
+async fn load_catalog_returns_relations_and_columns() {
+    let Some(connection) = connection().await else {
+        return;
+    };
+    let nodes = connection.load_catalog().await.expect("load catalog");
+    assert!(nodes.iter().any(|node| node.kind == NodeKind::Schema));
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.kind == NodeKind::Table && node.id == "public.t"),
+        "expected public.t in bulk catalog"
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.kind == NodeKind::Column && node.parent.as_deref() == Some("public.t")),
+        "expected columns of public.t in bulk catalog"
+    );
+}
+
+#[tokio::test]
 async fn lists_schemas_children_and_detail() {
     let Some(connection) = connection().await else {
         return;

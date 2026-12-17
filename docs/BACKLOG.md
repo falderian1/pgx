@@ -27,9 +27,9 @@ Deferred work. Nothing here goes into the current milestone.
 
 ## psql compatibility (deferred from M6)
 
-- `\c [dbname]` — switch database or user on the live connection; needs reconnect plumbing through `Action::Reconnect`.
-- `\g` / `\\gx` — re-run the previous SQL chunk, optionally expanded; needs a query-buffer model the editor does not have yet.
-- `\x` persistence — currently reports state only; the grid's own `x` toggle is the real switch until a shared output-mode flag exists.
+- Reconnect and `:connect` await the new connection inside the event loop; a slow/unreachable host freezes input until it fails. Move connect to a background task with a timeout.
+- `\x` persistence — grid and meta `\x` now share `grid.expanded`; still no separate per-connection expanded mode.
+- `\o` in TUI works for plain SQL and meta batches and persists; `\o` inside nested `\i` files is still ignored.
 - Bit-exact `psql` output comparison — M6 asserts semantic equivalence (fields, rows), not layout; raw psql is unavailable in the test environment.
 
 ## M6 done
@@ -53,8 +53,8 @@ Deferred work. Nothing here goes into the current milestone.
 
 ## Export and pager (M9 gaps)
 
-- `\watch N` repeats the last SQL line of the batch; a real implementation needs a query-history model.
-- `\e` ($EDITOR handoff) and `\pset` rendering (format/null/border affecting output) are not implemented; both report backlog status.
+- `\watch N` now re-runs the tracked previous query immediately and every N seconds, cancelable with Ctrl-c; default N (psql's 2s) still requires an explicit positive number.
+- `\pset` format/null/border drive grid rendering and `\o` output; aligned/unaligned formats fall back to CSV in redirected files.
 - OSC 52 clipboard path is escape-only; terminal support varies and cannot be verified headless.
 - Export writes next to the working directory with fixed names (`export.csv`); no path picker or format chooser beyond CSV in the TUI.
 - `\copy` accepts only the `table from|to 'file'` shape; full COPY option parsing (WITH clauses, DELIMITER, etc.) is not implemented.

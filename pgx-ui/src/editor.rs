@@ -10,6 +10,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use unicode_width::UnicodeWidthChar;
 
 /// Render the editor with line numbers, selection, cursor, and SQL highlighting.
 pub fn render(
@@ -47,7 +48,10 @@ pub fn render(
 
     let (sel_start, sel_end) = state.selection.range();
     let head = state.selection.head();
+    let head_line = state.buffer.line_of(head);
     let visible = inner.height as usize;
+    let left = state.left_col;
+    let text_w = (inner.width as usize).saturating_sub(4).max(1);
     let mut lines = Vec::with_capacity(visible);
 
     for line in state.scroll..(state.scroll + visible).min(state.buffer.line_count()) {
@@ -58,9 +62,24 @@ pub fn render(
             format!("{:>3} ", line + 1),
             Style::new().fg(theme.muted()),
         )];
+        let mut visual = 0usize;
 
         for (column, ch) in chars.iter().enumerate() {
             let index = start + column;
+            let width = ch.width().unwrap_or(0);
+            let char_start = visual;
+            visual += width;
+            if visual <= left {
+                continue;
+            }
+            if char_start >= left + text_w {
+                break;
+            }
+            if char_start < left {
+                // Wide character clipped by the left edge: pad with spaces.
+                spans.push(Span::raw(" ".repeat(visual - left)));
+                continue;
+            }
             let kind = tokens
                 .iter()
                 .find(|(from, to, _)| index >= *from && index < *to)
@@ -80,7 +99,7 @@ pub fn render(
             spans.push(Span::styled(ch.to_string(), style));
         }
 
-        if head == end && line + 1 == state.buffer.line_count() {
+        if head == end && line == head_line && visual >= left && visual < left + text_w {
             spans.push(Span::styled(
                 " ",
                 Style::new().bg(theme.accent()).fg(theme.background()),
@@ -116,10 +135,9 @@ pub fn char_at_point(state: &EditorState, area: Rect, x: u16, y: u16, scroll: us
     if line >= state.buffer.line_count() {
         return state.buffer.len_chars();
     }
-    let start = state.buffer.line_start(line);
-    let end = state.buffer.line_end(line);
-    let column = (x - inner.x).saturating_sub(4) as usize;
-    (start + column).min(end)
+    let column = usize::from(x - inner.x).saturating_sub(4);
+    let target = state.left_col + column;
+    state.buffer.char_at_visual_column(line, target)
 }
 
 /// Render the editor search prompt (/ pattern).
