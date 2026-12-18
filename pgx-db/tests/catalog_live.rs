@@ -1,4 +1,4 @@
-//! Read-only live checks for the schema browser. Gated on `PGX_TEST_URL`.
+//! Live checks for the schema browser. Gated on `PGX_TEST_URL`.
 //!
 //! Run with: `PGX_TEST_URL=postgres://... cargo test -p pgx-db --test catalog_live`
 
@@ -6,8 +6,10 @@ use pgx_db::{
     catalog::{CatalogNode, NodeKind},
     config::ConnectionConfig,
     exec::DbConnection,
+    meta::{Vars, commands, parse},
 };
-use std::{env, time::Duration};
+use std::{env, sync::OnceLock, time::Duration};
+use tokio::sync::Mutex as AsyncMutex;
 
 async fn connection() -> Option<DbConnection> {
     let url = env::var("PGX_TEST_URL").ok()?;
@@ -15,24 +17,53 @@ async fn connection() -> Option<DbConnection> {
     DbConnection::connect(&config).await.ok()
 }
 
+/// Apply the shared fixture once so the catalog assertions are independent of
+/// whatever tables the target database happens to contain.
+async fn setup_fixture() {
+    static SETUP: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    static DONE: OnceLock<Result<(), String>> = OnceLock::new();
+    let lock = SETUP.get_or_init(|| AsyncMutex::new(()));
+    let _guard = lock.lock().await;
+    if let Some(result) = DONE.get() {
+        result.clone().expect("fixture setup");
+        return;
+    }
+    let result = async {
+        let connection = connection().await.ok_or("no PGX_TEST_URL")?;
+        for line in parse(include_str!("fixtures/schema.sql")) {
+            if let commands::Outcome::Error(message) =
+                commands::execute(Some(&connection), &line, None, &mut Vars::default()).await
+            {
+                return Err(message);
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let _ = DONE.set(result.clone());
+    result.expect("fixture setup");
+}
+
 #[tokio::test]
 async fn load_catalog_returns_relations_and_columns() {
     let Some(connection) = connection().await else {
         return;
     };
+    setup_fixture().await;
     let nodes = connection.load_catalog().await.expect("load catalog");
     assert!(nodes.iter().any(|node| node.kind == NodeKind::Schema));
     assert!(
         nodes
             .iter()
-            .any(|node| node.kind == NodeKind::Table && node.id == "public.t"),
-        "expected public.t in bulk catalog"
+            .any(|node| node.kind == NodeKind::Table && node.id == "fixture.users"),
+        "expected fixture.users in bulk catalog"
     );
     assert!(
         nodes
             .iter()
-            .any(|node| node.kind == NodeKind::Column && node.parent.as_deref() == Some("public.t")),
-        "expected columns of public.t in bulk catalog"
+            .any(|node| node.kind == NodeKind::Column
+                && node.parent.as_deref() == Some("fixture.users")),
+        "expected columns of fixture.users in bulk catalog"
     );
 }
 

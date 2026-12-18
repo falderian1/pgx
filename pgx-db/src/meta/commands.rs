@@ -198,6 +198,29 @@ async fn list(connection: Option<&DbConnection>) -> Outcome {
 /// `\dt` / `\dv` / `\dm` / `\ds`: visible relations, optionally filtered by
 /// a name pattern. Like psql, the argument is a pattern, not a schema name;
 /// relations outside `search_path` stay hidden.
+/// Build a psql name-pattern filter. When the argument contains a dot,
+/// the part before it filters the schema and visibility is relaxed, matching
+/// psql's `\dt schema.name` behavior; otherwise the argument filters the
+/// object name within the visible `search_path`.
+fn name_filter(
+    schema_expr: &str,
+    name_expr: &str,
+    visibility: &str,
+    arg: Option<&String>,
+) -> String {
+    match arg {
+        None => visibility.to_owned(),
+        Some(pattern) => match split_name(pattern) {
+            (Some(schema), name) => format!(
+                "{schema_expr} LIKE {} AND {name_expr} LIKE {}",
+                like_pattern(&schema),
+                like_pattern(&name)
+            ),
+            (None, name) => format!("{visibility} AND {name_expr} LIKE {}", like_pattern(&name)),
+        },
+    }
+}
+
 async fn list_relations(
     connection: Option<&DbConnection>,
     kind: &str,
@@ -215,10 +238,7 @@ async fn list_relations(
         .map(|k| format!("'{k}'"))
         .collect::<Vec<_>>()
         .join(",");
-    let pattern = match arg {
-        Some(pattern) => format!(" AND c.relname LIKE {}", like_pattern(pattern)),
-        None => String::new(),
-    };
+    let filter = name_filter("n.nspname", "c.relname", VISIBILITY, arg);
     let sql = format!(
         "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", \
          pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\" \
@@ -226,10 +246,10 @@ async fn list_relations(
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind IN ({list}) \
            AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-           AND {visible}{pattern} \
+           AND ({filter}) \
          ORDER BY 1, 2",
-        visible = VISIBILITY,
-        pattern = pattern,
+        list = list,
+        filter = filter,
     );
     match query(connection, &sql).await {
         Ok(set) => Outcome::Rows(vec![set]),
@@ -238,10 +258,12 @@ async fn list_relations(
 }
 
 async fn list_indexes(connection: Option<&DbConnection>, arg: Option<&String>) -> Outcome {
-    let pattern = match arg {
-        Some(pattern) => format!(" AND ic.relname LIKE {}", like_pattern(pattern)),
-        None => String::new(),
-    };
+    let filter = name_filter(
+        "n.nspname",
+        "ic.relname",
+        "pg_catalog.pg_table_is_visible(ic.oid)",
+        arg,
+    );
     let sql = format!(
         "SELECT n.nspname AS \"Schema\", ic.relname AS \"Name\", \
          pg_catalog.pg_get_userbyid(tc.relowner) AS \"Owner\" \
@@ -250,9 +272,9 @@ async fn list_indexes(connection: Option<&DbConnection>, arg: Option<&String>) -
          JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = ic.relnamespace \
          WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
-           AND pg_catalog.pg_table_is_visible(ic.oid){pattern} \
+           AND ({filter}) \
          ORDER BY 1, 2",
-        pattern = pattern,
+        filter = filter,
     );
     match query(connection, &sql).await {
         Ok(set) => Outcome::Rows(vec![set]),
@@ -270,10 +292,12 @@ async fn list_schemas(connection: Option<&DbConnection>) -> Outcome {
 }
 
 async fn list_functions(connection: Option<&DbConnection>, arg: Option<&String>) -> Outcome {
-    let pattern = match arg {
-        Some(pattern) => format!(" AND p.proname LIKE {}", like_pattern(pattern)),
-        None => String::new(),
-    };
+    let filter = name_filter(
+        "n.nspname",
+        "p.proname",
+        "pg_catalog.pg_function_is_visible(p.oid)",
+        arg,
+    );
     let sql = format!(
         "SELECT n.nspname AS \"Schema\", p.proname AS \"Name\", \
          pg_catalog.pg_get_function_arguments(p.oid) AS \"Arguments\", \
@@ -281,9 +305,9 @@ async fn list_functions(connection: Option<&DbConnection>, arg: Option<&String>)
          FROM pg_catalog.pg_proc p \
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
          WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
-           AND pg_catalog.pg_function_is_visible(p.oid){pattern} \
+           AND ({filter}) \
          ORDER BY 1, 2",
-        pattern = pattern,
+        filter = filter,
     );
     match query(connection, &sql).await {
         Ok(set) => Outcome::Rows(vec![set]),
@@ -331,9 +355,16 @@ fn split_name(name: &str) -> (Option<String>, String) {
 /// psql's visibility test: `pg_table_is_visible` covers every relkind here.
 const VISIBILITY: &str = "pg_catalog.pg_table_is_visible(c.oid)";
 
-/// `\dt` / `\dv` / `\dm` / `\ds` pattern: `*` becomes `%`, quotes doubled.
+/// `\dt` / `\dv` / `\dm` / `\ds` pattern: `*` becomes `%`, `?` becomes
+/// `_`, quotes doubled. A leading `schema.` part filters the schema too.
 fn like_pattern(pattern: &str) -> String {
-    format!("'{}'", pattern.replace('\'', "''").replace('*', "%"))
+    format!(
+        "'{}'",
+        pattern
+            .replace('\'', "''")
+            .replace('*', "%")
+            .replace('?', "_")
+    )
 }
 
 pub fn help_text() -> String {

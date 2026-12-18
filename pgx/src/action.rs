@@ -26,7 +26,7 @@ use pgx_ui::results::GridState;
 use pgx_ui::tabs::TabsState;
 use pgx_ui::tree::{TreeNode, TreeState};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -237,6 +237,8 @@ pub struct AppState {
     pub editor_searching: bool,
     pub editor_search: String,
     pub tree_nodes: HashMap<String, CatalogNode>,
+    /// Nodes whose children were fetched or bulk-loaded completely.
+    pub tree_loaded: HashSet<String>,
     pub pending_tree_refresh: bool,
     pub pending_tree_detail: Option<String>,
     pub pending_tree_children: Option<String>,
@@ -332,6 +334,7 @@ impl Default for AppState {
             editor_searching: false,
             editor_search: String::new(),
             tree_nodes: HashMap::new(),
+            tree_loaded: HashSet::new(),
             pending_tree_refresh: false,
             pending_tree_detail: None,
             pending_tree_children: None,
@@ -586,8 +589,8 @@ impl AppState {
                 }
             }
             Action::GridCopyRow => {
-                if let Some(set) = self.first_set() {
-                    let row = &set.rows[self.grid.row.min(set.rows.len().saturating_sub(1))];
+                if let Some(set) = self.first_set().filter(|set| !set.rows.is_empty()) {
+                    let row = &set.rows[self.grid.row.min(set.rows.len() - 1)];
                     let joined = row
                         .iter()
                         .map(|value| value.clone().unwrap_or_else(|| "null".into()))
@@ -595,8 +598,10 @@ impl AppState {
                         .join(",");
                     self.pending_clipboard = Some(joined);
                     self.status_message = "row copied".into();
-                    self.dirty = true;
+                } else {
+                    self.status_message = "no row to copy".into();
                 }
+                self.dirty = true;
             }
             Action::GridInspect(open) => {
                 self.grid.inspecting = open;
@@ -824,10 +829,11 @@ impl AppState {
             }
             Action::TreeToggle => {
                 let id = self.tree.selected.clone();
+                let loaded = self.tree_loaded.contains(&id);
                 if let Some(node) = self.tree.find_mut(&id) {
                     let will_expand = !node.expanded;
                     node.expanded = will_expand;
-                    let needs_load = will_expand && node.children.is_empty() && !node.leaf;
+                    let needs_load = will_expand && !node.leaf && !loaded;
                     if needs_load && self.connected {
                         self.pending_tree_children = Some(id.clone());
                         self.status_message = "loading...".into();
@@ -894,7 +900,18 @@ impl AppState {
                 }
             }
             Action::TreeInsertSelect => {
-                if let Some(sql) = self.tree.insert_select_sql(&self.tree.selected) {
+                let selected = self.tree.selected.clone();
+                let is_non_relation = self.tree_nodes.get(&selected).is_some_and(|node| {
+                    !matches!(
+                        node.kind,
+                        pgx_db::catalog::NodeKind::Table
+                            | pgx_db::catalog::NodeKind::View
+                            | pgx_db::catalog::NodeKind::MatView
+                    )
+                });
+                if is_non_relation {
+                    self.status_message = "select a table or view to insert SELECT".into();
+                } else if let Some(sql) = self.tree.insert_select_sql(&selected) {
                     let text = self.editor.buffer.text();
                     let prefix = if text.is_empty() || text.ends_with('\n') {
                         ""
@@ -906,8 +923,8 @@ impl AppState {
                         Command::InsertText(format!("{prefix}{sql}\n")),
                     );
                     self.status_message = "SELECT inserted".into();
-                    self.dirty = true;
                 }
+                self.dirty = true;
             }
             Action::TreeDetail => {
                 if self.connected && !self.tree.selected.is_empty() {
@@ -1354,7 +1371,10 @@ impl AppState {
                 self.space_prefix = !self.space_prefix;
                 self.dirty = true;
             }
-            Action::Run(whole) => self.start_run(whole, false),
+            Action::Run(whole) => {
+                let confirm = self.pending_confirm.is_some();
+                self.start_run(whole, confirm);
+            }
             Action::RunConfirmed => self.start_run(false, true),
             Action::HelpOpen => {
                 self.help_open = true;
@@ -1405,8 +1425,12 @@ impl AppState {
                         }
                         Key::Esc => {
                             self.completion.close();
-                            self.dirty = true;
-                            return;
+                            // In Insert mode the same Esc also leaves Insert;
+                            // only Normal mode consumes it to close the popup.
+                            if self.editor.mode != EditorMode::Insert {
+                                self.dirty = true;
+                                return;
+                            }
                         }
                         _ => self.completion.close(),
                     }
@@ -1417,9 +1441,28 @@ impl AppState {
                     return;
                 }
                 self.editor_key(key);
-                // Typing in insert mode re-ranks an open popup.
-                if self.completion.open && self.editor.mode == EditorMode::Insert {
-                    self.refresh_completion();
+                // Typing in Insert mode opens the popup (or re-ranks it)
+                // once there is an identifier prefix or a trailing dot.
+                if self.editor.mode == EditorMode::Insert {
+                    let typing = match key {
+                        Key::Char(ch) => {
+                            ch.is_alphanumeric() || ch == '_' || ch == '"' || ch == '.'
+                        }
+                        Key::Backspace => true,
+                        _ => false,
+                    };
+                    if typing {
+                        let head = self.editor.selection.head();
+                        let before = self.editor.buffer.slice(0, head);
+                        let has_prefix = !trailing_prefix(&before).is_empty();
+                        let qualified =
+                            matches!(context::classify(&before), Context::SchemaQualified(_));
+                        if has_prefix || qualified {
+                            self.refresh_completion();
+                        } else if self.completion.open {
+                            self.completion.close();
+                        }
+                    }
                 }
                 self.dirty = true;
             }
@@ -1439,6 +1482,8 @@ impl AppState {
                 self.dirty = true;
             }
             Action::EditorCommand(command) => {
+                // Paste and external edits must not leave a stale popup open.
+                self.completion.close();
                 command::apply(&mut self.editor, command);
                 self.dirty = true;
             }
@@ -1827,7 +1872,8 @@ impl AppState {
             "q" | "quit" => self.request_quit(),
             "run" => {
                 let whole = matches!(parts.next(), Some("all") | Some("buffer"));
-                self.start_run(whole, false);
+                let confirm = self.pending_confirm.is_some();
+                self.start_run(whole, confirm);
             }
             "cancel" => {
                 if self.running {
@@ -2152,10 +2198,12 @@ impl AppState {
                 for node in nodes {
                     self.tree_nodes.insert(node.id.clone(), node);
                 }
+                self.rebuild_tree_from_catalog();
                 self.rebuild_completion_snapshot();
             }
             DbEvent::CatalogChildren { parent_id, nodes } => {
                 self.apply_tree_children(&parent_id, nodes);
+                self.tree_loaded.insert(parent_id);
                 self.status_message = "schema expanded".into();
             }
             DbEvent::CatalogDetail { id: _, text } => {
@@ -2269,6 +2317,7 @@ impl AppState {
 
     fn set_tree_roots(&mut self, nodes: Vec<CatalogNode>) {
         self.tree_nodes.clear();
+        self.tree_loaded.clear();
         let mut roots = Vec::new();
         for node in nodes {
             roots.push(Self::catalog_to_tree(&node));
@@ -2296,6 +2345,74 @@ impl AppState {
         self.tree.clamp(20);
     }
 
+    /// Rebuild the schema forest from the bulk completion catalog so `/`
+    /// filtering searches every loaded relation and column, not only nodes
+    /// the user expanded by hand. Expanded flags and selection survive.
+    fn rebuild_tree_from_catalog(&mut self) {
+        fn collect_expanded(nodes: &[TreeNode], out: &mut HashSet<String>) {
+            for node in nodes {
+                if node.expanded {
+                    out.insert(node.id.clone());
+                }
+                collect_expanded(&node.children, out);
+            }
+        }
+        fn build(
+            node: &CatalogNode,
+            by_parent: &HashMap<Option<String>, Vec<CatalogNode>>,
+            expanded: &HashSet<String>,
+        ) -> TreeNode {
+            let children = by_parent
+                .get(&Some(node.id.clone()))
+                .map(|list| {
+                    list.iter()
+                        .map(|child| build(child, by_parent, expanded))
+                        .collect()
+                })
+                .unwrap_or_default();
+            TreeNode {
+                id: node.id.clone(),
+                label: node.label.clone(),
+                leaf: !node.has_children,
+                expanded: expanded.contains(&node.id),
+                children,
+            }
+        }
+        let mut expanded = HashSet::new();
+        collect_expanded(&self.tree.roots, &mut expanded);
+        let mut by_parent: HashMap<Option<String>, Vec<CatalogNode>> = HashMap::new();
+        for node in self.tree_nodes.values() {
+            by_parent
+                .entry(node.parent.clone())
+                .or_default()
+                .push(node.clone());
+        }
+        for list in by_parent.values_mut() {
+            list.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        let roots = by_parent
+            .get(&None)
+            .map(|list| {
+                list.iter()
+                    .map(|node| {
+                        // Bulk schemas already carry all direct children.
+                        self.tree_loaded.insert(node.id.clone());
+                        build(node, &by_parent, &expanded)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.tree.set_roots(roots);
+        let visible = self.tree.visible();
+        if !visible.iter().any(|(id, _)| id == &self.tree.selected) {
+            self.tree.selected = visible
+                .first()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
+        }
+        self.tree.top = 0;
+    }
+
     /// Rebuild the completion snapshot from every node loaded so far.
     /// Cheap: only loaded nodes are candidates until deeper loads land.
     fn rebuild_completion_snapshot(&mut self) {
@@ -2304,9 +2421,15 @@ impl AppState {
     }
 
     fn catalog_to_tree(node: &CatalogNode) -> TreeNode {
+        let label = match node.kind {
+            pgx_db::catalog::NodeKind::Index => format!("{} (index)", node.label),
+            pgx_db::catalog::NodeKind::Constraint => format!("{} (constraint)", node.label),
+            pgx_db::catalog::NodeKind::Trigger => format!("{} (trigger)", node.label),
+            _ => node.label.clone(),
+        };
         TreeNode {
             id: node.id.clone(),
-            label: node.label.clone(),
+            label,
             leaf: !node.has_children,
             expanded: false,
             children: Vec::new(),
@@ -2912,6 +3035,86 @@ mod tests {
     }
 
     #[test]
+    fn catalog_loaded_lets_tree_filter_find_unexpanded_columns() {
+        use pgx_db::catalog::{NodeKind, make_node};
+        let mut state = AppState {
+            connected: true,
+            ..AppState::default()
+        };
+        let schema = make_node(
+            "fixture".into(),
+            None,
+            NodeKind::Schema,
+            "fixture".into(),
+            true,
+        );
+        state.reduce(Action::DbEvent(DbEvent::CatalogSchemas(vec![
+            schema.clone(),
+        ])));
+        let table = make_node(
+            "fixture.users".into(),
+            Some("fixture".into()),
+            NodeKind::Table,
+            "users".into(),
+            true,
+        );
+        let email = make_node(
+            "fixture.users.email".into(),
+            Some("fixture.users".into()),
+            NodeKind::Column,
+            "email".into(),
+            false,
+        );
+        state.reduce(Action::DbEvent(DbEvent::CatalogLoaded(vec![
+            schema, table, email,
+        ])));
+        // Bulk-loaded schema already carries children: expanding needs no fetch.
+        state.tree.selected = "fixture".into();
+        state.reduce(Action::TreeToggle);
+        assert!(state.pending_tree_children.is_none());
+        assert!(
+            state
+                .tree
+                .visible()
+                .iter()
+                .any(|(id, _)| id == "fixture.users")
+        );
+        // Filter reaches unexpanded columns while keeping ancestors.
+        state.tree.filter = "email".into();
+        let visible = state.tree.visible();
+        assert!(visible.iter().any(|(id, _)| id == "fixture.users.email"));
+        assert!(visible.iter().any(|(id, _)| id == "fixture.users"));
+        assert!(visible.iter().any(|(id, _)| id == "fixture"));
+        // Expanding a relation still fetches indexes/constraints/triggers.
+        state.tree.filter.clear();
+        state.tree.selected = "fixture.users".into();
+        state.reduce(Action::TreeToggle);
+        assert_eq!(
+            state.pending_tree_children.as_deref(),
+            Some("fixture.users")
+        );
+    }
+
+    #[test]
+    fn tree_insert_select_rejects_columns() {
+        use pgx_db::catalog::{NodeKind, make_node};
+        let mut state = AppState::default();
+        let column = make_node(
+            "public.users.email".into(),
+            Some("public.users".into()),
+            NodeKind::Column,
+            "email".into(),
+            false,
+        );
+        state.tree_nodes.insert(column.id.clone(), column);
+        state.tree.selected = "public.users.email".into();
+        state.editor = pgx_edit::editor::EditorState::new("select 1;");
+        state.reduce(Action::TreeInsertSelect);
+        assert_eq!(state.editor.buffer.text(), "select 1;");
+        assert!(state.status_message.contains("table or view"));
+    }
+
+    #[test]
     fn tree_insert_select_adds_newlines() {
         let mut state = AppState::default();
         state.tree.selected = "public.users".into();
@@ -2964,6 +3167,33 @@ mod tests {
         state.reduce(Action::RunConfirmed);
         assert!(state.pending_confirm.is_none());
         assert!(state.pending_run.is_some());
+    }
+
+    #[test]
+    fn repeated_run_confirms_pending_dangerous_statement() {
+        let mut state = AppState {
+            connected: true,
+            ..AppState::default()
+        };
+        state.editor = pgx_edit::editor::EditorState::new("delete from t");
+        state.reduce(Action::Run(false));
+        assert!(state.pending_confirm.is_some());
+        assert!(state.pending_run.is_none());
+        state.reduce(Action::Run(false));
+        assert!(state.pending_confirm.is_none());
+        assert!(state.pending_run.is_some());
+
+        // Editing to a different dangerous statement still re-prompts.
+        let mut state = AppState {
+            connected: true,
+            ..AppState::default()
+        };
+        state.editor = pgx_edit::editor::EditorState::new("delete from t");
+        state.reduce(Action::Run(false));
+        state.editor = pgx_edit::editor::EditorState::new("drop table u");
+        state.reduce(Action::Run(false));
+        assert!(state.pending_confirm.is_some());
+        assert!(state.pending_run.is_none());
     }
 
     #[test]
@@ -3087,6 +3317,19 @@ mod tests {
         state.reduce(Action::ResultMove(1));
         assert_eq!(state.result_index, 0);
         assert_eq!(state.status_message, "result 1/2");
+    }
+
+    #[test]
+    fn grid_copy_row_handles_empty_result_without_panicking() {
+        let mut empty = pgx_db::result::ResultSet::new("SELECT".into(), std::time::Duration::ZERO);
+        empty.columns = vec!["a".into()];
+        let mut state = AppState {
+            results: vec![empty],
+            ..AppState::default()
+        };
+        state.reduce(Action::GridCopyRow);
+        assert_eq!(state.status_message, "no row to copy");
+        assert!(state.pending_clipboard.is_none());
     }
 
     #[test]
@@ -3466,6 +3709,60 @@ mod tests {
     fn scenario_29_string_literal_does_not_panic() {
         let state = completion_state("select 'from users' ", vec![table("public", "users")]);
         let _ = &state;
+    }
+
+    #[test]
+    fn typing_in_insert_mode_opens_completion_popup() {
+        use pgx_edit::keymap::Key;
+        let mut state = completion_state(
+            "select * from ",
+            vec![table("public", "users"), column("public.users", "user_id")],
+        );
+        state.editor.set_mode(pgx_edit::mode::Mode::Insert);
+        state.completion.close();
+        state.reduce(Action::EditorKey(Key::Char('u')));
+        assert!(state.completion.open, "typing should open completion");
+        assert_eq!(state.completion.prefix, "u");
+        assert!(labels(&state).contains(&"users".to_owned()));
+        // After FROM only relations are offered, not keywords or columns.
+        assert!(!labels(&state).contains(&"USER".to_owned()));
+        assert!(!labels(&state).contains(&"user_id".to_owned()));
+        state.reduce(Action::EditorKey(Key::Char('s')));
+        assert!(state.completion.open);
+        assert_eq!(state.completion.prefix, "us");
+        assert!(labels(&state).contains(&"users".to_owned()));
+        // Space leaves the identifier and closes the popup.
+        state.reduce(Action::EditorKey(Key::Char(' ')));
+        assert!(!state.completion.open);
+        // Typing again reopens it, and one Esc closes it and exits Insert.
+        state.reduce(Action::EditorKey(Key::Char('x')));
+        assert!(state.completion.open);
+        state.reduce(Action::EditorKey(Key::Esc));
+        assert!(!state.completion.open);
+        assert_eq!(state.editor.mode, pgx_edit::mode::Mode::Normal);
+    }
+
+    #[test]
+    fn typing_dot_opens_schema_completion_and_paste_does_not() {
+        use pgx_edit::keymap::Key;
+        let mut state = completion_state(
+            "select * from ",
+            vec![table("public", "users"), table("public", "orders")],
+        );
+        state.editor.set_mode(pgx_edit::mode::Mode::Insert);
+        state.completion.close();
+        for ch in "public.".chars() {
+            state.reduce(Action::EditorKey(Key::Char(ch)));
+        }
+        assert!(state.completion.open);
+        assert!(labels(&state).contains(&"users".to_owned()));
+        // Bracketed paste is a single edit and must not open a popup.
+        state.editor.set_mode(pgx_edit::mode::Mode::Insert);
+        state.completion.close();
+        state.reduce(Action::EditorCommand(
+            pgx_edit::command::Command::InsertText("use".into()),
+        ));
+        assert!(!state.completion.open);
     }
 
     #[test]

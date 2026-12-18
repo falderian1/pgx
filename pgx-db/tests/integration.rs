@@ -30,6 +30,20 @@ async fn mixed_multi_statement_script() {
 }
 
 #[tokio::test]
+async fn zero_row_select_preserves_columns() {
+    let Some(connection) = connection().await else {
+        return;
+    };
+    let sets = connection
+        .run("select 1 as a, 'x' as b where false", 100)
+        .await
+        .expect("zero-row query succeeds");
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].columns, ["a", "b"]);
+    assert!(sets[0].rows.is_empty());
+}
+
+#[tokio::test]
 async fn cancel_pg_sleep_under_200ms() {
     let Some(connection) = connection().await else {
         return;

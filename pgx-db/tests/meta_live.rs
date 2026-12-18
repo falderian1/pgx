@@ -18,6 +18,10 @@ async fn connection() -> Option<DbConnection> {
     DbConnection::connect(&config).await.ok()
 }
 
+async fn plain_connection() -> Option<DbConnection> {
+    connection().await
+}
+
 /// Create the fixture once; parallel tests must not drop it underneath
 /// each other. A mutex serialises the first creation across threads.
 async fn setup_once() -> Result<(), String> {
@@ -100,6 +104,25 @@ async fn tier1_listing_commands() {
     let rows = rows_of(run_cmd(&connection, "\\dt user*").await);
     let users = find(&rows, &["Schema", "Name"], "users");
     assert!(users.is_some(), "\\dt user* must list users, got {rows:?}");
+
+    // A schema-qualified pattern matches psql: it filters the schema even
+    // when that schema is outside this connection's search_path.
+    let raw = plain_connection().await.expect("plain connection");
+    let rows = rows_of(run_cmd(&raw, "\\dt fixture.*").await);
+    assert!(
+        find(&rows, &["Schema", "Name"], "users").is_some(),
+        "\\dt fixture.* must list fixture.users, got {rows:?}"
+    );
+    let rows = rows_of(run_cmd(&raw, "\\dt fixture.us?rs").await);
+    assert!(
+        find(&rows, &["Schema", "Name"], "users").is_some(),
+        "\\dt ? wildcard must match one character, got {rows:?}"
+    );
+    let rows = rows_of(run_cmd(&raw, "\\di fixture.*").await);
+    assert!(
+        find(&rows, &["Schema", "Name"], "orders_user_idx").is_some(),
+        "\\di fixture.* must list fixture indexes, got {rows:?}"
+    );
 
     // \dv includes the fixture view.
     let rows = rows_of(run_cmd(&connection, "\\dv").await);

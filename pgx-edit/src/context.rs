@@ -33,13 +33,35 @@ pub fn classify(text_before_cursor: &str) -> Context {
         }
     }
 
-    // Relation context: cursor sits directly after FROM or JOIN.
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.ends_with("FROM") || upper.ends_with("JOIN") {
+    // Relation context: cursor sits directly after FROM or JOIN, or in the
+    // partial relation name being typed there.
+    if ends_with_word(trimmed, "FROM") || ends_with_word(trimmed, "JOIN") {
         return Context::Relation;
+    }
+    if !text_before_cursor.ends_with(char::is_whitespace)
+        && let Some(word) = trailing_word(trimmed)
+        && !word.contains('.')
+    {
+        let before = trimmed[..trimmed.len() - word.len()].trim_end();
+        if ends_with_word(before, "FROM") || ends_with_word(before, "JOIN") {
+            return Context::Relation;
+        }
     }
 
     Context::General
+}
+
+fn ends_with_word(text: &str, keyword: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    if !upper.ends_with(keyword) {
+        return false;
+    }
+    let start = text.len() - keyword.len();
+    start == 0
+        || !text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
 }
 
 /// Collect `alias -> relation` pairs from FROM/JOIN clauses.
@@ -197,6 +219,14 @@ mod tests {
     #[test]
     fn after_join_is_relation() {
         assert_eq!(classify("a join "), Context::Relation);
+    }
+
+    #[test]
+    fn typing_partial_relation_name_after_from_is_relation() {
+        assert_eq!(classify("select * from use"), Context::Relation);
+        assert_eq!(classify("select * from users join ord"), Context::Relation);
+        assert_eq!(classify("select * from users "), Context::General);
+        assert_eq!(classify("select * fromuser"), Context::General);
     }
 
     #[test]

@@ -235,7 +235,15 @@ impl DbConnection {
                     set.command_tag = format!("{rows} rows");
                     sets.push(set);
                 }
-                SimpleQueryMessage::RowDescription(_) => {}
+                SimpleQueryMessage::RowDescription(columns) => {
+                    let set = current.get_or_insert_with(|| ResultSet::new(String::new(), elapsed));
+                    if set.columns.is_empty() {
+                        set.columns = columns
+                            .iter()
+                            .map(|column| column.name().to_owned())
+                            .collect();
+                    }
+                }
                 _ => {}
             }
         }

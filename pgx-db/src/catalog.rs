@@ -104,7 +104,6 @@ fn parse_children(
             None => continue,
         };
         let ns = cell_str(row, columns, "ns").unwrap_or_else(|| parent.id.clone());
-        let id = format!("{ns}.{name}");
         let kind = if col == "columns" {
             NodeKind::Column
         } else {
@@ -120,6 +119,14 @@ fn parse_children(
                 Some("g") => NodeKind::Trigger,
                 _ => NodeKind::Table,
             }
+        };
+        // A relation's primary-key index and constraint share a name; keep
+        // their ids distinct so tree selection targets the right row.
+        let id = match kind {
+            NodeKind::Index => format!("{ns}.{name}#i"),
+            NodeKind::Constraint => format!("{ns}.{name}#c"),
+            NodeKind::Trigger => format!("{ns}.{name}#g"),
+            _ => format!("{ns}.{name}"),
         };
         let has_children = matches!(kind, NodeKind::Table | NodeKind::View | NodeKind::MatView);
         if !seen.insert(id.clone()) {
@@ -702,6 +709,25 @@ mod tests {
         assert_eq!(nodes[2].kind, NodeKind::MatView);
         assert_eq!(nodes[3].kind, NodeKind::Sequence);
         assert!(!nodes[3].has_children);
+    }
+
+    #[test]
+    fn relation_child_ids_distinguish_index_and_constraint() {
+        let columns = cols(&["name", "kind", "ns"]);
+        let rows = vec![row(&["users_pkey", "i", "fixture.users"])];
+        let parent = make_node(
+            "fixture.users".into(),
+            Some("fixture".into()),
+            NodeKind::Table,
+            "users".into(),
+            true,
+        );
+        let indexes = parse_children(&rows, &columns, &parent, "rel");
+        let constraint_rows = vec![row(&["users_pkey", "c", "fixture.users"])];
+        let constraints = parse_children(&constraint_rows, &columns, &parent, "rel");
+        assert_eq!(indexes[0].id, "fixture.users.users_pkey#i");
+        assert_eq!(constraints[0].id, "fixture.users.users_pkey#c");
+        assert_ne!(indexes[0].id, constraints[0].id);
     }
 
     #[test]
