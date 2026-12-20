@@ -46,20 +46,22 @@ pub fn apply(state: &mut EditorState, command: Command) {
         }
         Command::InsertBefore => {
             state.pending_operator = None;
-            let start = state.selection.range().0;
-            state.set_selection(Selection::point(start));
+            let head = state.buffer.snap_grapheme_boundary(state.selection.head());
+            state.set_selection(Selection::point(head));
             state.set_mode(Mode::Insert);
         }
         Command::InsertAfter => {
             state.pending_operator = None;
-            let mut end = state.selection.range().1;
-            // Append after the character under the cursor, unless already at
-            // the line end (Helix semantics).
-            let line_end = state.buffer.line_end(state.buffer.line_of(end));
-            if end < line_end {
-                end += 1;
-            }
-            state.set_selection(Selection::point(end));
+            // Insert after the character/grapheme under the cursor head,
+            // unless already at the line end (Helix semantics).
+            let head = state.buffer.snap_grapheme_boundary(state.selection.head());
+            let line_end = state.buffer.line_end(state.buffer.line_of(head));
+            let target = if head < line_end {
+                state.buffer.next_grapheme_boundary(head).min(line_end)
+            } else {
+                head
+            };
+            state.set_selection(Selection::point(target));
             state.set_mode(Mode::Insert);
         }
         Command::InsertLineStart => {
@@ -100,16 +102,27 @@ pub fn apply(state: &mut EditorState, command: Command) {
         Command::AwaitChar(_) => {}
         Command::InsertText(text) => {
             state.pending_operator = None;
-            let index = state.selection.range().1;
-            state.insert_text(index, &text);
+            let (start, end) = state.selection.range();
+            if start < end || !text.is_empty() {
+                state.begin_change();
+                if start < end {
+                    state.buffer.remove(start, end);
+                }
+                if !text.is_empty() {
+                    state.buffer.insert_str(start, &text);
+                }
+                let caret = start + text.chars().count();
+                state.set_selection(Selection::point(caret));
+            }
         }
         Command::DeleteBackward => {
             state.pending_operator = None;
             let head = state.selection.head();
             if head > 0 {
+                let start = state.buffer.prev_grapheme_boundary(head);
                 let mode = state.mode;
                 state.set_selection(Selection {
-                    anchor: head - 1,
+                    anchor: start,
                     head,
                 });
                 operator::apply(state, Operator::Delete);
@@ -120,13 +133,17 @@ pub fn apply(state: &mut EditorState, command: Command) {
             state.pending_operator = None;
             let head = state.selection.head();
             if head < state.buffer.len_chars() {
-                let mode = state.mode;
-                state.set_selection(Selection {
-                    anchor: head,
-                    head: head + 1,
-                });
-                operator::apply(state, Operator::Delete);
-                state.set_mode(mode);
+                let start = state.buffer.snap_grapheme_boundary(head);
+                let end = state.buffer.next_grapheme_boundary(start);
+                if start < end {
+                    let mode = state.mode;
+                    state.set_selection(Selection {
+                        anchor: start,
+                        head: end,
+                    });
+                    operator::apply(state, Operator::Delete);
+                    state.set_mode(mode);
+                }
             }
         }
         // Search is driven by the app state machine with a prompt.
@@ -139,14 +156,15 @@ fn apply_motion(state: &mut EditorState, motion: Motion) {
     let before = state.selection.head();
     let moved = motion::apply(&state.buffer, state.selection, state.mode, motion);
 
-    let target_selection = if matches!(motion, Motion::SelectAll | Motion::SelectLine) {
-        moved
-    } else {
-        Selection {
-            anchor: before,
-            head: moved.head(),
-        }
-    };
+    let target_selection =
+        if matches!(motion, Motion::SelectAll | Motion::SelectLine) || state.mode == Mode::Select {
+            moved
+        } else {
+            Selection {
+                anchor: before,
+                head: moved.head(),
+            }
+        };
     state.set_selection(target_selection);
 
     if let Some(operator) = pending {
@@ -230,5 +248,97 @@ mod tests {
         apply(&mut editor, Command::InsertText("bc".into()));
         apply(&mut editor, Command::Undo);
         assert_eq!(editor.buffer.text(), "a");
+    }
+
+    #[test]
+    fn insert_text_replaces_active_selection() {
+        let mut editor = EditorState::new("hello world");
+        editor.set_selection(Selection {
+            anchor: 6,
+            head: 11,
+        });
+        apply(&mut editor, Command::InsertText("pgx".into()));
+        assert_eq!(editor.buffer.text(), "hello pgx");
+        assert_eq!(editor.selection.head(), 9);
+        apply(&mut editor, Command::Undo);
+        assert_eq!(editor.buffer.text(), "hello world");
+    }
+
+    #[test]
+    fn select_mode_motion_preserves_original_anchor() {
+        let mut editor = EditorState::new("abcdef");
+        editor.set_selection(Selection::point(2));
+        apply(&mut editor, Command::Mode(Mode::Select));
+        apply(&mut editor, Command::Motion(Motion::Right));
+        assert_eq!(editor.selection, Selection { anchor: 2, head: 3 });
+        apply(&mut editor, Command::Motion(Motion::Right));
+        assert_eq!(editor.selection, Selection { anchor: 2, head: 4 });
+        apply(&mut editor, Command::Motion(Motion::Left));
+        assert_eq!(editor.selection, Selection { anchor: 2, head: 3 });
+    }
+
+    #[test]
+    fn delete_backward_removes_grapheme_cluster() {
+        let mut editor = EditorState::new("ae\u{0301}b");
+        editor.set_selection(Selection::point(3));
+        apply(&mut editor, Command::DeleteBackward);
+        assert_eq!(editor.buffer.text(), "ab");
+        assert_eq!(editor.selection.head(), 1);
+    }
+
+    #[test]
+    fn delete_forward_removes_combining_and_zwj_grapheme_clusters() {
+        let mut editor = EditorState::new("ae\u{0301}b");
+        editor.set_selection(Selection::point(1));
+        apply(&mut editor, Command::DeleteForward);
+        assert_eq!(editor.buffer.text(), "ab");
+
+        let mut editor = EditorState::new("a👩\u{200D}💻b");
+        editor.set_selection(Selection::point(1));
+        apply(&mut editor, Command::DeleteForward);
+        assert_eq!(editor.buffer.text(), "ab");
+    }
+
+    #[test]
+    fn insert_before_and_after_use_cursor_head_not_range_endpoints() {
+        // Reverse selection: head=1 ('b'), InsertAfter goes after 'b' -> index 2.
+        let mut editor = EditorState::new("abc");
+        editor.set_selection(Selection { anchor: 2, head: 1 });
+        apply(&mut editor, Command::InsertAfter);
+        assert_eq!(editor.selection.head(), 2);
+        assert_eq!(editor.mode, Mode::Insert);
+
+        // Forward selection: head=2 ('c'), InsertBefore stays before 'c' -> 2.
+        let mut editor = EditorState::new("abc");
+        editor.set_selection(Selection { anchor: 1, head: 2 });
+        apply(&mut editor, Command::InsertBefore);
+        assert_eq!(editor.selection.head(), 2);
+        assert_eq!(editor.mode, Mode::Insert);
+
+        // gg from EOF creates a reverse selection anchored at EOF; 'a' must
+        // follow the cursor head at 0, not the old range end at EOF.
+        let mut editor = EditorState::new("abc");
+        apply(&mut editor, Command::Motion(Motion::DocStart));
+        assert_eq!(editor.selection, Selection { anchor: 3, head: 0 });
+        apply(&mut editor, Command::InsertAfter);
+        assert_eq!(editor.selection.head(), 1);
+        assert_eq!(editor.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn insert_before_and_after_do_not_split_combining_mark() {
+        let mut editor = EditorState::new("ae\u{0301}b");
+        editor.set_selection(Selection::point(2));
+        apply(&mut editor, Command::InsertBefore);
+        assert_eq!(editor.selection.head(), 1);
+        apply(&mut editor, Command::InsertText("X".into()));
+        assert_eq!(editor.buffer.text(), "aXe\u{0301}b");
+
+        let mut editor = EditorState::new("ae\u{0301}b");
+        editor.set_selection(Selection::point(1));
+        apply(&mut editor, Command::InsertAfter);
+        assert_eq!(editor.selection.head(), 3);
+        apply(&mut editor, Command::InsertText("X".into()));
+        assert_eq!(editor.buffer.text(), "ae\u{0301}Xb");
     }
 }

@@ -3,11 +3,11 @@ use pgx_db::{grid, result::ResultSet};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone)]
 pub struct GridState {
@@ -16,6 +16,7 @@ pub struct GridState {
     pub top: usize,
     pub widths: Vec<usize>,
     pub sort: Option<(usize, bool)>,
+    pub zebra: bool,
     pub query: String,
     pub expanded: bool,
     pub frozen: bool,
@@ -23,6 +24,8 @@ pub struct GridState {
     pub null_text: String,
     /// `\pset border`: 0 none, 1 single (default), 2 double.
     pub border: u8,
+    /// Catalog detail lines render wrapped inside the results pane, not as a grid.
+    pub detail_mode: bool,
 }
 
 impl Default for GridState {
@@ -33,12 +36,14 @@ impl Default for GridState {
             top: 0,
             widths: Vec::new(),
             sort: None,
+            zebra: false,
             query: String::new(),
             expanded: false,
             frozen: false,
             inspecting: false,
             null_text: "null".into(),
             border: 1,
+            detail_mode: false,
         }
     }
 }
@@ -63,7 +68,7 @@ impl GridState {
     }
 
     pub fn cell_at_point(&self, area: Rect, x: u16, y: u16) -> Option<(usize, usize)> {
-        let inner = inner_area(area);
+        let inner = grid_inner(area, self.border);
         if y <= inner.y || x < inner.x || y >= inner.y + inner.height {
             return None;
         }
@@ -77,19 +82,19 @@ impl GridState {
         let mut offset = 0usize;
         let relative = (x - inner.x) as usize;
         for index in columns {
-            let width = self.widths.get(index).copied().unwrap_or(14);
-            if relative < offset + width + 1 {
+            let span = column_span(&self.widths, index, self.frozen);
+            if relative < offset + span {
                 return Some((row, index));
             }
-            offset += width + 1;
+            offset += span;
         }
         let last = self.widths.len().saturating_sub(1);
         Some((row, last))
     }
 
     pub fn border_at_point(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
-        let inner = inner_area(area);
-        if y != inner.y {
+        let inner = grid_inner(area, self.border);
+        if y != inner.y || x < inner.x || inner.width == 0 || x >= inner.x + inner.width {
             return None;
         }
         let relative = (x - inner.x) as usize;
@@ -101,14 +106,20 @@ impl GridState {
         );
         let mut offset = 0;
         for index in columns {
-            let width = self.widths.get(index).copied().unwrap_or(14);
-            offset += width + 1;
-            if relative.abs_diff(offset) <= 1 {
+            let span = column_span(&self.widths, index, self.frozen);
+            let separator = offset + span - 1;
+            if relative.abs_diff(separator) <= 1 {
                 return Some(index);
             }
+            offset += span;
         }
         None
     }
+}
+
+/// Cells occupied by one column, including its separator and the frozen divider.
+fn column_span(widths: &[usize], index: usize, frozen: bool) -> usize {
+    widths.get(index).copied().unwrap_or(14) + 1 + usize::from(frozen && index == 0)
 }
 
 /// Column indices visible in a window of `available` cells, keeping the
@@ -123,7 +134,7 @@ pub fn visible_columns(
     if total == 0 {
         return Vec::new();
     }
-    let cell_width = |index: usize| widths.get(index).copied().unwrap_or(14) + 1;
+    let cell_width = |index: usize| column_span(widths, index, frozen);
     let all_width: usize = (0..total).map(cell_width).sum();
     if all_width <= available {
         return (0..total).collect();
@@ -167,6 +178,20 @@ pub fn visible_columns(
     columns
 }
 
+fn pad_cell(text: &str, width: usize, right_align: bool) -> String {
+    let padding = width.saturating_sub(UnicodeWidthStr::width(text));
+    let mut out = String::with_capacity(text.len() + padding + 1);
+    if right_align {
+        out.push_str(&" ".repeat(padding));
+        out.push_str(text);
+    } else {
+        out.push_str(text);
+        out.push_str(&" ".repeat(padding));
+    }
+    out.push(' ');
+    out
+}
+
 fn fit_cell(value: &str, width: usize) -> String {
     let display: usize = value.chars().map(|ch| ch.width().unwrap_or(0)).sum();
     if display <= width {
@@ -201,7 +226,9 @@ pub fn render(
     } else {
         theme.border()
     };
-    let title = if sets.len() > 1 {
+    let title = if state.detail_mode {
+        "detail".to_owned()
+    } else if sets.len() > 1 {
         format!("results {}/{} · [ ] switch", active + 1, sets.len())
     } else {
         "results".to_owned()
@@ -216,35 +243,68 @@ pub fn render(
         .border_type(border_type)
         .title(title)
         .border_style(Style::new().fg(border))
-        .style(Style::new().fg(theme.foreground()));
+        .style(Style::new().fg(theme.foreground()).bg(theme.background()));
     frame.render_widget(block, area);
-    let inner = if state.border == 0 {
-        area
-    } else {
-        inner_area(area)
-    };
+    let inner = grid_inner(area, state.border);
 
     let Some(set) = sets.get(active).or_else(|| sets.first()) else {
-        frame.render_widget(Paragraph::new("No results"), inner);
+        let lines = vec![
+            Line::from(Span::styled("No results", Style::new().fg(theme.muted()))),
+            Line::from(""),
+            Line::from(Span::styled(
+                "connect  :connect <url>",
+                Style::new().fg(theme.foreground()),
+            )),
+            Line::from(Span::styled(
+                "run      Alt-Enter / Space r",
+                Style::new().fg(theme.foreground()),
+            )),
+            Line::from(Span::styled(
+                "schema   Alt-5 / :schema",
+                Style::new().fg(theme.foreground()),
+            )),
+            Line::from(Span::styled(
+                "menu     Space   help ?",
+                Style::new().fg(theme.muted()),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines), inner);
         return;
     };
 
     let mut widths = state.widths.clone();
     widths.resize(set.columns.len(), 14);
-    let numeric: Vec<bool> = (0..set.columns.len())
-        .map(|index| grid::numeric_column(&set.rows, index))
-        .collect();
-    let visible = inner.height.saturating_sub(1) as usize;
-
+    if state.detail_mode {
+        let lines: Vec<ratatui::text::Line> = set
+            .rows
+            .iter()
+            .skip(state.top)
+            .filter_map(|row| row.first().and_then(|cell| cell.as_deref()))
+            .map(ratatui::text::Line::from)
+            .collect();
+        let paragraph = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
+        frame.render_widget(paragraph, inner);
+        return;
+    }
     if state.expanded {
         render_expanded(frame, inner, set, state, theme);
         return;
     }
-
+    let notice_rows = usize::from(set.truncated);
+    let visible = (inner.height as usize).saturating_sub(1 + notice_rows);
     let mut lines = Vec::with_capacity(visible + 2);
     let columns = visible_columns(&widths, state.col, state.frozen, usize::from(inner.width));
+    // Only visible columns need numeric alignment; this is recomputed from
+    // the current rows every frame so mutated result sets can never go stale.
+    let mut numeric = vec![false; widths.len()];
+    for &index in &columns {
+        if index < set.columns.len() {
+            numeric[index] = grid::numeric_column(&set.rows, index);
+        }
+    }
     let header = build_visible_line(
         &set.columns,
+        &[],
         &widths,
         &numeric,
         state,
@@ -252,6 +312,7 @@ pub fn render(
         true,
         None,
         &columns,
+        None,
     );
     lines.push(header);
     for offset in 0..visible {
@@ -259,22 +320,41 @@ pub fn render(
         let Some(row) = set.rows.get(index) else {
             break;
         };
-        let values: Vec<String> = row
-            .iter()
-            .map(|value| value.clone().unwrap_or_else(|| state.null_text.clone()))
-            .collect();
+        let mut values = Vec::with_capacity(row.len());
+        let mut nulls = Vec::with_capacity(row.len());
+        for value in row {
+            match value {
+                Some(value) => {
+                    values.push(value.clone());
+                    nulls.push(false);
+                }
+                None => {
+                    values.push(state.null_text.clone());
+                    nulls.push(true);
+                }
+            }
+        }
         let highlight = if !state.query.is_empty()
             && values.iter().any(|value| {
                 value
                     .to_ascii_lowercase()
                     .contains(&state.query.to_ascii_lowercase())
             }) {
-            Some(theme.color("#E9B44C"))
+            Some(theme.highlight())
         } else {
             None
         };
         lines.push(build_visible_line(
-            &values, &widths, &numeric, state, theme, false, highlight, &columns,
+            &values,
+            &nulls,
+            &widths,
+            &numeric,
+            state,
+            theme,
+            false,
+            highlight,
+            &columns,
+            Some(index),
         ));
     }
     if set.truncated {
@@ -326,7 +406,7 @@ fn render_expanded(
             .map(|text| display_cell(text))
             .unwrap_or_else(|| state.null_text.clone());
         lines.push(Line::from(vec![
-            Span::styled(format!("{column:<12}"), Style::new().fg(theme.accent())),
+            Span::styled(format!("{column:<12}"), Style::new().fg(theme.keyword())),
             Span::styled(value, Style::new().fg(theme.foreground())),
         ]));
     }
@@ -357,7 +437,7 @@ pub fn render_inspector(
             .borders(Borders::ALL)
             .title(title)
             .border_style(Style::new().fg(theme.accent()))
-            .style(Style::new().fg(theme.foreground())),
+            .style(Style::new().fg(theme.foreground()).bg(theme.background())),
     );
     frame.render_widget(widget, area);
 }
@@ -365,6 +445,7 @@ pub fn render_inspector(
 #[allow(clippy::too_many_arguments)]
 fn build_visible_line(
     values: &[String],
+    nulls: &[bool],
     widths: &[usize],
     numeric: &[bool],
     state: &GridState,
@@ -372,6 +453,7 @@ fn build_visible_line(
     header: bool,
     highlight: Option<ratatui::style::Color>,
     columns: &[usize],
+    row_index: Option<usize>,
 ) -> Line<'static> {
     let mut spans = Vec::new();
     for &index in columns {
@@ -380,16 +462,32 @@ fn build_visible_line(
         };
         let width = widths.get(index).copied().unwrap_or(14);
         let is_numeric = !header && numeric.get(index).copied().unwrap_or(false);
-        let text = fit_cell(value, width);
-        let padded = if header || !is_numeric {
-            format!("{text:<width$} ")
+        let display_value = if header && state.sort.is_some_and(|(column, _)| column == index) {
+            let arrow = if state.sort.is_some_and(|(_, desc)| desc) {
+                "▼"
+            } else {
+                "▲"
+            };
+            format!("{value} {arrow}")
         } else {
-            format!("{text:>width$} ")
+            value.clone()
         };
+        let text = fit_cell(&display_value, width);
+        let padded = pad_cell(&text, width, !header && is_numeric);
         let mut style = if header {
-            Style::new().fg(theme.accent())
-        } else if value == &state.null_text {
-            Style::new().fg(theme.color("#B08BD4"))
+            let mut style = Style::new()
+                .fg(if index == state.col {
+                    theme.accent()
+                } else {
+                    theme.foreground()
+                })
+                .add_modifier(Modifier::BOLD);
+            if index == state.col {
+                style = style.bg(theme.sidebar());
+            }
+            style
+        } else if nulls.get(index).copied().unwrap_or(false) {
+            Style::new().fg(theme.null_value())
         } else {
             Style::new().fg(theme.foreground())
         };
@@ -397,7 +495,14 @@ fn build_visible_line(
             style = style.fg(color);
         }
         if !header && index == state.col {
-            style = style.bg(theme.accent()).fg(theme.background());
+            style = style
+                .bg(theme.accent())
+                .fg(theme.on_accent())
+                .add_modifier(Modifier::BOLD);
+        } else if !header && row_index == Some(state.row) {
+            style = style.bg(theme.border()).add_modifier(Modifier::BOLD);
+        } else if !header && state.zebra && row_index.is_some_and(|row| row % 2 == 1) {
+            style = style.bg(theme.sidebar());
         }
         spans.push(Span::styled(padded, style));
         if state.frozen && index == 0 {
@@ -411,12 +516,17 @@ fn inner_area(area: Rect) -> Rect {
     Block::default().borders(Borders::ALL).inner(area)
 }
 
+fn grid_inner(area: Rect, border: u8) -> Rect {
+    if border == 0 { area } else { inner_area(area) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GridState, render, render_inspector};
     use crate::{testing::render_to_string, theme::Theme};
     use pgx_db::result::ResultSet;
     use std::time::{Duration, Instant};
+    use unicode_width::UnicodeWidthStr;
 
     fn sample() -> ResultSet {
         let mut set = ResultSet::new("SELECT 3".into(), Duration::from_millis(18));
@@ -710,5 +820,188 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "render took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn cell_padding_uses_unicode_display_width() {
+        assert_eq!(super::pad_cell("漢字", 6, false), "漢字   ");
+        assert_eq!(super::pad_cell("漢字", 6, true), "  漢字 ");
+        assert_eq!(
+            UnicodeWidthStr::width(super::pad_cell("漢字", 6, false).as_str()),
+            7
+        );
+        let mut set = ResultSet::new("SELECT 2".into(), Duration::from_millis(1));
+        set.columns = vec!["名前".into(), "id".into()];
+        set.rows = vec![vec![Some("漢字".into()), Some("42".into())]];
+        let state = GridState {
+            widths: vec![4, 4],
+            ..GridState::default()
+        };
+        let backend = ratatui::backend::TestBackend::new(20, 4);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test backend");
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    std::slice::from_ref(&set),
+                    0,
+                    &state,
+                    &Theme::default(),
+                    false,
+                );
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        // Inner starts at (1,1): column 0 occupies 5 cells (width 4 + separator),
+        // so column 1 starts at x=6 on both the header and the data row.
+        assert_eq!(buffer[(6, 1)].symbol(), "i");
+        assert_eq!(buffer[(6, 2)].symbol(), " ");
+        assert_eq!(buffer[(8, 2)].symbol(), "4");
+        assert_eq!(buffer[(9, 2)].symbol(), "2");
+    }
+
+    #[test]
+    fn frozen_divider_is_accounted_for_in_hit_testing() {
+        let state = GridState {
+            widths: vec![4, 4],
+            frozen: true,
+            ..GridState::default()
+        };
+        let area = ratatui::layout::Rect::new(0, 0, 30, 5);
+        // Inner starts at x=1: col 0 at x=1..4, space at 5, divider at 6,
+        // col 1 at x=7..10.
+        assert_eq!(state.cell_at_point(area, 5, 2), Some((0, 0)));
+        assert_eq!(state.cell_at_point(area, 6, 2), Some((0, 0)));
+        assert_eq!(state.cell_at_point(area, 7, 2), Some((0, 1)));
+        assert_eq!(state.border_at_point(area, 6, 1), Some(0));
+        assert_eq!(state.border_at_point(area, 0, 1), None);
+    }
+
+    #[test]
+    fn border_hit_test_outside_area_does_not_underflow() {
+        let state = GridState {
+            widths: vec![14; 3],
+            ..GridState::default()
+        };
+        let area = ratatui::layout::Rect::new(0, 0, 40, 8);
+        assert_eq!(state.border_at_point(area, 0, 1), None);
+        assert_eq!(state.border_at_point(area, 100, 1), None);
+        assert_eq!(state.border_at_point(area, 5, 0), None);
+    }
+
+    #[test]
+    fn truncated_notice_visible_when_rows_fill_pane() {
+        let mut set = ResultSet::new("SELECT many".into(), Duration::from_millis(1));
+        set.columns = vec!["id".into()];
+        set.rows = (0..20).map(|i| vec![Some(i.to_string())]).collect();
+        set.truncated = true;
+        let mut state = GridState::default();
+        state.ensure_widths(1);
+        let rendered = render_to_string(40, 6, |frame| {
+            render(
+                frame,
+                frame.area(),
+                std::slice::from_ref(&set),
+                0,
+                &state,
+                &Theme::default(),
+                false,
+            );
+        });
+        assert!(rendered.contains("truncated"), "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn borderless_hit_testing_uses_full_area() {
+        let state = GridState {
+            widths: vec![4, 4],
+            border: 0,
+            ..GridState::default()
+        };
+        let area = ratatui::layout::Rect::new(0, 0, 30, 5);
+        assert_eq!(state.cell_at_point(area, 0, 1), Some((0, 0)));
+        assert_eq!(state.cell_at_point(area, 5, 1), Some((0, 1)));
+        assert_eq!(state.border_at_point(area, 4, 0), Some(0));
+    }
+
+    #[test]
+    fn null_style_is_based_on_option_not_marker_text() {
+        let mut set = ResultSet::new("SELECT 2".into(), Duration::from_millis(1));
+        set.columns = vec!["a".into(), "b".into()];
+        set.rows = vec![
+            vec![Some("null".into()), None],
+            vec![None, Some("x".into())],
+        ];
+        let state = GridState {
+            widths: vec![6, 6],
+            col: 1,
+            ..GridState::default()
+        };
+        let backend = ratatui::backend::TestBackend::new(20, 5);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test backend");
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    std::slice::from_ref(&set),
+                    0,
+                    &state,
+                    &Theme::default(),
+                    false,
+                );
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let theme = Theme::default();
+        // Row 0 cell 0 is the literal string "null": normal foreground.
+        assert_eq!(buffer[(1, 2)].symbol(), "n");
+        assert_eq!(buffer[(1, 2)].fg, theme.foreground());
+        // Row 1 cell 0 is SQL NULL: null color despite same marker text.
+        assert_eq!(buffer[(1, 3)].symbol(), "n");
+        assert_eq!(buffer[(1, 3)].fg, theme.null_value());
+    }
+
+    #[test]
+    fn same_shaped_result_set_flips_numeric_alignment_without_staling() {
+        let mut set = ResultSet::new("SELECT 2".into(), Duration::from_millis(1));
+        set.columns = vec!["n".into()];
+        set.rows = vec![vec![Some("1".into())], vec![Some("2".into())]];
+        let state = GridState {
+            widths: vec![6],
+            ..GridState::default()
+        };
+        let render_once = |set: &ResultSet, state: &GridState| {
+            let backend = ratatui::backend::TestBackend::new(16, 5);
+            let mut terminal = ratatui::Terminal::new(backend).expect("test backend");
+            terminal
+                .draw(|frame| {
+                    render(
+                        frame,
+                        frame.area(),
+                        std::slice::from_ref(set),
+                        0,
+                        state,
+                        &Theme::default(),
+                        false,
+                    );
+                })
+                .expect("draw");
+            terminal.backend().buffer().clone()
+        };
+        let numeric = render_once(&set, &state);
+        // Numeric column is right-aligned within width 6 starting at x=1:
+        // "1" lands at x=6 (columns 1..=9? width=6 means x=6 is the digit).
+        assert_eq!(numeric[(6, 2)].symbol(), "1");
+        assert_eq!(numeric[(1, 2)].symbol(), " ");
+
+        // Mutate values in place, keeping identical set/row shapes and pointers.
+        set.rows[0][0] = Some("1".into());
+        set.rows[1][0] = Some("x".into());
+        let text = render_once(&set, &state);
+        assert_eq!(text[(1, 2)].symbol(), "1");
+        assert_eq!(text[(6, 2)].symbol(), " ");
+        assert_eq!(text[(1, 3)].symbol(), "x");
     }
 }

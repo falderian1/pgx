@@ -1,0 +1,39 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History  Connections  Settings  Schema                                                                  space menu · : commands
+     ───────                                                                                                                                
+┌schema────────────────────┐ ▌ buffer 1  +                                          ▌DATA  MESSAGES                            3 rows · 7 ms
+│                          │┌editor────────────────────────────────────────────────┐┌results 1/2 · [ ] switch──────────────────────────────┐
+│                          ││  1 -- pgx                                            ││id             name           note                    │
+│                          ││  2 select 1;                                         ││             1 Ada            {"role":"admi…          │
+│                          ││  3                                                   ││             2 Grace          null                    │
+│                          ││                                                      ││             3 Linus          日本語                  │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+│                          ││                                                      ││                                                      │
+└──────────────────────────┘└──────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────┘
+ i insert · Alt-Enter run · Space menu · : command · / search · ? help · Ctrl-w pane                                                        
+ NORMAL  editor  idle  postgres://pgx:***@localhost:55432/p  3 rows                                                       Ln 3, Col 1 · SQL 
+:

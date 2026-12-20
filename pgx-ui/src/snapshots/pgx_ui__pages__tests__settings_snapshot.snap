@@ -2,17 +2,17 @@
 source: pgx-ui/src/pages.rs
 expression: rendered
 ---
-┌settings — j/k move · Enter toggle · h/l adjust─────────────────────┐
-│  Theme                 petrol                                      │
-│    built-in themes: petrol, default (:theme <name>)                │
-│  Sidebar width         20%                                         │
+┌settings────────────────────────────────────────────────────────────┐
+│  Theme                   vscode                                    │
+│    built-in: vscode, petrol, terminal, nord, tokyo, catppuccin (:th│
+│  Sidebar width           20%                                       │
 │    schema panel share of width (h/l adjust, drag border)           │
-│  Editor / panel split  editor 45%                                  │
-│    editor share of the main column (h/l adjust, drag border)       │
-│▸ Read-only             [ ] off                                     │
+│  Editor / results split  editor 50%                                │
+│    editor share beside results (h/l adjust, drag border)           │
+│▸ Read-only               [ ] off                                   │
 │    reject writes; SET default_transaction_read_only on connect     │
-│  Confirm dangerous     [x] on                                      │
+│  Confirm dangerous       [x] on                                    │
 │    prompt before DROP / TRUNCATE / UPDATE·DELETE without WHERE     │
-│                                                                    │
-│                                                                    │
+│  Zebra stripes           [ ] off                                   │
+│    alternate row background in the results grid                    │
 └────────────────────────────────────────────────────────────────────┘

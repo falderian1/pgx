@@ -1,0 +1,28 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History  Connections  Settings  Schema      space menu · : commands
+            ─────────                                                           
+┌history · curr┐┌history detail────────────────────────────────────────────────┐
+│no history yet││no history yet — run a statement with Alt-Enter               │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+└──────────────┘└──────────────────────────────────────────────────────────────┘
+ j/k move · Enter open · y copy · a scope · / filter · Esc back                 
+ NORMAL  sidebar  idle  postgres://pgx:***@localhost:55432/p  3 rows            
+:

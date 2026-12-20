@@ -37,8 +37,7 @@ pub async fn copy_query_to_file(
         crate::export::Format::Tsv => "FORMAT csv, HEADER true, DELIMITER E'\\t'",
         _ => "FORMAT csv, HEADER true",
     };
-    let query = query.trim().trim_end_matches(';').trim_end();
-    let wrapped = format!("COPY ({query}) TO STDOUT WITH ({options})");
+    let wrapped = wrap_copy_query(query, options);
     copy_out_to_file(connection, &wrapped, path).await
 }
 
@@ -48,15 +47,15 @@ pub async fn copy_out_to_file(
     copy_sql: &str,
     path: &Path,
 ) -> Result<u64, DbError> {
-    let file = File::create(path)
-        .map_err(|error| DbError::msg(format!("cannot create {}: {error}", path.display())))?;
-    let mut writer = BufWriter::new(file);
     let mut stream = std::pin::pin!(
         connection
             .copy_out_stream(copy_sql)
             .await
             .map_err(|error| DbError::msg(error.to_string()))?
     );
+    let file = File::create(path)
+        .map_err(|error| DbError::msg(format!("cannot create {}: {error}", path.display())))?;
+    let mut writer = BufWriter::new(file);
     let mut chunks = 0u64;
     use futures_util::StreamExt;
     while let Some(result) = stream.as_mut().next().await {
@@ -128,7 +127,30 @@ impl DbConnection {
     }
 }
 
+fn wrap_copy_query(query: &str, options: &str) -> String {
+    let query = crate::splitter::split(query)
+        .into_iter()
+        .next()
+        .map(|statement| statement.sql)
+        .unwrap_or_else(|| query.to_owned());
+    let query = query.trim().trim_end_matches(';').trim_end();
+    format!("COPY ({query}) TO STDOUT WITH ({options})")
+}
+
 #[cfg(test)]
 mod tests {
+    use super::wrap_copy_query;
+
+    #[test]
+    fn copy_wrap_strips_trailing_semicolon_and_comments() {
+        let query = wrap_copy_query("select 1; -- trailing note", "FORMAT csv");
+        assert_eq!(query, "COPY (select 1) TO STDOUT WITH (FORMAT csv)");
+        let query = wrap_copy_query("select ';' as semi;", "FORMAT csv");
+        assert_eq!(
+            query,
+            "COPY (select ';' as semi) TO STDOUT WITH (FORMAT csv)"
+        );
+    }
+
     // Streaming paths need a live database; the live test file covers them.
 }

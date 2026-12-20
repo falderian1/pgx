@@ -1,0 +1,34 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+┌ pgx help · / search ─────────────────────────────────────────────────────────────────────────────┐
+│ Space r          run selection                                                                   │
+│ Space R          run buffer                                                                      │
+│ Alt-Enter        run selection                                                                   │
+│ Ctrl-w h/j/k/l   focus pane                                                                      │
+│ Ctrl-w z / Space z maximize / restore pane                                                       │
+│ Tab / Shift-Tab  next / previous pane                                                            │
+│ Space t          schema tree                                                                     │
+│ Space d          schema graph (tab)                                                              │
+│ Space h          history page                                                                    │
+│ Space s          snippets picker                                                                 │
+│ Space e          export CSV                                                                      │
+│ Space p          pager                                                                           │
+│ Space c          connections page                                                                │
+│ Space ,          settings page                                                                   │
+│ Alt-1..5         switch page                                                                     │
+│ Enter/n/e/d (conn.) connect / new / edit / delete connection                                     │
+│ [ / ] (results)  previous / next panel                                                           │
+│ Space x          toggle expanded                                                                 │
+│ Space n          new tab                                                                         │
+│ Space w          close tab                                                                       │
+│ Space 1-9        switch to an existing tab                                                       │
+│ Ctrl-x           completion                                                                      │
+│ Ctrl-p           command palette                                                                 │
+│ :                command mode                                                                    │
+│ q                quit                                                                            │
+│ Esc              close overlay / back to SQL                                                     │
+│ ?                this help                                                                       │
+│ %                move / extend selection                                                         │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘

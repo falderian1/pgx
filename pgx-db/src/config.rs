@@ -44,17 +44,19 @@ pub struct ConnectionConfig {
 }
 
 impl ConnectionConfig {
-    /// psql-like defaults from `PG*` env vars.
+    /// psql-like defaults from `PG*` env vars; invalid `PGSERVICE`/`PGSSLMODE`
+    /// are surfaced instead of silently falling back to plaintext defaults.
+    pub fn from_env_checked() -> Result<Self, DbError> {
+        Self::from_parts(Params::default())
+    }
+
+    /// Best-effort variant for callers that cannot return a connection error.
     pub fn from_env() -> Self {
-        Self::from_parts(Params::default()).unwrap_or_else(|_| {
+        Self::from_env_checked().unwrap_or_else(|_| {
             let user = env::var("PGUSER")
                 .or_else(|_| env::var("USER"))
                 .unwrap_or_else(|_| "postgres".into());
             let dbname = env::var("PGDATABASE").unwrap_or_else(|_| user.clone());
-            let sslmode = env::var("PGSSLMODE")
-                .ok()
-                .and_then(|value| SslMode::parse(&value).ok())
-                .unwrap_or(SslMode::Prefer);
             let mut config = Self {
                 host: env::var("PGHOST").unwrap_or_else(|_| "localhost".into()),
                 port: env::var("PGPORT")
@@ -64,7 +66,7 @@ impl ConnectionConfig {
                 user,
                 password: env::var("PGPASSWORD").ok(),
                 dbname,
-                sslmode,
+                sslmode: SslMode::Prefer,
             };
             config.load_pgpass();
             config
@@ -77,7 +79,11 @@ impl ConnectionConfig {
         let trimmed = url.trim();
         if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
             let params = parse_url_params(trimmed)?;
-            if params.host.is_none() && params.service.is_none() {
+            if params.host.is_none()
+                && params.service.is_none()
+                && !trimmed.starts_with("postgres:///")
+                && !trimmed.starts_with("postgresql:///")
+            {
                 return Err(DbError::msg("connect url: host is missing"));
             }
             Self::from_parts(params)
@@ -143,9 +149,10 @@ impl ConnectionConfig {
             .or_else(|| env_nonempty("PGPASSWORD"));
         let sslmode = match params.sslmode.or(service.sslmode) {
             Some(mode) => mode,
-            None => env_nonempty("PGSSLMODE")
-                .and_then(|value| SslMode::parse(&value).ok())
-                .unwrap_or(SslMode::Prefer),
+            None => match env_nonempty("PGSSLMODE") {
+                Some(value) => SslMode::parse(&value)?,
+                None => SslMode::Prefer,
+            },
         };
         let mut config = Self {
             host,
@@ -165,23 +172,13 @@ impl ConnectionConfig {
             return;
         }
         let Some(path) = pgpass_path() else { return };
+        if !pgpass_permissions_ok(&path) {
+            return;
+        }
         let Ok(text) = fs::read_to_string(path) else {
             return;
         };
-        for line in text.lines() {
-            let fields: Vec<&str> = line.splitn(5, ':').collect();
-            if fields.len() != 5 {
-                continue;
-            }
-            if matches_field(fields[0], &self.host)
-                && matches_field(fields[1], &self.port.to_string())
-                && matches_field(fields[2], &self.dbname)
-                && matches_field(fields[3], &self.user)
-            {
-                self.password = Some(fields[4].to_owned());
-                return;
-            }
-        }
+        self.password = pgpass_password(&text, &self.host, self.port, &self.dbname, &self.user);
     }
 
     pub fn masked(&self) -> String {
@@ -203,6 +200,11 @@ impl ConnectionConfig {
             .port(self.port)
             .user(&self.user)
             .dbname(&self.dbname);
+        config.ssl_mode(match self.sslmode {
+            SslMode::Disable => tokio_postgres::config::SslMode::Disable,
+            SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
+            SslMode::Require | SslMode::VerifyFull => tokio_postgres::config::SslMode::Require,
+        });
         if let Some(password) = &self.password {
             config.password(password);
         }
@@ -212,8 +214,72 @@ impl ConnectionConfig {
 
 fn pgpass_path() -> Option<PathBuf> {
     env::var_os("PGPASSFILE")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".pgpass")))
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".pgpass"))
+        })
+}
+
+fn pgpass_permissions_ok(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o077 == 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// Parse one libpq `.pgpass` line, honoring `\:` and `\\` escapes.
+fn split_pgpass_line(line: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::with_capacity(5);
+    let mut current = String::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some(next @ (':' | '\\')) => current.push(next),
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
+                }
+                None => current.push('\\'),
+            },
+            ':' if fields.len() < 4 => fields.push(std::mem::take(&mut current)),
+            ':' => current.push(':'),
+            _ => current.push(ch),
+        }
+    }
+    fields.push(current);
+    (fields.len() == 5).then_some(fields)
+}
+
+fn pgpass_password(text: &str, host: &str, port: u16, dbname: &str, user: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(fields) = split_pgpass_line(line) else {
+            continue;
+        };
+        if matches_field(&fields[0], host)
+            && matches_field(&fields[1], &port.to_string())
+            && matches_field(&fields[2], dbname)
+            && matches_field(&fields[3], user)
+        {
+            return Some(fields[4].clone());
+        }
+    }
+    None
 }
 
 fn matches_field(pattern: &str, value: &str) -> bool {
@@ -281,7 +347,8 @@ fn parse_url_params(url: &str) -> Result<Params, DbError> {
         .strip_prefix("postgres://")
         .or_else(|| url.strip_prefix("postgresql://"))
         .ok_or(DbError::InvalidConnection)?;
-    let (authority, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let (before_query, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, tail) = before_query.split_once('/').unwrap_or((before_query, ""));
     let (userinfo, hostport) = authority
         .rsplit_once('@')
         .map(|(user, host)| (Some(user), host))
@@ -327,9 +394,8 @@ fn parse_url_params(url: &str) -> Result<Params, DbError> {
             params.port = Some(port);
         }
     }
-    let (dbpart, query) = tail.split_once('?').unwrap_or((tail, ""));
-    if !dbpart.is_empty() {
-        params.dbname = Some(percent_decode(dbpart));
+    if !tail.is_empty() {
+        params.dbname = Some(percent_decode(tail));
     }
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -459,7 +525,10 @@ fn parse_service(text: &str, name: &str) -> Option<Params> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionConfig, SslMode, parse_keyword_params, parse_service, parse_url_params};
+    use super::{
+        ConnectionConfig, SslMode, parse_keyword_params, parse_service, parse_url_params,
+        pgpass_password, split_pgpass_line,
+    };
 
     #[test]
     fn parses_url_with_password_and_sslmode() {
@@ -472,6 +541,18 @@ mod tests {
         assert_eq!(config.port, 6543);
         assert_eq!(config.dbname, "app");
         assert_eq!(config.sslmode, SslMode::Require);
+    }
+
+    #[test]
+    fn parses_all_ssl_modes_and_rejects_unknown() {
+        assert_eq!(SslMode::parse("disable").unwrap(), SslMode::Disable);
+        assert_eq!(SslMode::parse("prefer").unwrap(), SslMode::Prefer);
+        assert_eq!(SslMode::parse("require").unwrap(), SslMode::Require);
+        assert_eq!(SslMode::parse("verify-full").unwrap(), SslMode::VerifyFull);
+        assert_eq!(SslMode::parse("verifyfull").unwrap(), SslMode::VerifyFull);
+        assert_eq!(SslMode::parse("VERIFY-FULL").unwrap(), SslMode::VerifyFull);
+        assert!(SslMode::parse("bogus").is_err());
+        assert!(ConnectionConfig::from_url("postgres://u@h/db?sslmode=bogus").is_err());
     }
 
     #[test]
@@ -549,5 +630,86 @@ host = other.example
         let params = parse_url_params("postgres://u@ignored/db?host=real&port=6543").expect("url");
         assert_eq!(params.host.as_deref(), Some("real"));
         assert_eq!(params.port, Some(6543));
+    }
+
+    #[test]
+    fn url_without_path_or_authority_parses_query() {
+        let config = ConnectionConfig::from_url("postgres://ada@db.example:6543?sslmode=require")
+            .expect("slashless url");
+        assert_eq!(config.host, "db.example");
+        assert_eq!(config.port, 6543);
+        assert_eq!(config.user, "ada");
+        assert_eq!(config.dbname, "ada");
+        assert_eq!(config.sslmode, SslMode::Require);
+
+        let config = ConnectionConfig::from_url("postgres:///app?sslmode=disable")
+            .expect("empty authority url");
+        assert_eq!(config.dbname, "app");
+        assert_eq!(config.sslmode, SslMode::Disable);
+    }
+
+    #[test]
+    fn pgpass_permissions_reject_group_or_world_readable_files() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!(
+                "pgx-pgpass-perm-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(".pgpass");
+            std::fs::write(&path, "host:5432:db:user:secret\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!super::pgpass_permissions_ok(&path));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(super::pgpass_permissions_ok(&path));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn pgpass_unescapes_colons_backslashes_and_skips_comments() {
+        let fields = split_pgpass_line(r"db.example:5432:app:ada:p\:ss\\word").expect("5 fields");
+        assert_eq!(fields[4], r"p:ss\word");
+        let text = "# comment:with:colons\n\n*:5432:*:*:secret\n";
+        assert_eq!(
+            pgpass_password(text, "db.example", 5432, "app", "ada").as_deref(),
+            Some("secret")
+        );
+        assert_eq!(
+            pgpass_password(
+                "db.example:5432:app:ada:p\\:ss",
+                "db.example",
+                5432,
+                "app",
+                "ada"
+            )
+            .as_deref(),
+            Some("p:ss")
+        );
+    }
+
+    #[test]
+    fn tokio_config_honors_ssl_mode() {
+        use tokio_postgres::config::SslMode as TokioSslMode;
+        let disable = ConnectionConfig::from_url("postgres://u@h/db?sslmode=disable")
+            .unwrap()
+            .to_tokio_config();
+        assert_eq!(disable.get_ssl_mode(), TokioSslMode::Disable);
+        let prefer = ConnectionConfig::from_url("postgres://u@h/db?sslmode=prefer")
+            .unwrap()
+            .to_tokio_config();
+        assert_eq!(prefer.get_ssl_mode(), TokioSslMode::Prefer);
+        let require = ConnectionConfig::from_url("postgres://u@h/db?sslmode=require")
+            .unwrap()
+            .to_tokio_config();
+        assert_eq!(require.get_ssl_mode(), TokioSslMode::Require);
+        let verify = ConnectionConfig::from_url("postgres://u@h/db?sslmode=verify-full")
+            .unwrap()
+            .to_tokio_config();
+        assert_eq!(verify.get_ssl_mode(), TokioSslMode::Require);
     }
 }

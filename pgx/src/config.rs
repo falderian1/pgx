@@ -6,16 +6,17 @@ use std::{env, fs, path::PathBuf};
 pub struct Config {
     pub theme: String,
     pub tree_width: f32,
-    pub editor_height: f32,
+    #[serde(alias = "editor_height")]
+    pub editor_width: f32,
     pub confirm_dangerous: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            theme: "default".into(),
+            theme: "vscode".into(),
             tree_width: 0.20,
-            editor_height: 0.45,
+            editor_width: 0.50,
             confirm_dangerous: true,
         }
     }
@@ -24,6 +25,7 @@ impl Default for Config {
 impl Config {
     pub fn path() -> Option<PathBuf> {
         let base = env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
                 env::var_os("HOME")
@@ -48,17 +50,24 @@ mod tests {
     #[test]
     fn parses_config_values() {
         let config: Config =
-            toml::from_str("theme = 'petrol'\ntree_width = 0.3\neditor_height = 0.5\n")
+            toml::from_str("theme = 'petrol'\ntree_width = 0.3\neditor_width = 0.5\n")
                 .expect("valid config");
         assert_eq!(config.theme, "petrol");
         assert_eq!(config.tree_width, 0.3);
-        assert_eq!(config.editor_height, 0.5);
+        assert_eq!(config.editor_width, 0.5);
+    }
+
+    #[test]
+    fn old_editor_height_key_is_still_read_as_editor_width() {
+        let config: Config = toml::from_str("editor_height = 0.6\n").expect("legacy config");
+        assert_eq!(config.editor_width, 0.6);
     }
 
     #[test]
     fn missing_fields_use_defaults() {
         let config: Config = toml::from_str("theme = 'petrol'").expect("partial config");
         assert_eq!(config.tree_width, Config::default().tree_width);
+        assert_eq!(config.editor_width, 0.5);
     }
 
     #[test]

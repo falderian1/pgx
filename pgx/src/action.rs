@@ -22,6 +22,14 @@ use pgx_ui::completion::CompletionState;
 use pgx_ui::layout::{LayoutState, Pane};
 use pgx_ui::pages::{CONN_NAME, CONN_SAVE_ROW, CONN_URL, ConnectionForm, Page, PanelTab};
 use pgx_ui::picker::{PickerItem, PickerState};
+
+fn command_item(value: &str, label: &str, preview: &str) -> PickerItem {
+    PickerItem {
+        label: label.to_owned(),
+        value: value.to_owned(),
+        preview: preview.to_owned(),
+    }
+}
 use pgx_ui::results::GridState;
 use pgx_ui::tabs::TabsState;
 use pgx_ui::tree::{TreeNode, TreeState};
@@ -67,6 +75,7 @@ pub enum Action {
     Focus(Pane),
     FocusCycle(bool),
     PanePrefix,
+    ToggleMaximize,
     SetMode(Mode),
     CommandInsert(char),
     CommandBackspace,
@@ -83,6 +92,13 @@ pub enum Action {
     RunConfirmed,
     HelpOpen,
     HelpClose,
+    HelpScroll(isize),
+    HelpGoto(bool),
+    HelpSearchStart,
+    HelpSearchChar(char),
+    HelpSearchBackspace,
+    HelpSearchSubmit,
+    HelpSearchCancel,
     CancelQuery,
     Reconnect,
     DbEvent(DbEvent),
@@ -115,10 +131,12 @@ pub enum Action {
     PagerSearchChar(char),
     PagerSearchBackspace,
     PagerSearchSubmit,
+    PagerSearchCancel,
     PagerNextMatch(bool),
     GridInspect(bool),
     ContextOpen { x: u16, y: u16 },
     ContextMove(bool),
+    ContextSelect(usize),
     ContextAccept,
     ContextClose,
     EditorSelectWord(usize),
@@ -139,11 +157,30 @@ pub enum Action {
     TreeDetail,
     PickerOpenHistory,
     PickerOpenSnippets,
+    PickerOpenCommands,
     PickerChar(char),
     PickerBackspace,
     PickerMove(bool),
     PickerAccept,
     PickerCancel,
+    SchemaMapOpen,
+    SchemaMapClose,
+    SchemaMapPan { dx: i16, dy: i16 },
+    SchemaMapZoom(i8),
+    SchemaMapReset,
+    SchemaMapFit,
+    SchemaMapDrag { x: u16, y: u16 },
+    SchemaMapDragEnd,
+    SchemaContextOpen { x: u16, y: u16, table: usize },
+    SchemaMapSelect(usize),
+    SchemaMapStep(i32),
+    SchemaMapSelectEdge(bool),
+    SchemaMapFilterStart,
+    SchemaMapFilterChar(char),
+    SchemaMapFilterBackspace,
+    SchemaMapFilterSubmit,
+    SchemaMapFilterCancel,
+    SchemaMapQuery,
     TabCreate,
     TabSwitch(usize),
     TabClose,
@@ -152,6 +189,8 @@ pub enum Action {
     HistoryMove(bool),
     HistorySelect(usize),
     HistoryOpen,
+    HistoryCopy,
+    HistoryToggleScope,
     HistoryFilterStart,
     HistoryFilterChar(char),
     HistoryFilterBackspace,
@@ -176,6 +215,7 @@ pub enum Action {
     ConnFormBackspace,
     ConnFormSave,
     ConnFormCancel,
+    MouseDown,
     ReplaceBuffer(String),
     Redraw,
     Tick,
@@ -225,7 +265,11 @@ pub struct AppState {
     /// Session-level `\o` redirection target.
     pub output_file: Option<PathBuf>,
     pub read_only: bool,
+    pub pending_read_only: Option<bool>,
     pub help_open: bool,
+    pub help_scroll: usize,
+    pub help_filter: String,
+    pub help_searching: bool,
     pub pending_listen: Option<Vec<String>>,
     pub toasts: pgx_ui::toast::ToastState,
     pub pending_connect: Option<String>,
@@ -242,6 +286,11 @@ pub struct AppState {
     pub pending_tree_refresh: bool,
     pub pending_tree_detail: Option<String>,
     pub pending_tree_children: Option<String>,
+    pub schema_graph: pgx_db::schema_graph::SchemaGraph,
+    pub schema_map: pgx_ui::schema_map::SchemaMapState,
+    pub pending_graph_refresh: bool,
+    pub schema_drag: Option<(u16, u16)>,
+    pub schema_menu_target: Option<usize>,
     pub completion: CompletionState,
     pub catalog: CatalogSnapshot,
     pub history: History,
@@ -262,6 +311,8 @@ pub struct AppState {
     pub history_top: usize,
     pub history_query: String,
     pub history_filtering: bool,
+    /// When false, the History page only shows entries from the active DB.
+    pub history_scope_all: bool,
     pub settings_selected: usize,
     pub connections: Connections,
     pub connections_path: Option<PathBuf>,
@@ -284,6 +335,7 @@ pub enum PickerMode {
     None,
     History,
     Snippets,
+    Commands,
 }
 
 impl Default for AppState {
@@ -322,7 +374,11 @@ impl Default for AppState {
             pending_edit: None,
             output_file: None,
             read_only: false,
+            pending_read_only: None,
             help_open: false,
+            help_scroll: 0,
+            help_filter: String::new(),
+            help_searching: false,
             pending_listen: None,
             toasts: pgx_ui::toast::ToastState::default(),
             pending_connect: None,
@@ -338,6 +394,11 @@ impl Default for AppState {
             pending_tree_refresh: false,
             pending_tree_detail: None,
             pending_tree_children: None,
+            schema_graph: pgx_db::schema_graph::SchemaGraph::default(),
+            schema_map: pgx_ui::schema_map::SchemaMapState::default(),
+            pending_graph_refresh: false,
+            schema_drag: None,
+            schema_menu_target: None,
             completion: CompletionState::default(),
             catalog: CatalogSnapshot::default(),
             history: History::default(),
@@ -351,7 +412,7 @@ impl Default for AppState {
             },
             snippets: Snippets::default(),
             theme: pgx_ui::theme::Theme::default(),
-            theme_name: "default".into(),
+            theme_name: "vscode".into(),
             context: pgx_ui::context_menu::ContextMenu::default(),
             last_click: None,
             pager: pgx_ui::pager::PagerState::default(),
@@ -362,6 +423,7 @@ impl Default for AppState {
             history_top: 0,
             history_query: String::new(),
             history_filtering: false,
+            history_scope_all: false,
             settings_selected: 0,
             connections: Connections::default(),
             connections_path: Connections::default_path(),
@@ -387,10 +449,14 @@ impl AppState {
         match action {
             Action::Focus(pane) => {
                 self.focus = pane;
-                self.pane_prefix = false;
+                if self.layout.maximized.is_some_and(|max| max != pane) {
+                    self.layout.maximized = None;
+                }
+                self.clear_transient();
                 self.dirty = true;
             }
             Action::FocusCycle(back) => {
+                self.layout.maximized = None;
                 self.focus = match (self.focus, back) {
                     (Pane::Tree, false) => Pane::Editor,
                     (Pane::Editor, false) => Pane::Results,
@@ -399,12 +465,28 @@ impl AppState {
                     (Pane::Editor, true) => Pane::Tree,
                     (Pane::Results, true) => Pane::Editor,
                 };
-                self.pane_prefix = false;
+                self.clear_transient();
+                self.dirty = true;
+            }
+            Action::MouseDown => {
+                self.clear_transient();
                 self.dirty = true;
             }
             Action::PanePrefix => {
                 self.pane_prefix = !self.pane_prefix;
                 self.dirty = true;
+            }
+            Action::ToggleMaximize => {
+                if self.page == Page::Sql {
+                    if self.layout.maximized == Some(self.focus) {
+                        self.layout.maximized = None;
+                        self.status_message = "restored layout".into();
+                    } else {
+                        self.layout.maximized = Some(self.focus);
+                        self.status_message = format!("maximized {}", self.focus.label());
+                    }
+                    self.dirty = true;
+                }
             }
             Action::SetMode(mode) => {
                 self.mode = mode;
@@ -441,8 +523,8 @@ impl AppState {
                 self.layout.tree_width = width.clamp(0.12, 0.45);
                 self.dirty = true;
             }
-            Action::ResizeEditor(height) => {
-                self.layout.editor_height = height.clamp(0.20, 0.70);
+            Action::ResizeEditor(width) => {
+                self.layout.editor_width = width.clamp(0.25, 0.75);
                 self.dirty = true;
             }
             Action::GridMove { drow, dcol } => {
@@ -454,7 +536,7 @@ impl AppState {
             Action::GridGoto(end) => {
                 let rows = self.first_set().map_or(0, |set| set.rows.len());
                 self.grid.row = if end { rows.saturating_sub(1) } else { 0 };
-                self.grid.top = self.grid.row;
+                self.clamp_grid();
                 self.dirty = true;
             }
             Action::GridColumn(end) => {
@@ -483,6 +565,7 @@ impl AppState {
             }
             Action::GridSearchStart => {
                 self.grid_searching = true;
+                self.grid.query.clear();
                 self.dirty = true;
             }
             Action::GridSearchChar(ch) => {
@@ -505,7 +588,7 @@ impl AppState {
                     .unwrap_or_default();
                 if let Some(first) = matches.first() {
                     self.grid.row = *first;
-                    self.grid.top = *first;
+                    self.clamp_grid();
                 }
                 self.status_message = format!("{} matches", matches.len());
                 self.dirty = true;
@@ -536,7 +619,7 @@ impl AppState {
                         .unwrap_or(*matches.last().expect("non-empty"))
                 };
                 self.grid.row = target;
-                self.grid.top = target;
+                self.clamp_grid();
                 self.status_message = format!(
                     "match {} of {}",
                     { matches.iter().position(|row| *row == target).unwrap_or(0) + 1 },
@@ -549,7 +632,6 @@ impl AppState {
                 self.grid_prefix = false;
                 self.grid.inspecting = false;
                 self.grid.query.clear();
-                self.status_message.clear();
                 self.dirty = true;
             }
             Action::GridToggleExpanded => {
@@ -582,9 +664,20 @@ impl AppState {
                 }
             }
             Action::GridCopyCell => {
-                if let Some(value) = self.grid_cell() {
-                    self.pending_clipboard = Some(value);
-                    self.status_message = "cell copied".into();
+                if let Some(set) = self.first_set()
+                    && let Some(row) = set.rows.get(self.grid.row)
+                    && let Some(cell) = row.get(self.grid.col)
+                {
+                    match cell {
+                        Some(value) => {
+                            self.pending_clipboard = Some(value.clone());
+                            self.status_message = "cell copied".into();
+                        }
+                        None => {
+                            self.pending_clipboard = Some(self.grid.null_text.clone());
+                            self.status_message = "NULL cell".into();
+                        }
+                    }
                     self.dirty = true;
                 }
             }
@@ -638,6 +731,7 @@ impl AppState {
                 self.dirty = true;
             }
             Action::ContextOpen { x, y } => {
+                self.schema_menu_target = None;
                 self.context.show(
                     x,
                     y,
@@ -666,20 +760,48 @@ impl AppState {
                 self.context.move_selection(down);
                 self.dirty = true;
             }
+            Action::ContextSelect(index) => {
+                if self.context.open && !self.context.items.is_empty() {
+                    self.context.selected = index.min(self.context.items.len() - 1);
+                }
+                self.dirty = true;
+            }
             Action::ContextAccept => {
                 let id = self.context.selected_id();
+                let target = self.schema_menu_target.take();
                 self.context.close();
                 match id {
                     Some("copy_cell") => self.reduce(Action::GridCopyCell),
                     Some("copy_row") => self.reduce(Action::GridCopyRow),
                     Some("inspect") => self.reduce(Action::GridInspect(true)),
                     Some("export") => self.reduce(Action::GridExport(pgx_db::export::Format::Csv)),
+                    Some("schema_query") => self.reduce(Action::SchemaMapQuery),
+                    Some("schema_copy_table") => {
+                        if let Some(table) = target.and_then(|i| self.schema_graph.tables.get(i)) {
+                            let name = format!("{}.{}", table.schema, table.name);
+                            self.pending_clipboard = Some(name);
+                            self.status_message = "copied table name".into();
+                        }
+                    }
+                    Some("schema_copy_select") => {
+                        if let Some(table) = target.and_then(|i| self.schema_graph.tables.get(i)) {
+                            let sql = format!(
+                                "SELECT * FROM {}.{} LIMIT 100;",
+                                quote_identifier(&table.schema),
+                                quote_identifier(&table.name)
+                            );
+                            self.pending_clipboard = Some(sql);
+                            self.status_message = "copied SELECT".into();
+                        }
+                    }
+                    Some("schema_filter") => self.reduce(Action::SchemaMapFilterStart),
                     _ => {}
                 }
                 self.dirty = true;
             }
             Action::ContextClose => {
                 self.context.close();
+                self.schema_menu_target = None;
                 self.dirty = true;
             }
             Action::EditorSelectWord(index) => {
@@ -738,13 +860,13 @@ impl AppState {
             }
             Action::PagerScroll(delta) => {
                 if self.pager.open {
-                    self.pager.scroll(delta, 20);
+                    self.pager.scroll(delta, self.pager_window_param());
                     self.dirty = true;
                 }
             }
             Action::PagerGoto(end) => {
                 if self.pager.open {
-                    self.pager.goto(end, 20);
+                    self.pager.goto(end, self.pager_window_param());
                     self.dirty = true;
                 }
             }
@@ -781,6 +903,13 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            Action::PagerSearchCancel => {
+                if self.pager.open && self.pager.searching {
+                    self.pager.searching = false;
+                    self.pager.query.clear();
+                    self.dirty = true;
+                }
+            }
             Action::PagerNextMatch(forward) => {
                 if self.pager.open {
                     self.pager.next_match(forward);
@@ -793,14 +922,14 @@ impl AppState {
                 } else {
                     self.tree.move_up();
                 }
-                self.tree.clamp(20);
+                self.clamp_tree();
                 self.dirty = true;
             }
             Action::TreeGoto { end } => {
                 let rows = self.tree.visible();
                 if let Some((id, _)) = if end { rows.last() } else { rows.first() } {
                     self.tree.selected = id.clone();
-                    self.tree.clamp(20);
+                    self.clamp_tree();
                     self.dirty = true;
                 }
                 self.tree_prefix = false;
@@ -823,7 +952,7 @@ impl AppState {
                             self.status_message = "loading...".into();
                         }
                     }
-                    self.tree.clamp(20);
+                    self.clamp_tree();
                     self.dirty = true;
                 }
             }
@@ -839,7 +968,7 @@ impl AppState {
                         self.status_message = "loading...".into();
                     }
                 }
-                self.tree.clamp(20);
+                self.clamp_tree();
                 self.dirty = true;
             }
             Action::TreeFilterStart => {
@@ -982,6 +1111,60 @@ impl AppState {
                 self.picker_mode = PickerMode::Snippets;
                 self.dirty = true;
             }
+            Action::PickerOpenCommands => {
+                let items = vec![
+                    command_item("run_selection", "run selection", "Space r · run selection"),
+                    command_item("run_buffer", "run buffer", "Space R · run whole buffer"),
+                    command_item("cancel", "cancel query", "Ctrl-c · cancel running query"),
+                    command_item("new_tab", "new tab", "Space n · create editor tab"),
+                    command_item("close_tab", "close tab", "Space w · close active tab"),
+                    command_item(
+                        "schema_graph",
+                        "schema graph",
+                        "Alt-5 · open schema graph tab",
+                    ),
+                    command_item("schema_tree", "schema tree", "Space t · focus schema tree"),
+                    command_item("history", "history page", "Alt-2 · open history page"),
+                    command_item(
+                        "connections",
+                        "connections",
+                        "Alt-3 · open connections page",
+                    ),
+                    command_item("settings", "settings", "Alt-4 · open settings page"),
+                    command_item("snippets", "snippets picker", "Space s · insert snippet"),
+                    command_item(
+                        "history_picker",
+                        "history picker",
+                        "Browse and insert previous queries",
+                    ),
+                    command_item("theme_next", "next theme", "Cycle built-in themes"),
+                    command_item(
+                        "maximize",
+                        "maximize pane",
+                        "Ctrl-w z · maximize / restore active pane",
+                    ),
+                    command_item(
+                        "expanded",
+                        "toggle expanded results",
+                        "Space x · \\x expanded rows",
+                    ),
+                    command_item("freeze", "toggle freeze column", "f · freeze column 0"),
+                    command_item(
+                        "zebra",
+                        "toggle zebra stripes",
+                        "Alternate row background in results",
+                    ),
+                    command_item("export_csv", "export CSV", "Space e · export results"),
+                    command_item("pager", "pager", "Space p · open results pager"),
+                    command_item("refresh", "refresh schema", "r · reload schema tree/graph"),
+                    command_item("help", "help", "? · searchable help"),
+                    command_item("quit", "quit", "q · quit pgx"),
+                ];
+                self.picker.set_items(items, "commands");
+                self.picker.open = true;
+                self.picker_mode = PickerMode::Commands;
+                self.dirty = true;
+            }
             Action::PickerChar(ch) => {
                 if self.picker.open {
                     self.picker.push(ch);
@@ -1001,29 +1184,72 @@ impl AppState {
                 }
             }
             Action::PickerAccept => {
-                if self.picker.open {
-                    match self.picker_mode {
-                        PickerMode::History => {
-                            if let Some(item) = self.picker.selected_item() {
-                                let value = item.value.clone();
-                                self.insert_text(&value);
-                            }
-                        }
-                        PickerMode::Snippets => {
-                            if let Some(name) =
-                                self.picker.selected_item().map(|item| item.label.clone())
-                                && let Some(snippet) = self.snippets.get(&name)
-                            {
-                                let body = snippet.body.clone();
-                                self.insert_text(&body);
-                            }
-                        }
-                        PickerMode::None => {}
-                    }
-                }
+                let mode = self.picker_mode;
+                let picked = self.picker.selected_item().cloned();
                 self.picker.close();
                 self.picker_mode = PickerMode::None;
-                if self.page != Page::Sql {
+                match mode {
+                    PickerMode::History => {
+                        if let Some(item) = picked {
+                            self.insert_text(&item.value);
+                        }
+                    }
+                    PickerMode::Snippets => {
+                        if let Some(name) = picked.map(|item| item.label)
+                            && let Some(snippet) = self.snippets.get(&name)
+                        {
+                            let body = snippet.body.clone();
+                            self.insert_text(&body);
+                        }
+                    }
+                    PickerMode::Commands => {
+                        if let Some(item) = picked {
+                            match item.value.as_str() {
+                                "run_selection" => self.reduce(Action::Run(false)),
+                                "run_buffer" => self.reduce(Action::Run(true)),
+                                "cancel" => self.reduce(Action::CancelQuery),
+                                "new_tab" => self.reduce(Action::TabCreate),
+                                "close_tab" => self.reduce(Action::TabClose),
+                                "schema_graph" => self.reduce(Action::SchemaMapOpen),
+                                "schema_tree" => {
+                                    self.reduce(Action::PageSwitch(Page::Sql));
+                                    self.reduce(Action::Focus(Pane::Tree));
+                                }
+                                "history" => self.reduce(Action::PageSwitch(Page::History)),
+                                "connections" => self.reduce(Action::PageSwitch(Page::Connections)),
+                                "settings" => self.reduce(Action::PageSwitch(Page::Settings)),
+                                "snippets" => self.reduce(Action::PickerOpenSnippets),
+                                "history_picker" => self.reduce(Action::PickerOpenHistory),
+                                "theme_next" => {
+                                    self.settings_selected = 0;
+                                    self.toggle_settings_row();
+                                }
+                                "maximize" => self.reduce(Action::ToggleMaximize),
+                                "expanded" => self.reduce(Action::GridToggleExpanded),
+                                "freeze" => self.reduce(Action::GridToggleFreeze),
+                                "zebra" => {
+                                    self.grid.zebra = !self.grid.zebra;
+                                    self.status_message = format!(
+                                        "zebra stripes: {}",
+                                        if self.grid.zebra { "on" } else { "off" }
+                                    );
+                                }
+                                "export_csv" => {
+                                    self.reduce(Action::GridExport(pgx_db::export::Format::Csv))
+                                }
+                                "pager" => self.reduce(Action::PagerOpen),
+                                "refresh" => self.reduce(Action::TreeRefresh),
+                                "help" => self.reduce(Action::HelpOpen),
+                                "quit" => self.reduce(Action::Quit),
+                                _ => {}
+                            }
+                        }
+                    }
+                    PickerMode::None => {}
+                }
+                if matches!(mode, PickerMode::History | PickerMode::Snippets)
+                    && self.page != Page::Sql
+                {
                     self.page = Page::Sql;
                     self.focus = Pane::Editor;
                 }
@@ -1032,6 +1258,226 @@ impl AppState {
             Action::PickerCancel => {
                 self.picker.close();
                 self.picker_mode = PickerMode::None;
+                self.dirty = true;
+            }
+            Action::SchemaMapOpen => {
+                self.help_open = false;
+                self.pager.open = false;
+                self.context.close();
+                self.picker.close();
+                self.picker_mode = PickerMode::None;
+                self.page = Page::Schema;
+                self.layout.maximized = None;
+                self.schema_drag = None;
+                self.schema_menu_target = None;
+                self.clear_transient();
+                self.schema_map.filtering = false;
+                self.schema_map.filter.clear();
+                self.schema_map.clamp(self.schema_graph.tables.len());
+                self.schema_map.normalize_selection(&self.schema_graph);
+                if self.schema_graph.tables.is_empty() {
+                    if self.connected {
+                        self.pending_graph_refresh = true;
+                        self.status_message = "loading schema graph".into();
+                    } else {
+                        self.status_message = "not connected — :connect <url>".into();
+                    }
+                } else {
+                    self.status_message = "schema graph".into();
+                }
+                self.focus_schema_view();
+                self.dirty = true;
+            }
+            Action::SchemaMapClose => {
+                self.page = Page::Sql;
+                self.schema_map.filtering = false;
+                self.schema_drag = None;
+                self.schema_menu_target = None;
+                self.status_message.clear();
+                self.dirty = true;
+            }
+            Action::SchemaMapFit => {
+                if self.page == Page::Schema {
+                    if let Some(area) = self.schema_area() {
+                        pgx_ui::schema_map::fit_view(
+                            &mut self.schema_map,
+                            &self.schema_graph,
+                            area,
+                        );
+                        self.status_message = format!("fit graph · zoom {}", self.schema_map.zoom);
+                    }
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapDrag { x, y } => {
+                if self.page == Page::Schema {
+                    if let Some((prev_x, prev_y)) = self.schema_drag {
+                        let dx = i32::from(prev_x) - i32::from(x);
+                        let dy = i32::from(prev_y) - i32::from(y);
+                        self.schema_map.offset_x = (self.schema_map.offset_x + dx).max(0);
+                        self.schema_map.offset_y = (self.schema_map.offset_y + dy).max(0);
+                        self.clamp_schema_view();
+                    }
+                    self.schema_drag = Some((x, y));
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapDragEnd => {
+                self.schema_drag = None;
+            }
+            Action::SchemaContextOpen { x, y, table } => {
+                if self.page == Page::Schema && table < self.schema_graph.tables.len() {
+                    self.schema_map.selected = table;
+                    self.schema_menu_target = Some(table);
+                    self.context.show(
+                        x,
+                        y,
+                        vec![
+                            pgx_ui::context_menu::Item {
+                                id: "schema_query",
+                                label: "query table",
+                            },
+                            pgx_ui::context_menu::Item {
+                                id: "schema_copy_table",
+                                label: "copy table name",
+                            },
+                            pgx_ui::context_menu::Item {
+                                id: "schema_copy_select",
+                                label: "copy SELECT",
+                            },
+                            pgx_ui::context_menu::Item {
+                                id: "schema_filter",
+                                label: "filter graph",
+                            },
+                        ],
+                    );
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapPan { dx, dy } => {
+                if self.page == Page::Schema {
+                    self.schema_map.offset_x = (self.schema_map.offset_x + dx as i32).max(0);
+                    self.schema_map.offset_y = (self.schema_map.offset_y + dy as i32).max(0);
+                    self.clamp_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapZoom(delta) => {
+                if self.page == Page::Schema && delta != 0 {
+                    if delta > 0 {
+                        self.schema_map.zoom_in();
+                    } else {
+                        self.schema_map.zoom_out();
+                    }
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapReset => {
+                if self.page == Page::Schema {
+                    self.schema_map.offset_x = 0;
+                    self.schema_map.offset_y = 0;
+                    self.clamp_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapSelect(index) => {
+                if self.page == Page::Schema
+                    && index < self.schema_graph.tables.len()
+                    && self
+                        .schema_map
+                        .filtered_indices(&self.schema_graph)
+                        .contains(&index)
+                {
+                    self.schema_map.selected = index;
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapStep(direction) => {
+                if self.page == Page::Schema && direction != 0 {
+                    self.schema_map
+                        .select_next(direction > 0, &self.schema_graph);
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapSelectEdge(end) => {
+                if self.page == Page::Schema {
+                    self.schema_map.select_edge(end, &self.schema_graph);
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapFilterStart => {
+                if self.page == Page::Schema {
+                    self.schema_map.filtering = true;
+                    self.schema_map.filter.clear();
+                    self.schema_map.normalize_selection(&self.schema_graph);
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapFilterChar(ch) => {
+                if self.page == Page::Schema && self.schema_map.filtering {
+                    self.schema_map.filter.push(ch);
+                    self.schema_map.normalize_selection(&self.schema_graph);
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapFilterBackspace => {
+                if self.page == Page::Schema && self.schema_map.filtering {
+                    self.schema_map.filter.pop();
+                    self.schema_map.normalize_selection(&self.schema_graph);
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapFilterSubmit => {
+                if self.page == Page::Schema {
+                    self.schema_map.filtering = false;
+                    self.schema_map.normalize_selection(&self.schema_graph);
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapFilterCancel => {
+                if self.page == Page::Schema {
+                    self.schema_map.filtering = false;
+                    self.schema_map.filter.clear();
+                    self.schema_map.normalize_selection(&self.schema_graph);
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapQuery => {
+                if self.page == Page::Schema
+                    && let Some(table) = self
+                        .schema_graph
+                        .tables
+                        .get(self.schema_map.selected)
+                        .cloned()
+                {
+                    let sql = format!(
+                        "SELECT * FROM {}.{} LIMIT 100;",
+                        quote_identifier(&table.schema),
+                        quote_identifier(&table.name)
+                    );
+                    let text = self.editor.buffer.text();
+                    let prefix = if text.is_empty() || text.ends_with('\n') {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                    command::apply(
+                        &mut self.editor,
+                        Command::InsertText(format!("{prefix}{sql}\n")),
+                    );
+                    self.page = Page::Sql;
+                    self.focus = Pane::Editor;
+                    self.status_message = "SELECT inserted".into();
+                }
                 self.dirty = true;
             }
             Action::TabCreate => {
@@ -1066,12 +1512,39 @@ impl AppState {
             }
             Action::PageSwitch(page) => {
                 self.page = page;
-                self.pane_prefix = false;
+                if page != Page::Sql {
+                    self.layout.maximized = None;
+                }
+                self.schema_drag = None;
+                self.schema_menu_target = None;
+                self.clear_transient();
                 self.completion.close();
                 self.picker.close();
                 self.picker_mode = PickerMode::None;
                 if page == Page::History {
                     self.clamp_history();
+                }
+                if page == Page::Connections {
+                    self.focus = if self.conn_form.is_some() {
+                        Pane::Results
+                    } else {
+                        Pane::Tree
+                    };
+                }
+                if page == Page::Schema {
+                    self.schema_map.clamp(self.schema_graph.tables.len());
+                    self.schema_map.normalize_selection(&self.schema_graph);
+                    if self.schema_graph.tables.is_empty() {
+                        if self.connected {
+                            self.pending_graph_refresh = true;
+                            self.status_message = "loading schema graph".into();
+                        } else {
+                            self.status_message = "not connected — :connect <url>".into();
+                        }
+                    } else {
+                        self.status_message = "schema graph".into();
+                    }
+                    self.focus_schema_view();
                 }
                 self.dirty = true;
             }
@@ -1095,6 +1568,37 @@ impl AppState {
             Action::HistorySelect(index) => {
                 self.history_selected = index;
                 self.clamp_history();
+                self.dirty = true;
+            }
+            Action::HistoryToggleScope => {
+                if self.connected {
+                    self.history_scope_all = !self.history_scope_all;
+                    self.history_selected = 0;
+                    self.history_top = 0;
+                    self.clamp_history();
+                    self.status_message = if self.history_scope_all {
+                        "history: all connections".into()
+                    } else {
+                        format!("history: {}", self.connection_label)
+                    };
+                } else {
+                    self.status_message = "history: all connections (not connected)".into();
+                }
+                self.dirty = true;
+            }
+            Action::HistoryCopy => {
+                self.clamp_history();
+                let sql = self
+                    .history_filtered()
+                    .get(self.history_selected)
+                    .map(|entry| entry.sql.clone());
+                match sql {
+                    Some(sql) => {
+                        self.pending_clipboard = Some(sql);
+                        self.status_message = "copied SQL".into();
+                    }
+                    None => self.status_message = "no history entry".into(),
+                }
                 self.dirty = true;
             }
             Action::HistoryOpen => {
@@ -1174,11 +1678,11 @@ impl AppState {
                         );
                     }
                     2 => {
-                        self.layout.editor_height =
-                            (self.layout.editor_height + delta as f32 * 0.05).clamp(0.20, 0.70);
+                        self.layout.editor_width =
+                            (self.layout.editor_width + delta as f32 * 0.05).clamp(0.25, 0.75);
                         self.status_message = format!(
-                            "editor height: {}%",
-                            (self.layout.editor_height * 100.0) as u16
+                            "editor width: {}%",
+                            (self.layout.editor_width * 100.0) as u16
                         );
                     }
                     _ => self.toggle_settings_row(),
@@ -1186,22 +1690,26 @@ impl AppState {
                 self.dirty = true;
             }
             Action::ConnMove(down) => {
-                self.clamp_conn();
-                let len = self.connections.len();
-                if len > 0 {
-                    self.conn_selected = if down {
-                        (self.conn_selected + 1).min(len - 1)
-                    } else {
-                        self.conn_selected.saturating_sub(1)
-                    };
+                if self.conn_form.is_none() {
+                    self.clamp_conn();
+                    let len = self.connections.len();
+                    if len > 0 {
+                        self.conn_selected = if down {
+                            (self.conn_selected + 1).min(len - 1)
+                        } else {
+                            self.conn_selected.saturating_sub(1)
+                        };
+                    }
+                    self.conn_confirm_delete = false;
                 }
-                self.conn_confirm_delete = false;
                 self.dirty = true;
             }
             Action::ConnSelect(index) => {
-                self.conn_selected = index;
-                self.clamp_conn();
-                self.conn_confirm_delete = false;
+                if self.conn_form.is_none() {
+                    self.conn_selected = index;
+                    self.clamp_conn();
+                    self.conn_confirm_delete = false;
+                }
                 self.dirty = true;
             }
             Action::ConnConnect => {
@@ -1217,6 +1725,7 @@ impl AppState {
             Action::ConnNew => {
                 self.conn_form = Some(ConnectionForm::blank());
                 self.conn_confirm_delete = false;
+                self.focus = Pane::Results;
                 self.dirty = true;
             }
             Action::ConnEdit => {
@@ -1224,6 +1733,7 @@ impl AppState {
                 match self.connections.entries().get(self.conn_selected) {
                     Some(entry) => {
                         self.conn_form = Some(ConnectionForm::from_saved(entry));
+                        self.focus = Pane::Results;
                     }
                     None => {
                         self.status_message = "no saved connection — n to create".into();
@@ -1323,6 +1833,7 @@ impl AppState {
             Action::ConnFormCancel => {
                 if self.conn_form.take().is_some() {
                     self.status_message = "cancelled".into();
+                    self.focus = Pane::Tree;
                 }
                 self.dirty = true;
             }
@@ -1347,6 +1858,7 @@ impl AppState {
                                     {
                                         self.conn_selected = index;
                                     }
+                                    self.focus = Pane::Tree;
                                     self.status_message = format!("saved {} (0600)", entry.name);
                                 }
                                 Err(error) => {
@@ -1378,11 +1890,73 @@ impl AppState {
             Action::RunConfirmed => self.start_run(false, true),
             Action::HelpOpen => {
                 self.help_open = true;
+                self.help_scroll = 0;
+                self.help_filter.clear();
+                self.help_searching = false;
                 self.dirty = true;
             }
             Action::HelpClose => {
                 self.help_open = false;
+                self.help_scroll = 0;
+                self.help_filter.clear();
+                self.help_searching = false;
                 self.dirty = true;
+            }
+            Action::HelpSearchStart => {
+                if self.help_open {
+                    self.help_searching = true;
+                    self.dirty = true;
+                }
+            }
+            Action::HelpSearchChar(ch) => {
+                if self.help_open && self.help_searching {
+                    self.help_filter.push(ch);
+                    self.help_scroll = 0;
+                    self.clamp_help();
+                    self.dirty = true;
+                }
+            }
+            Action::HelpSearchBackspace => {
+                if self.help_open && self.help_searching {
+                    self.help_filter.pop();
+                    self.help_scroll = 0;
+                    self.clamp_help();
+                    self.dirty = true;
+                }
+            }
+            Action::HelpSearchSubmit => {
+                if self.help_open {
+                    self.help_searching = false;
+                    self.clamp_help();
+                    self.dirty = true;
+                }
+            }
+            Action::HelpSearchCancel => {
+                if self.help_open {
+                    self.help_searching = false;
+                    self.help_filter.clear();
+                    self.help_scroll = 0;
+                    self.clamp_help();
+                    self.dirty = true;
+                }
+            }
+            Action::HelpScroll(delta) => {
+                if self.help_open {
+                    if delta >= 0 {
+                        self.help_scroll = self.help_scroll.saturating_add(delta as usize);
+                    } else {
+                        self.help_scroll = self.help_scroll.saturating_sub(delta.unsigned_abs());
+                    }
+                    self.clamp_help();
+                    self.dirty = true;
+                }
+            }
+            Action::HelpGoto(end) => {
+                if self.help_open {
+                    self.help_scroll = if end { usize::MAX } else { 0 };
+                    self.clamp_help();
+                    self.dirty = true;
+                }
             }
             Action::CancelQuery => {
                 if self.running {
@@ -1400,6 +1974,12 @@ impl AppState {
             }
             Action::DbEvent(event) => self.apply_db_event(event),
             Action::EditorKey(key) => {
+                // Search prompt owns keys before Insert/completion handling.
+                if self.editor_searching {
+                    self.editor_key(key);
+                    self.dirty = true;
+                    return;
+                }
                 // While the completion popup is open, navigation and accept
                 // keys are consumed by it; everything else closes it first.
                 if self.completion.open {
@@ -1487,13 +2067,39 @@ impl AppState {
                 command::apply(&mut self.editor, command);
                 self.dirty = true;
             }
-            Action::Redraw | Action::Tick => self.dirty = true,
+            Action::Redraw => {
+                self.clamp_help();
+                self.clamp_grid();
+                self.clamp_tree();
+                self.clamp_history();
+                self.clamp_pager();
+                self.dirty = true;
+            }
+            Action::Tick => self.dirty = true,
             Action::ForcePanic => self.dirty = true,
             Action::Quit => self.request_quit(),
         }
         if follow_cursor {
             self.follow_editor();
         }
+    }
+
+    /// Drop one-shot input state when focus/page/mouse context changes.
+    fn clear_transient(&mut self) {
+        self.pane_prefix = false;
+        self.space_prefix = false;
+        self.grid_prefix = false;
+        self.tree_prefix = false;
+        self.key_prefix.clear();
+        self.await_char = None;
+        self.editor_searching = false;
+        self.grid_searching = false;
+        self.tree_filtering = false;
+        self.history_filtering = false;
+        if let Some(form) = self.conn_form.as_mut() {
+            form.typing = false;
+        }
+        self.completion.close();
     }
 
     /// Quit, unless a transaction is still open: warn once and require a
@@ -1510,6 +2116,108 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Compute layout rects from the last known terminal size, if known.
+    fn layout_rects(&self) -> Option<pgx_ui::layout::LayoutRects> {
+        let (cols, rows) = self.term_size;
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        Some(pgx_ui::layout::compute(
+            ratatui::layout::Rect::new(0, 0, cols, rows),
+            &self.layout,
+        ))
+    }
+
+    fn schema_area(&self) -> Option<ratatui::layout::Rect> {
+        self.layout_rects()
+            .map(|rects| pgx_ui::layout::content_area(&rects))
+    }
+
+    fn clamp_schema_view(&mut self) {
+        if let Some(area) = self.schema_area() {
+            pgx_ui::schema_map::clamp_view(&mut self.schema_map, &self.schema_graph, area);
+        }
+    }
+
+    fn focus_schema_view(&mut self) {
+        if let Some(area) = self.schema_area() {
+            pgx_ui::schema_map::focus_selected(&mut self.schema_map, &self.schema_graph, area);
+        }
+    }
+
+    /// Rows visible in the results body (header and truncated notice excluded).
+    fn results_visible_rows(&self) -> usize {
+        let Some(rects) = self.layout_rects() else {
+            return 18;
+        };
+        let border = if self.grid.border == 0 { 0 } else { 2 };
+        let inner = rects.results.height.saturating_sub(border);
+        let notice = u16::from(self.first_set().is_some_and(|set| set.truncated));
+        inner.saturating_sub(1 + notice).max(1) as usize
+    }
+
+    /// `GridState::clamp` expects a rect height (it subtracts a 2-row frame).
+    fn grid_clamp_height(&self) -> usize {
+        self.results_visible_rows().saturating_add(2)
+    }
+
+    fn tree_height(&self) -> usize {
+        self.layout_rects()
+            .map_or(20, |rects| rects.tree.height as usize)
+    }
+
+    fn history_visible_rows(&self) -> usize {
+        self.layout_rects().map_or(20, |rects| {
+            rects.tree.height.saturating_sub(2).max(1) as usize
+        })
+    }
+
+    fn pager_visible_rows(&self) -> usize {
+        let (_, rows) = self.term_size;
+        if rows == 0 {
+            20
+        } else {
+            rows.saturating_sub(2).max(1) as usize
+        }
+    }
+
+    /// `PagerState::scroll/goto` reserve one extra line in their max-top math.
+    fn pager_window_param(&self) -> usize {
+        self.pager_visible_rows().saturating_add(1)
+    }
+
+    fn clamp_tree(&mut self) {
+        let height = self.tree_height();
+        self.tree.clamp(height);
+    }
+
+    fn clamp_help(&mut self) {
+        let rows = pgx_ui::help::rows(&self.keymap);
+        let total = pgx_ui::help::filter_rows(&rows, &self.help_filter).len();
+        let visible = self.help_visible_rows();
+        self.help_scroll = self.help_scroll.min(total.saturating_sub(visible));
+    }
+
+    fn help_visible_rows(&self) -> usize {
+        let (_, rows) = self.term_size;
+        if rows == 0 {
+            20
+        } else {
+            rows.saturating_sub(2).max(1) as usize
+        }
+    }
+
+    fn clamp_pager(&mut self) {
+        if !self.pager.open {
+            return;
+        }
+        let total = self.pager.line_count();
+        let visible = self.pager_visible_rows();
+        let max_top = total.saturating_sub(visible);
+        self.pager.top = self.pager.top.min(max_top);
+        self.pager.cursor = self.pager.cursor.min(total);
+    }
+
     /// Keep the editor cursor inside the visible area: vertical scroll and
     /// horizontal offset follow the cursor, using the last known terminal size.
     fn follow_editor(&mut self) {
@@ -1521,8 +2229,8 @@ impl AppState {
             pgx_ui::layout::compute(ratatui::layout::Rect::new(0, 0, cols, rows), &self.layout);
         let inner_h = usize::from(rects.editor.height.saturating_sub(2)).max(1);
         let inner_w = usize::from(rects.editor.width.saturating_sub(2)).max(1);
-        // Four columns for the line-number gutter.
-        let text_w = inner_w.saturating_sub(4).max(1);
+        let gutter = pgx_ui::editor::gutter_width(self.editor.buffer.line_count());
+        let text_w = inner_w.saturating_sub(gutter).max(1);
         let head = self.editor.selection.head();
         let line = self.editor.buffer.line_of(head);
         let col = self.editor.buffer.visual_column(head);
@@ -1544,7 +2252,15 @@ impl AppState {
         if col + 1 > left + text_w {
             left = col + 1 - text_w;
         }
-        self.editor.left_col = left;
+        // Clamp back toward column zero when the terminal grows or the line
+        // is short, so text does not stay hidden after a narrow resize.
+        let content_w = self
+            .editor
+            .buffer
+            .line_visual_width(line)
+            .max(col + 1)
+            .saturating_sub(text_w);
+        self.editor.left_col = left.min(content_w);
     }
 
     /// Active result set (the one the grid is showing).
@@ -1558,19 +2274,20 @@ impl AppState {
             .or_else(|| self.results.first())
     }
 
-    /// History entries for the History page: newest first, filtered by
-    /// `history_query` (case-insensitive substring over SQL + connection).
+    /// History entries for the History page: newest first, filtered to the
+    /// active connection unless "all connections" scope is on (or no DB is
+    /// connected), then by `history_query` over SQL + connection.
     pub fn history_filtered(&self) -> Vec<&HistoryEntry> {
-        if self.history_query.is_empty() {
-            return self.history.entries().iter().rev().collect();
-        }
+        let scoped = !self.history_scope_all && self.connected;
         let needle = self.history_query.to_lowercase();
         self.history
             .entries()
             .iter()
             .rev()
+            .filter(|entry| !scoped || entry.connection == self.connection_label)
             .filter(|entry| {
-                entry.sql.to_lowercase().contains(&needle)
+                needle.is_empty()
+                    || entry.sql.to_lowercase().contains(&needle)
                     || entry.connection.to_lowercase().contains(&needle)
             })
             .collect()
@@ -1600,7 +2317,7 @@ impl AppState {
             return;
         }
         self.history_selected = self.history_selected.min(len - 1);
-        let visible = 20usize;
+        let visible = self.history_visible_rows();
         if self.history_selected < self.history_top {
             self.history_top = self.history_selected;
         }
@@ -1610,21 +2327,30 @@ impl AppState {
         self.history_top = self.history_top.min(len.saturating_sub(visible));
     }
 
-    /// Enter/h/l on a settings row: cycle theme or flip a boolean.
+    /// Enter/h on a settings row: cycle theme or flip a boolean.
     fn toggle_settings_row(&mut self) {
         match self.settings_selected {
             0 => {
-                let name = if self.theme_name == "petrol" {
-                    "default"
-                } else {
-                    "petrol"
-                };
+                const THEMES: [&str; 6] = [
+                    "vscode",
+                    "petrol",
+                    "terminal",
+                    "nord",
+                    "tokyo",
+                    "catppuccin",
+                ];
+                let index = THEMES
+                    .iter()
+                    .position(|name| *name == self.theme_name.as_str())
+                    .unwrap_or(0);
+                let name = THEMES[(index + 1) % THEMES.len()];
                 self.theme = pgx_ui::theme::Theme::builtin(name);
                 self.theme_name = name.into();
                 self.status_message = format!("theme: {name}");
             }
             3 => {
                 self.read_only = !self.read_only;
+                self.pending_read_only = Some(self.read_only);
                 self.status_message =
                     format!("read-only: {}", if self.read_only { "on" } else { "off" });
             }
@@ -1633,6 +2359,13 @@ impl AppState {
                 self.status_message = format!(
                     "confirm dangerous: {}",
                     if self.confirm_dangerous { "on" } else { "off" }
+                );
+            }
+            5 => {
+                self.grid.zebra = !self.grid.zebra;
+                self.status_message = format!(
+                    "zebra stripes: {}",
+                    if self.grid.zebra { "on" } else { "off" }
                 );
             }
             _ => {
@@ -1790,6 +2523,73 @@ impl AppState {
         command::apply(&mut self.editor, Command::InsertText(label.to_owned()));
     }
 
+    /// One-line hotkey hints for the active mode, overlay, pane, or page.
+    /// Rendered in the footer above the status bar.
+    pub fn context_hints(&self) -> &'static str {
+        if self.mode == Mode::Command {
+            return "Enter submit · Esc cancel · Backspace edit";
+        }
+        if self.grid_searching {
+            return "type to search · Enter jump · Esc cancel";
+        }
+        if self.tree_filtering || self.history_filtering {
+            return "type to filter · Enter apply · Esc cancel";
+        }
+        if self.context.open {
+            return "j/k move · Enter select · Esc close";
+        }
+        if self.picker.open {
+            return "type to filter · Up/Down move · Enter/Tab accept · Esc cancel";
+        }
+        if self.space_prefix {
+            return "r run · R all · t tree · d map · h history · c connections · s snippets · ? help";
+        }
+        if self.pane_prefix {
+            return "choose pane: h tree · j results · k/l editor";
+        }
+        match self.page {
+            Page::History => "j/k move · Enter open · y copy · a scope · / filter · Esc back",
+            Page::Connections => {
+                if let Some(form) = &self.conn_form {
+                    if form.typing {
+                        "type value · Enter done · Esc finish"
+                    } else {
+                        "j/k field · i/Enter edit/save · Esc cancel"
+                    }
+                } else {
+                    "j/k move · Enter connect · n new · e edit · d delete · r reconnect"
+                }
+            }
+            Page::Settings => "j/k move · h/l adjust · Enter toggle · Esc back",
+            Page::Schema => {
+                if self.schema_map.filtering {
+                    "type to filter · Enter apply · Esc cancel"
+                } else {
+                    "Tab select · hjkl pan · f fit · +/- zoom · 0 reset · / filter · Enter query · r refresh · Esc back"
+                }
+            }
+            Page::Sql => match self.focus {
+                Pane::Tree => {
+                    "j/k move · l/h expand · Enter detail · / filter · s select · r refresh"
+                }
+                Pane::Results => {
+                    if self.grid.inspecting {
+                        "Esc close inspector"
+                    } else {
+                        "hjkl move · Enter inspect · s sort · x expand · f freeze · y/Y copy · / search · [ ] switch"
+                    }
+                }
+                Pane::Editor => {
+                    if self.editor.mode == EditorMode::Insert {
+                        "Esc normal · Tab/Ctrl-x complete · Enter newline"
+                    } else {
+                        "i insert · Alt-Enter run · Space menu · : command · / search · ? help · Ctrl-w pane"
+                    }
+                }
+            },
+        }
+    }
+
     /// Status text after a run: row count, plus elapsed time when `\timing`
     /// is on (psql is silent about timing by default).
     fn run_status(&self, elapsed: std::time::Duration) -> String {
@@ -1804,16 +2604,14 @@ impl AppState {
     fn clamp_grid(&mut self) {
         let rows = self.first_set().map_or(0, |set| set.rows.len());
         let columns = self.first_set().map_or(0, |set| set.columns.len());
-        self.grid.clamp(rows, columns, 20);
-    }
-
-    fn grid_cell(&self) -> Option<String> {
-        self.first_set().and_then(|set| {
-            set.rows
-                .get(self.grid.row)
-                .and_then(|row| row.get(self.grid.col))
-                .and_then(|cell| cell.clone())
-        })
+        if self.grid.detail_mode {
+            self.grid.ensure_widths(columns);
+            self.grid.row = self.grid.row.min(rows.saturating_sub(1));
+            self.grid.col = self.grid.col.min(columns.saturating_sub(1));
+            self.grid.top = self.grid.row;
+            return;
+        }
+        self.grid.clamp(rows, columns, self.grid_clamp_height());
     }
 
     /// Guard-check a run: dangerous SQL prompts first (R10).
@@ -1920,7 +2718,10 @@ impl AppState {
             "theme" => {
                 let name = parts.next().unwrap_or("").to_owned();
                 if name.is_empty() {
-                    self.status_message = format!("theme: {} (built-in: petrol)", self.theme_name);
+                    self.status_message = format!(
+                        "theme: {} (built-in: vscode, petrol, terminal)",
+                        self.theme_name
+                    );
                 } else {
                     self.reduce(Action::SetTheme(name));
                 }
@@ -1931,10 +2732,12 @@ impl AppState {
                 match (key, value) {
                     ("read-only" | "readonly", "on" | "true" | "1") => {
                         self.read_only = true;
+                        self.pending_read_only = Some(true);
                         self.status_message = "read-only: on".into();
                     }
                     ("read-only" | "readonly", "off" | "false" | "0") => {
                         self.read_only = false;
+                        self.pending_read_only = Some(false);
                         self.status_message = "read-only: off".into();
                     }
                     ("expand" | "expanded", "on" | "true" | "1") => {
@@ -1965,6 +2768,7 @@ impl AppState {
                 }
             }
             "help" => self.help_open = true,
+            "schema" | "map" | "graph" => self.reduce(Action::SchemaMapOpen),
             "history" => self.reduce(Action::PickerOpenHistory),
             "sql" | "editor" => self.reduce(Action::PageSwitch(Page::Sql)),
             "connections" => self.reduce(Action::PageSwitch(Page::Connections)),
@@ -2132,13 +2936,67 @@ impl AppState {
     fn apply_db_event(&mut self, event: DbEvent) {
         match event {
             DbEvent::Connected(label) => {
+                let previous_label = self.connection_label.clone();
+                let same_target = previous_label != "not connected" && previous_label == label;
                 self.connected = true;
                 self.connection_lost = false;
                 self.connection_label = label;
                 self.txn = "idle".into();
                 self.status_message = "connected".into();
-                self.pending_tree_refresh = true;
                 self.running = false;
+                self.cancel_flag = Arc::new(AtomicBool::new(false));
+                self.pending_tree_refresh = true;
+                self.pending_tree_detail = None;
+                self.pending_tree_children = None;
+                self.pending_graph_refresh = false;
+                self.pending_listen = None;
+                self.pending_history = None;
+                self.pending_confirm = None;
+                self.pending_run = None;
+                self.pending_export = None;
+                self.clear_transient();
+                self.context.close();
+                self.error_caret = None;
+                self.grid.inspecting = false;
+                self.grid.detail_mode = false;
+                self.grid_searching = false;
+                // Schema tree, completion catalog and graph are connection-scoped.
+                self.tree = TreeState::default();
+                self.tree_nodes.clear();
+                self.tree_loaded.clear();
+                self.catalog = CatalogSnapshot::default();
+                self.completion.close();
+                self.schema_graph = Default::default();
+                self.schema_map.selected = 0;
+                self.schema_map.offset_x = 0;
+                self.schema_map.offset_y = 0;
+                self.schema_map.filter.clear();
+                self.schema_map.filtering = false;
+                self.schema_drag = None;
+                self.schema_menu_target = None;
+                self.history_scope_all = false;
+                self.history_filtering = false;
+                self.history_query.clear();
+                self.history_selected = 0;
+                self.history_top = 0;
+                if self.page == Page::History {
+                    self.clamp_history();
+                }
+                // Switching to a different target discards the previous DB's
+                // results; a reconnect to the same target keeps them.
+                if !same_target {
+                    self.results.clear();
+                    self.result_index = 0;
+                    self.result_sql = None;
+                    self.last_sql = None;
+                    self.grid.row = 0;
+                    self.grid.col = 0;
+                    self.grid.top = 0;
+                    self.grid.widths.clear();
+                    self.grid.sort = None;
+                    self.grid.query.clear();
+                    self.output_file = None;
+                }
             }
             DbEvent::Results {
                 sets,
@@ -2150,6 +3008,7 @@ impl AppState {
                 self.results = sets;
                 self.result_index = 0;
                 self.grid.sort = None;
+                self.grid.detail_mode = false;
                 self.grid.row = 0;
                 self.grid.col = 0;
                 self.grid.top = 0;
@@ -2189,6 +3048,11 @@ impl AppState {
                 self.connection_lost = true;
                 self.status_message = "connection lost — Enter to reconnect".into();
                 self.running = false;
+                self.history_selected = 0;
+                self.history_top = 0;
+                if self.page == Page::History {
+                    self.clamp_history();
+                }
             }
             DbEvent::CatalogSchemas(nodes) => {
                 self.set_tree_roots(nodes);
@@ -2207,9 +3071,14 @@ impl AppState {
                 self.status_message = "schema expanded".into();
             }
             DbEvent::CatalogDetail { id: _, text } => {
+                let display = if text.trim().is_empty() {
+                    "(empty)".to_owned()
+                } else {
+                    text.clone()
+                };
                 let mut set = ResultSet::new("detail".into(), std::time::Duration::from_millis(0));
                 set.columns = vec!["detail".into()];
-                for line in text.lines() {
+                for line in display.lines() {
                     set.rows.push(vec![Some(line.to_owned())]);
                 }
                 if set.rows.is_empty() {
@@ -2223,6 +3092,9 @@ impl AppState {
                 self.grid.row = 0;
                 self.grid.col = 0;
                 self.grid.top = 0;
+                // Render schema detail wrapped inside the results pane rather
+                // than opening a separate full-screen view.
+                self.grid.detail_mode = true;
                 self.status_message = "detail loaded".into();
             }
             DbEvent::BatchDone {
@@ -2235,6 +3107,7 @@ impl AppState {
                 cancelled,
                 output_file,
             } => {
+                self.record_history(elapsed, error.is_none() && !cancelled);
                 self.vars = *vars;
                 self.output_file = output_file;
                 self.grid.null_text = self.vars.pset_null().to_owned();
@@ -2250,6 +3123,7 @@ impl AppState {
                     self.results = sets;
                     self.result_index = 0;
                     self.grid.sort = None;
+                    self.grid.detail_mode = false;
                     self.grid.row = 0;
                     self.grid.col = 0;
                     self.grid.top = 0;
@@ -2277,6 +3151,7 @@ impl AppState {
                 self.results = sets;
                 self.result_index = 0;
                 self.result_sql = None;
+                self.grid.detail_mode = false;
                 if let Some(set) = self.results.first() {
                     self.grid.ensure_widths(set.columns.len());
                     self.clamp_grid();
@@ -2308,8 +3183,18 @@ impl AppState {
                 self.pending_connect = Some(url);
                 self.status_message = "connecting".into();
             }
+            DbEvent::SchemaGraph(graph) => {
+                self.schema_graph = *graph;
+                self.pending_graph_refresh = false;
+                self.schema_map.clamp(self.schema_graph.tables.len());
+                self.schema_map.normalize_selection(&self.schema_graph);
+                if self.page == Page::Schema {
+                    self.focus_schema_view();
+                    self.status_message = "schema graph".into();
+                }
+            }
             DbEvent::Notify { channel, payload } => {
-                self.toasts.show(&format!("{channel}: {payload}"), 180);
+                self.toasts.show(&format!("{channel}: {payload}"), 15);
             }
         }
         self.dirty = true;
@@ -2342,7 +3227,7 @@ impl AppState {
             parent.children = children;
             parent.expanded = true;
         }
-        self.tree.clamp(20);
+        self.clamp_tree();
     }
 
     /// Rebuild the schema forest from the bulk completion catalog so `/`
@@ -2437,33 +3322,9 @@ impl AppState {
     }
 
     fn editor_key(&mut self, key: Key) {
-        if self.editor.mode == EditorMode::Insert {
-            match key {
-                Key::Char(ch) => {
-                    command::apply(&mut self.editor, Command::InsertText(ch.to_string()));
-                }
-                Key::Tab => {
-                    command::apply(&mut self.editor, Command::InsertText("  ".into()));
-                }
-                Key::Enter => {
-                    command::apply(&mut self.editor, Command::InsertText("\n".into()));
-                }
-                Key::Backspace => {
-                    command::apply(&mut self.editor, Command::DeleteBackward);
-                }
-                Key::Delete => {
-                    command::apply(&mut self.editor, Command::DeleteForward);
-                }
-                Key::Esc => self.editor.set_mode(EditorMode::Normal),
-                _ => {}
-            }
-            self.dirty = true;
-            return;
-        }
-
         // Editor search prompt (started by / in normal mode).
         if self.editor_searching {
-            return match key {
+            match key {
                 Key::Char(ch) => {
                     self.editor_search.push(ch);
                     self.dirty = true;
@@ -2487,7 +3348,32 @@ impl AppState {
                     self.dirty = true;
                 }
                 _ => {}
-            };
+            }
+            return;
+        }
+
+        if self.editor.mode == EditorMode::Insert {
+            match key {
+                Key::Char(ch) => {
+                    command::apply(&mut self.editor, Command::InsertText(ch.to_string()));
+                }
+                Key::Tab => {
+                    command::apply(&mut self.editor, Command::InsertText("  ".into()));
+                }
+                Key::Enter => {
+                    command::apply(&mut self.editor, Command::InsertText("\n".into()));
+                }
+                Key::Backspace => {
+                    command::apply(&mut self.editor, Command::DeleteBackward);
+                }
+                Key::Delete => {
+                    command::apply(&mut self.editor, Command::DeleteForward);
+                }
+                Key::Esc => self.editor.set_mode(EditorMode::Normal),
+                _ => {}
+            }
+            self.dirty = true;
+            return;
         }
 
         if let Some(kind) = self.await_char.take() {
@@ -2544,6 +3430,10 @@ fn trailing_prefix(text: &str) -> String {
         .collect()
 }
 
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// `users` or `public.users` → `public.users` (best-effort: prepend the
 /// first schema found in the snapshot, else keep as-is).
 fn txn_label(raw: &str) -> String {
@@ -2597,6 +3487,29 @@ mod tests {
         assert_eq!(state.focus, Pane::Editor);
         state.reduce(Action::FocusCycle(true));
         assert_eq!(state.focus, Pane::Tree);
+    }
+
+    #[test]
+    fn context_hints_follow_mode_pane_and_page() {
+        let mut state = AppState::default();
+        assert!(state.context_hints().contains("Alt-Enter run"));
+        state.editor.set_mode(pgx_edit::mode::Mode::Insert);
+        assert!(state.context_hints().contains("complete"));
+        state.editor.set_mode(pgx_edit::mode::Mode::Normal);
+        state.reduce(Action::Focus(Pane::Results));
+        assert!(state.context_hints().contains("inspect"));
+        state.reduce(Action::Focus(Pane::Tree));
+        assert!(state.context_hints().contains("detail"));
+        state.reduce(Action::PageSwitch(Page::History));
+        assert!(state.context_hints().contains("Enter open"));
+        state.reduce(Action::PageSwitch(Page::Connections));
+        assert!(state.context_hints().contains("Enter connect"));
+        state.reduce(Action::ConnNew);
+        assert!(state.context_hints().contains("edit"));
+        state.reduce(Action::PageSwitch(Page::Settings));
+        assert!(state.context_hints().contains("adjust"));
+        state.reduce(Action::SetMode(Mode::Command));
+        assert!(state.context_hints().contains("submit"));
     }
 
     #[test]
@@ -2673,6 +3586,29 @@ mod tests {
         state.settings_selected = 3;
         state.reduce(Action::SettingsToggle);
         assert!(state.read_only);
+        // Row 0: theme cycles through all built-ins and wraps.
+        state.settings_selected = 0;
+        state.theme_name = "vscode".into();
+        state.reduce(Action::SettingsToggle);
+        assert_eq!(state.theme_name, "petrol");
+        state.reduce(Action::SettingsToggle);
+        assert_eq!(state.theme_name, "terminal");
+        assert_eq!(state.theme.background(), ratatui::style::Color::Reset);
+        state.reduce(Action::SettingsToggle);
+        assert_eq!(state.theme_name, "nord");
+        state.reduce(Action::SettingsToggle);
+        assert_eq!(state.theme_name, "tokyo");
+        state.reduce(Action::SettingsToggle);
+        assert_eq!(state.theme_name, "catppuccin");
+        state.reduce(Action::SettingsToggle);
+        assert_eq!(state.theme_name, "vscode");
+        // Row 5: zebra stripes flip.
+        state.settings_selected = 5;
+        assert!(!state.grid.zebra);
+        state.reduce(Action::SettingsToggle);
+        assert!(state.grid.zebra);
+        state.reduce(Action::SettingsToggle);
+        assert!(!state.grid.zebra);
     }
 
     #[test]
@@ -3367,7 +4303,7 @@ mod tests {
         state.reduce(Action::ResizeTree(5.0));
         state.reduce(Action::ResizeEditor(-1.0));
         assert_eq!(state.layout.tree_width, 0.45);
-        assert_eq!(state.layout.editor_height, 0.20);
+        assert_eq!(state.layout.editor_width, 0.25);
     }
 
     /// Build a state with the editor text set and a catalog loaded from

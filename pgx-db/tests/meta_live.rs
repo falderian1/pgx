@@ -14,12 +14,31 @@ use tokio::sync::Mutex as AsyncMutex;
 
 async fn connection() -> Option<DbConnection> {
     let url = std::env::var("PGX_TEST_URL").ok()?;
-    let config = ConnectionConfig::from_url(&url).ok()?;
-    DbConnection::connect(&config).await.ok()
+    let config = ConnectionConfig::from_url(&url).expect("valid PGX_TEST_URL");
+    Some(
+        DbConnection::connect(&config)
+            .await
+            .expect("connect PGX_TEST_URL"),
+    )
 }
 
 async fn plain_connection() -> Option<DbConnection> {
     connection().await
+}
+
+/// Cross-process advisory lock held until this test binary exits.
+static FIXTURE_LOCK: OnceLock<DbConnection> = OnceLock::new();
+
+async fn hold_fixture_lock() -> Result<(), String> {
+    if FIXTURE_LOCK.get().is_some() {
+        return Ok(());
+    }
+    let lock = connection().await.ok_or("no PGX_TEST_URL")?;
+    lock.run("select pg_advisory_lock(1886214177)", 10)
+        .await
+        .map_err(|error| error.message())?;
+    let _ = FIXTURE_LOCK.set(lock);
+    Ok(())
 }
 
 /// Create the fixture once; parallel tests must not drop it underneath
@@ -32,6 +51,7 @@ async fn setup_once() -> Result<(), String> {
     if let Some(result) = DONE.get() {
         return result.clone();
     }
+    hold_fixture_lock().await?;
     let Some(connection) = connection().await else {
         let message = "no PGX_TEST_URL".to_owned();
         let _ = DONE.set(Err(message.clone()));
@@ -52,8 +72,11 @@ async fn setup_once() -> Result<(), String> {
 
 /// Connect and put the fixture on this connection's search_path.
 async fn fixture_connection() -> Option<DbConnection> {
-    setup_once().await.ok()?;
-    let connection = connection().await?;
+    if std::env::var("PGX_TEST_URL").is_err() {
+        return None;
+    }
+    setup_once().await.expect("fixture setup");
+    let connection = connection().await.expect("connect PGX_TEST_URL");
     let _ = commands::execute(
         Some(&connection),
         &parse("set search_path to fixture, public;")

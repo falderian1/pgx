@@ -11,6 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Pager state over one text document.
 #[derive(Debug, Clone, Default)]
@@ -93,20 +94,23 @@ impl PagerState {
         self.matches.len()
     }
 
-    /// Jump to the next/previous match.
+    /// Jump to the next/previous match, wrapping at both ends.
     pub fn next_match(&mut self, forward: bool) {
         if self.matches.is_empty() {
             return;
         }
-        let position = self
-            .matches
-            .iter()
-            .position(|index| *index >= self.cursor)
-            .unwrap_or(0);
         self.cursor = if forward {
-            self.matches[(position + 1) % self.matches.len()]
+            let position = self.matches.partition_point(|&index| index <= self.cursor);
+            self.matches
+                .get(position)
+                .copied()
+                .unwrap_or(self.matches[0])
         } else {
-            self.matches[position.saturating_sub(1)]
+            let position = self.matches.partition_point(|&index| index < self.cursor);
+            position
+                .checked_sub(1)
+                .map(|index| self.matches[index])
+                .unwrap_or_else(|| *self.matches.last().unwrap_or(&self.matches[0]))
         };
         self.top = self.cursor;
     }
@@ -119,9 +123,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PagerState, theme: &The
     let mut lines = Vec::new();
     for (index, text) in state.text.lines().skip(state.top).take(visible).enumerate() {
         let index = state.top + index;
-        let matched = state.matches.contains(&index);
+        let matched = state.matches.binary_search(&index).is_ok();
         let style = if matched {
-            Style::new().bg(theme.accent()).fg(theme.background())
+            Style::new().bg(theme.accent()).fg(theme.on_accent())
         } else {
             Style::new().fg(theme.foreground())
         };
@@ -151,10 +155,23 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PagerState, theme: &The
 }
 
 fn truncate(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= width {
         return text.to_owned();
     }
-    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    let budget = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let ch_width = ch.width().unwrap_or(0);
+        if used + ch_width > budget {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
     out.push('…');
     out
 }
@@ -165,14 +182,15 @@ fn wrap_line(text: &str, width: usize) -> Vec<String> {
     }
     let mut out = Vec::new();
     let mut current = String::new();
-    let mut count = 0;
+    let mut used = 0;
     for ch in text.chars() {
-        if count == width {
+        let ch_width = ch.width().unwrap_or(0);
+        if used + ch_width > width && !current.is_empty() {
             out.push(std::mem::take(&mut current));
-            count = 0;
+            used = 0;
         }
         current.push(ch);
-        count += 1;
+        used += ch_width;
     }
     if !current.is_empty() || out.is_empty() {
         out.push(current);
@@ -183,6 +201,7 @@ fn wrap_line(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::PagerState;
+    use unicode_width::UnicodeWidthStr;
 
     fn pager(text: &str) -> PagerState {
         let mut state = PagerState::default();
@@ -232,6 +251,33 @@ mod tests {
     }
 
     #[test]
+    fn backward_from_first_match_wraps_to_last() {
+        let mut state = pager("bbb\nxxx\nbbb\nxxx\nbbb");
+        assert_eq!(state.search("bbb"), 3);
+        assert_eq!(state.cursor, 0);
+        state.next_match(false);
+        assert_eq!(state.cursor, 4);
+        state.next_match(false);
+        assert_eq!(state.cursor, 2);
+        state.next_match(true);
+        assert_eq!(state.cursor, 4);
+        state.next_match(true);
+        assert_eq!(state.cursor, 0);
+    }
+
+    #[test]
+    fn next_match_from_between_matches_picks_nearest_direction() {
+        let mut state = pager("aaa\nbbb\nxxx\nbbb");
+        state.search("bbb");
+        state.cursor = 2;
+        state.next_match(true);
+        assert_eq!(state.cursor, 3);
+        state.cursor = 2;
+        state.next_match(false);
+        assert_eq!(state.cursor, 1);
+    }
+
+    #[test]
     fn ten_million_bytes_scroll_fast() {
         // 10 MB of text: ~250k lines.
         let line = "x".repeat(40);
@@ -263,5 +309,16 @@ mod tests {
         assert_eq!(wrapped, vec!["abc", "def"]);
         let wrapped = super::wrap_line(&"ab".repeat(10), 5);
         assert_eq!(wrapped, vec!["ababa", "babab", "ababa", "babab"]);
+    }
+
+    #[test]
+    fn truncate_and_wrap_use_display_width() {
+        let cut = super::truncate("漢字かな", 4);
+        assert_eq!(UnicodeWidthStr::width(cut.as_str()), 3);
+        assert!(cut.ends_with('…'));
+        let wrapped = super::wrap_line("中a中", 2);
+        assert_eq!(wrapped, vec!["中", "a", "中"]);
+        let combined = super::wrap_line("e\u{0301}x", 1);
+        assert_eq!(combined, vec!["e\u{0301}", "x"]);
     }
 }

@@ -2,9 +2,9 @@ use crate::command::{AwaitChar, Command};
 use crate::mode::Mode;
 use crate::motion::Motion;
 use crate::operator::Operator;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Key {
     Char(char),
     Ctrl(char),
@@ -25,7 +25,7 @@ pub enum Key {
 #[derive(Debug, Default, Clone)]
 struct Node {
     command: Option<Command>,
-    children: HashMap<Key, Node>,
+    children: BTreeMap<Key, Node>,
 }
 
 /// Data-driven keymap. Every binding lives here, never in a match arm in the UI.

@@ -2,6 +2,18 @@ use ropey::Rope;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
+/// Visual width of a tab stop, in terminal cells.
+pub const TAB_WIDTH: usize = 4;
+
+/// Display width of `ch` when it starts at visual column `column`.
+pub fn char_display_width(ch: char, column: usize) -> usize {
+    if ch == '\t' {
+        TAB_WIDTH - (column % TAB_WIDTH)
+    } else {
+        ch.width().unwrap_or(0)
+    }
+}
+
 /// Rope-backed text buffer. All positions are character indices, not bytes.
 #[derive(Debug, Clone)]
 pub struct Buffer {
@@ -73,7 +85,12 @@ impl Buffer {
             self.len_chars()
         };
         if next_start > start && self.char_at(next_start - 1) == Some('\n') {
-            next_start - 1
+            let end = next_start - 1;
+            if end > start && self.char_at(end - 1) == Some('\r') {
+                end - 1
+            } else {
+                end
+            }
         } else {
             next_start
         }
@@ -81,6 +98,19 @@ impl Buffer {
 
     pub fn column(&self, index: usize) -> usize {
         index.saturating_sub(self.line_start(self.line_of(index)))
+    }
+
+    /// Display-cell width of one line, excluding its trailing newline.
+    pub fn line_visual_width(&self, line: usize) -> usize {
+        let start = self.line_start(line);
+        let end = self.line_end(line);
+        let mut width = 0;
+        for index in start..end {
+            if let Some(ch) = self.char_at(index) {
+                width += char_display_width(ch, width);
+            }
+        }
+        width
     }
 
     /// Character index at or after `column` display cells on a line.
@@ -94,7 +124,7 @@ impl Buffer {
             }
             width += self
                 .char_at(index)
-                .and_then(UnicodeWidthChar::width)
+                .map(|ch| char_display_width(ch, width))
                 .unwrap_or(0);
         }
         end
@@ -103,10 +133,66 @@ impl Buffer {
     /// Display-cell column of a character index on its line.
     pub fn visual_column(&self, index: usize) -> usize {
         let start = self.line_start(self.line_of(index));
-        (start..index.min(self.len_chars()))
-            .filter_map(|i| self.char_at(i))
-            .map(|ch| ch.width().unwrap_or(0))
-            .sum()
+        let mut width = 0;
+        for i in start..index.min(self.len_chars()) {
+            if let Some(ch) = self.char_at(i) {
+                width += char_display_width(ch, width);
+            }
+        }
+        width
+    }
+
+    /// Character index of the next grapheme cluster boundary after `index`.
+    pub fn next_grapheme_boundary(&self, index: usize) -> usize {
+        let index = index.min(self.len_chars());
+        if index == self.len_chars() {
+            return index;
+        }
+        let line = self.line_of(index);
+        let next_line_start = if line + 1 < self.line_count() {
+            self.rope.line_to_char(line + 1)
+        } else {
+            self.len_chars()
+        };
+        let end = next_line_start.max(index + 1).min(self.len_chars());
+        let slice = self.slice(index, end);
+        let first_len = slice
+            .graphemes(true)
+            .next()
+            .map(|g| g.chars().count())
+            .unwrap_or(1);
+        (index + first_len).min(self.len_chars())
+    }
+
+    /// Snap `index` to the start of its grapheme cluster when it falls inside one.
+    pub fn snap_grapheme_boundary(&self, index: usize) -> usize {
+        let index = index.min(self.len_chars());
+        if index == 0 || index == self.len_chars() {
+            return index;
+        }
+        let prev = self.prev_grapheme_boundary(index);
+        if self.next_grapheme_boundary(prev) > index {
+            prev
+        } else {
+            index
+        }
+    }
+
+    /// Character index of the start of the grapheme cluster before `index`.
+    pub fn prev_grapheme_boundary(&self, index: usize) -> usize {
+        let index = index.min(self.len_chars());
+        if index == 0 {
+            return 0;
+        }
+        let line = self.line_of(index - 1);
+        let start = self.line_start(line);
+        let slice = self.slice(start, index);
+        let last_len = slice
+            .graphemes(true)
+            .next_back()
+            .map(|g| g.chars().count())
+            .unwrap_or(1);
+        index - last_len
     }
 
     /// Grapheme count, used by tests that check combining marks stay intact.
@@ -204,5 +290,54 @@ mod tests {
         assert_eq!(buffer.text(), "aéXz");
         buffer.remove(1, 3);
         assert_eq!(buffer.text(), "az");
+    }
+
+    #[test]
+    fn tabs_advance_to_visual_tab_stops() {
+        let buffer = Buffer::new("\tx\t\t");
+        assert_eq!(buffer.line_visual_width(0), 4 + 1 + 3 + 4);
+        assert_eq!(buffer.visual_column(1), 4);
+        assert_eq!(buffer.visual_column(2), 5);
+        assert_eq!(buffer.char_at_visual_column(0, 4), 1);
+        assert_eq!(buffer.char_at_visual_column(0, 3), 1);
+        assert_eq!(buffer.char_at_visual_column(0, 8), 3);
+    }
+
+    #[test]
+    fn wide_char_click_right_edge_snaps_to_following_index() {
+        let buffer = Buffer::new("中a");
+        assert_eq!(buffer.char_at_visual_column(0, 0), 0);
+        // Clicking inside the wide character snaps to its right edge (index 1).
+        assert_eq!(buffer.char_at_visual_column(0, 1), 1);
+        assert_eq!(buffer.char_at_visual_column(0, 2), 1);
+        assert_eq!(buffer.char_at_visual_column(0, 3), 2);
+    }
+
+    #[test]
+    fn crlf_line_end_excludes_carriage_return() {
+        let buffer = Buffer::new("abc\r\nnext");
+        assert_eq!(buffer.line_end(0), 3);
+        assert_eq!(buffer.line_visual_width(0), 3);
+        assert_eq!(buffer.line_start(1), 5);
+        assert_eq!(buffer.line_end(1), 9);
+    }
+
+    #[test]
+    fn grapheme_boundaries_handle_combining_and_zwj() {
+        let buffer = Buffer::new("a👩\u{200D}💻b");
+        assert_eq!(buffer.next_grapheme_boundary(0), 1);
+        assert_eq!(buffer.next_grapheme_boundary(1), 4);
+        assert_eq!(buffer.prev_grapheme_boundary(4), 1);
+        assert_eq!(buffer.snap_grapheme_boundary(2), 1);
+    }
+
+    #[test]
+    fn prev_grapheme_boundary_respects_clusters() {
+        let buffer = Buffer::new("ae\u{0301}b");
+        assert_eq!(buffer.len_chars(), 4);
+        assert_eq!(buffer.prev_grapheme_boundary(4), 3);
+        assert_eq!(buffer.prev_grapheme_boundary(3), 1);
+        assert_eq!(buffer.prev_grapheme_boundary(1), 0);
+        assert_eq!(buffer.prev_grapheme_boundary(0), 0);
     }
 }

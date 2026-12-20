@@ -20,10 +20,12 @@ pub fn split(sql: &str) -> Vec<Statement> {
             break;
         }
         start = i;
+        let mut has_code = false;
 
         while i < chars.len() {
             match chars[i] {
                 '\'' => {
+                    has_code = true;
                     let escaped = i > 0
                         && matches!(chars[i - 1], 'E' | 'e')
                         && (i < 2 || !is_word_char(chars[i - 2]));
@@ -46,6 +48,7 @@ pub fn split(sql: &str) -> Vec<Statement> {
                     }
                 }
                 '"' => {
+                    has_code = true;
                     i += 1;
                     while i < chars.len() {
                         if chars[i] == '"' {
@@ -70,7 +73,9 @@ pub fn split(sql: &str) -> Vec<Statement> {
                     i = skip_block_comment(&chars, i + 2);
                 }
                 '$' => {
-                    if let Some(body_start) = dollar_tag_end(&chars, i) {
+                    has_code = true;
+                    let inside_identifier = i > 0 && is_word_char(chars[i - 1]);
+                    if !inside_identifier && let Some(body_start) = dollar_tag_end(&chars, i) {
                         i = skip_dollar_quote(&chars, i, body_start);
                     } else {
                         i += 1;
@@ -80,12 +85,16 @@ pub fn split(sql: &str) -> Vec<Statement> {
                     i += 1;
                     break;
                 }
-                _ => i += 1,
+                ch if ch.is_whitespace() => i += 1,
+                _ => {
+                    has_code = true;
+                    i += 1;
+                }
             }
         }
 
         let text: String = chars[start..i].iter().collect();
-        if !text.trim().is_empty() {
+        if has_code && !text.trim().is_empty() {
             statements.push(Statement { sql: text, start });
         }
     }
@@ -183,5 +192,40 @@ mod tests {
     fn handles_escaped_quotes() {
         let sql = "select 'it''s; fine'; select E'a\\';b';";
         assert_eq!(split(sql).len(), 2);
+    }
+
+    #[test]
+    fn skips_comment_only_and_whitespace_segments() {
+        assert!(split("-- only a comment\n").is_empty());
+        assert!(split("/* only a comment */").is_empty());
+        assert!(split(" ; ; \n\t").is_empty());
+        let statements = split("select 1; -- trailing comment\n/* trailing */");
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].sql, "select 1;");
+    }
+
+    #[test]
+    fn preserves_character_offsets_with_unicode_and_crlf() {
+        let statements = split("select '日';\r\nselect 2;");
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0].start, 0);
+        assert_eq!(statements[1].start, 13);
+        assert_eq!(statements[1].sql, "select 2;");
+    }
+
+    #[test]
+    fn handles_quoted_identifiers_and_unterminated_constructs() {
+        let statements = split("select \"a;b\" from t; select /* open");
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0].sql, "select \"a;b\" from t;");
+        assert_eq!(split("select 'unterminated").len(), 1);
+        assert_eq!(split("select $$unterminated").len(), 1);
+    }
+
+    #[test]
+    fn dollar_inside_identifier_does_not_start_dollar_quote() {
+        let statements = split("select foo$bar$baz; select 2;");
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0].sql, "select foo$bar$baz;");
     }
 }

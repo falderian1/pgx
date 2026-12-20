@@ -10,14 +10,22 @@ use ratatui::{
 pub fn render(frame: &mut Frame<'_>, area: Rect, active: bool, buffer: &str, theme: &Theme) {
     let prompt = Span::styled(
         ":",
-        Style::new().fg(if active {
-            theme.accent()
-        } else {
-            theme.muted()
-        }),
+        Style::new()
+            .fg(if active {
+                theme.accent()
+            } else {
+                theme.muted()
+            })
+            .bg(theme.sidebar()),
     );
-    let text = Span::styled(buffer.to_owned(), Style::new().fg(theme.foreground()));
-    frame.render_widget(Paragraph::new(Line::from(vec![prompt, text])), area);
+    let text = Span::styled(
+        buffer.to_owned(),
+        Style::new().fg(theme.foreground()).bg(theme.sidebar()),
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![prompt, text])).style(Style::new().bg(theme.sidebar())),
+        area,
+    );
 }
 
 #[cfg(test)]

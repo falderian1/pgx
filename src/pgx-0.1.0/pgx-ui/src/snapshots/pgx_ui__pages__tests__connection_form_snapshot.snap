@@ -1,0 +1,18 @@
+---
+source: pgx-ui/src/pages.rs
+expression: rendered
+---
+┌new connection──────────────────────────────────────────────────────┐
+│   url        postgres://ada@localhost:5432/?sslmode=prefer         │
+│   name       dev                                                   │
+│   host       localhost                                             │
+│   port       5432                                                  │
+│   user       ada                                                   │
+│   database                                                         │
+│   sslmode    prefer                                                │
+│ ▸ password   ••••••                                                │
+│  [ save ]                                                          │
+│                                                                    │
+│  type or paste postgres://… on url, Enter fills the fields         │
+│  connections.toml is 0600 · empty password falls back to .pgpass   │
+└────────────────────────────────────────────────────────────────────┘

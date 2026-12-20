@@ -13,8 +13,29 @@ use tokio::sync::Mutex as AsyncMutex;
 
 async fn connection() -> Option<DbConnection> {
     let url = env::var("PGX_TEST_URL").ok()?;
-    let config = ConnectionConfig::from_url(&url).ok()?;
-    DbConnection::connect(&config).await.ok()
+    let config = ConnectionConfig::from_url(&url).expect("valid PGX_TEST_URL");
+    Some(
+        DbConnection::connect(&config)
+            .await
+            .expect("connect PGX_TEST_URL"),
+    )
+}
+
+/// Cross-process advisory lock held until this test binary exits, so
+/// catalog_live and meta_live never drop the shared fixture underneath
+/// each other.
+static FIXTURE_LOCK: OnceLock<DbConnection> = OnceLock::new();
+
+async fn hold_fixture_lock() -> Result<(), String> {
+    if FIXTURE_LOCK.get().is_some() {
+        return Ok(());
+    }
+    let lock = connection().await.ok_or("no PGX_TEST_URL")?;
+    lock.run("select pg_advisory_lock(1886214177)", 10)
+        .await
+        .map_err(|error| error.message())?;
+    let _ = FIXTURE_LOCK.set(lock);
+    Ok(())
 }
 
 /// Apply the shared fixture once so the catalog assertions are independent of
@@ -29,6 +50,7 @@ async fn setup_fixture() {
         return;
     }
     let result = async {
+        hold_fixture_lock().await?;
         let connection = connection().await.ok_or("no PGX_TEST_URL")?;
         for line in parse(include_str!("fixtures/schema.sql")) {
             if let commands::Outcome::Error(message) =

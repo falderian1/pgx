@@ -16,7 +16,10 @@ impl Register {
     }
 
     pub fn yank(&mut self, buffer: &Buffer, start: usize, end: usize) {
-        self.value = buffer.slice(start, end);
+        let value = buffer.slice(start, end);
+        if !value.is_empty() {
+            self.value = value;
+        }
     }
 }
 
@@ -31,5 +34,14 @@ mod tests {
         let mut register = Register::default();
         register.yank(&buffer, 6, 11);
         assert_eq!(register.get(), "world");
+    }
+
+    #[test]
+    fn empty_yank_does_not_overwrite() {
+        let buffer = Buffer::new("hello");
+        let mut register = Register::default();
+        register.set("keep".into());
+        register.yank(&buffer, 5, 5);
+        assert_eq!(register.get(), "keep");
     }
 }

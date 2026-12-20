@@ -18,17 +18,31 @@ cargo test
 cargo run -p pgx
 ```
 
-`cargo run -p pgx` opens a hello-world TUI; press `q` or `Esc` to quit.
-The static UI prototype lives in [`prototype/`](prototype/) and needs no build step.
+`cargo run -p pgx` opens the interactive TUI; press `q` to quit in Normal
+mode (`Esc` closes overlays and returns to the SQL page). The static UI
+prototype lives in [`prototype/`](prototype/) and needs no build step.
+
+## Tests
+
+```sh
+cargo test --workspace --all-targets
+cargo test -p pgx --test pty_e2e
+```
+
+The app-level cycle tests live in `pgx/src/tui_tests.rs`; the PTY smoke tests
+in `pgx/tests/pty_e2e.rs`.
 
 ## Test database
 
 ```sh
 docker compose up -d db
-PGX_TEST_URL=postgres://pgx:pgx@localhost:5432/pgx_test cargo test -p pgx
+docker port pgx_test_db
+PGX_TEST_URL=postgres://pgx:pgx@localhost:<mapped-port>/pgx_test \
+  cargo test --workspace
 ```
 
-The smoke test is skipped when `PGX_TEST_URL` is unset.
+Live database tests skip when `PGX_TEST_URL` is unset. When it is set, a
+connection or fixture failure fails the test loudly instead of skipping.
 
 ## Docs
 

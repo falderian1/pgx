@@ -10,6 +10,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// One picker row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,12 +151,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PickerState, theme: &Th
         let item = &state.items[*index];
         let selected = position == state.selected;
         let style = if selected {
-            Style::new().bg(theme.accent()).fg(theme.background())
+            Style::new().bg(theme.accent()).fg(theme.on_accent())
         } else {
             Style::new().fg(theme.foreground())
         };
         lines.push(Line::from(Span::styled(
-            format!(" {:<30} ", truncate(&item.label, 30)),
+            format!(" {} ", pad_right(&truncate(&item.label, 30), 30)),
             style,
         )));
     }
@@ -179,17 +180,41 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PickerState, theme: &Th
 }
 
 fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if max == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max {
         return text.to_owned();
     }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    let budget = max.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = ch.width().unwrap_or(0);
+        if used + width > budget {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
     out.push('…');
+    out
+}
+
+fn pad_right(text: &str, width: usize) -> String {
+    let mut out = text.to_owned();
+    let used = UnicodeWidthStr::width(text);
+    if used < width {
+        out.push_str(&" ".repeat(width - used));
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::{PickerItem, PickerState};
+    use crate::{testing::render_to_string, theme::Theme};
+    use unicode_width::UnicodeWidthStr;
 
     fn state(labels: &[&str]) -> PickerState {
         let mut state = PickerState::default();
@@ -217,14 +242,21 @@ mod tests {
     fn query_filters_and_ranks() {
         let mut state = state(&["select 1", "insert into t", "select 2"]);
         state.push('s');
-        assert!(state.matches.len() >= 2);
-        // Both selects rank above the insert.
         let labels: Vec<&str> = state
             .matches
             .iter()
             .map(|index| state.items[*index].label.as_str())
             .collect();
-        assert!(labels.iter().all(|label| label.contains('s')));
+        assert_eq!(labels, vec!["select 1", "select 2", "insert into t"]);
+        for ch in "elect".chars() {
+            state.push(ch);
+        }
+        let labels: Vec<&str> = state
+            .matches
+            .iter()
+            .map(|index| state.items[*index].label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["select 1", "select 2"]);
     }
 
     #[test]
@@ -271,6 +303,27 @@ mod tests {
     fn truncate_adds_ellipsis() {
         assert_eq!(super::truncate("hello", 10), "hello");
         assert_eq!(super::truncate("hello world", 6), "hello…");
+        let cjk = super::truncate("漢字かな", 5);
+        assert_eq!(UnicodeWidthStr::width(cjk.as_str()), 5);
+        let combining = super::truncate("e\u{0301}xyz", 2);
+        assert_eq!(combining, "e\u{0301}…");
+        assert_eq!(super::pad_right("漢字", 6), "漢字  ");
+    }
+
+    #[test]
+    fn render_shows_title_rows_and_selected_preview() {
+        let mut state = state(&["select 1", "select 2"]);
+        state.open = true;
+        state.push('2');
+        let rendered = render_to_string(40, 6, |frame| {
+            super::render(frame, frame.area(), &state, &Theme::default());
+        });
+        assert!(rendered.contains("history: 2"), "rendered:\n{rendered}");
+        assert!(rendered.contains("select 2"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("preview of select 2"),
+            "rendered:\n{rendered}"
+        );
     }
 
     #[test]

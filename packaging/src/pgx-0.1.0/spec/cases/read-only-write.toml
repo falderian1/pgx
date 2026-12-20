@@ -1,0 +1,4 @@
+bin.name = "pgx"
+args = ["--read-only", "-c", "create table nope (x int)"]
+status.code = 1
+fs.sandbox = true

@@ -50,7 +50,6 @@ impl Format {
 /// are LF.
 fn escape_text(value: &str, sep: u8) -> String {
     let needs_quote = value.contains('"')
-        || value.contains(',')
         || (sep == b',' && value.contains(','))
         || (sep == b'\t' && value.contains('\t'))
         || value.contains('\n')
@@ -169,7 +168,10 @@ fn write_markdown(writer: &mut dyn Write, set: &ResultSet) -> std::io::Result<()
         let cells: Vec<String> = cells
             .iter()
             .map(|cell| match cell {
-                Some(value) => value.replace('|', "\\|").replace('\n', " "),
+                Some(value) => value
+                    .replace('\\', "\\\\")
+                    .replace('|', "\\|")
+                    .replace('\n', " "),
                 None => String::new(),
             })
             .collect();
@@ -214,6 +216,7 @@ pub fn write_inserts_as(
     table: &str,
     set: &ResultSet,
 ) -> std::io::Result<()> {
+    let table = table.split('.').map(ident).collect::<Vec<_>>().join(".");
     let columns = set
         .columns
         .iter()
@@ -337,6 +340,8 @@ mod tests {
         let text = rendered(Format::Tsv);
         assert!(text.starts_with("id\tname\tnote\n"));
         assert!(text.contains("o'brien"));
+        // Commas are ordinary text in TSV; newlines still force quoting.
+        assert!(text.contains("o'brien\t\"a, b\nline\""));
     }
 
     #[test]
@@ -361,10 +366,12 @@ mod tests {
     fn markdown_escapes_pipes() {
         let mut set = set();
         set.rows[0][2] = Some("a|b".into());
+        set.rows[1][2] = Some("c\\|d".into());
         let mut out = Vec::new();
         write_set(&mut out, &set, Format::Markdown).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("| a\\|b |"));
+        assert!(text.contains("| c\\\\\\|d |"));
         assert!(text.contains("| --- | --- | --- |"));
     }
 
@@ -373,9 +380,16 @@ mod tests {
         let mut out = Vec::new();
         write_inserts_as(&mut out, "public.users", &set()).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("INSERT INTO public.users (\"id\", \"name\", \"note\")"));
+        assert!(text.contains("INSERT INTO \"public\".\"users\" (\"id\", \"name\", \"note\")"));
         assert!(text.contains("'o''brien'"));
         assert!(text.contains("NULL"));
+        let mut quoted = Vec::new();
+        write_inserts_as(&mut quoted, "my table", &set()).unwrap();
+        assert!(
+            String::from_utf8(quoted)
+                .unwrap()
+                .contains("INSERT INTO \"my table\"")
+        );
     }
 
     #[test]

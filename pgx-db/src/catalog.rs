@@ -155,7 +155,7 @@ impl DbConnection {
                    FROM pg_catalog.pg_namespace n \
                    WHERE n.nspname <> 'pg_catalog' \
                      AND n.nspname <> 'information_schema' \
-                     AND n.nspname NOT LIKE 'pg_%' \
+                     AND left(n.nspname, 3) <> 'pg_' \
                    ORDER BY n.nspname";
         let sets = self.run(sql, CATALOG_CAP).await?;
         let mut nodes = Vec::new();
@@ -172,14 +172,14 @@ impl DbConnection {
     pub async fn load_catalog(&self) -> Result<Vec<CatalogNode>, DbError> {
         const USER_NS: &str = "n.nspname <> 'pg_catalog' \
              AND n.nspname <> 'information_schema' \
-             AND n.nspname NOT LIKE 'pg_%'";
+             AND left(n.nspname, 3) <> 'pg_'";
         let mut nodes = self.list_schemas().await?;
         let queries = [
             format!(
                 "SELECT n.nspname AS ns, c.relname AS name, c.relkind AS kind \
                  FROM pg_catalog.pg_class c \
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE {USER_NS} AND c.relkind IN ('r','v','m','S') \
+                 WHERE {USER_NS} AND c.relkind IN ('r','v','m','S','p','f') \
                  ORDER BY n.nspname, c.relname"
             ),
             format!(
@@ -192,8 +192,9 @@ impl DbConnection {
                 "SELECT n.nspname AS ns, t.typname AS name, 't' AS kind \
                  FROM pg_catalog.pg_type t \
                  JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
-                 JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
-                 WHERE {USER_NS} AND t.typtype = 'c' AND c.relkind = 'c' \
+                 LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
+                 WHERE {USER_NS} \
+                   AND (t.typtype IN ('e','d') OR (t.typtype = 'c' AND c.relkind = 'c')) \
                  ORDER BY n.nspname, t.typname"
             ),
             format!(
@@ -243,7 +244,7 @@ impl DbConnection {
              FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = {schema} \
-               AND c.relkind IN ('r','v','m','S') \
+               AND c.relkind IN ('r','v','m','S','p','f') \
              ORDER BY c.relname"
         );
         let func_sql = format!(
@@ -257,10 +258,9 @@ impl DbConnection {
             "SELECT t.typname AS name, 't' AS kind, {schema} AS ns \
              FROM pg_catalog.pg_type t \
              JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
-             JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
+             LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
              WHERE n.nspname = {schema} \
-               AND t.typtype = 'c' \
-               AND c.relkind = 'c' \
+               AND (t.typtype IN ('e','d') OR (t.typtype = 'c' AND c.relkind = 'c')) \
              ORDER BY t.typname"
         );
 
@@ -413,7 +413,7 @@ impl DbConnection {
             .and_then(|(row, columns)| cell_str(row, columns, "kind"))
             .unwrap_or_default();
         match kind.as_str() {
-            "r" | "p" => Ok(NodeKind::Table),
+            "r" | "p" | "f" => Ok(NodeKind::Table),
             "v" => Ok(NodeKind::View),
             "m" => Ok(NodeKind::MatView),
             "S" => Ok(NodeKind::Sequence),
@@ -428,7 +428,7 @@ impl DbConnection {
         let relname = quote(&node.label);
         let mut out = String::new();
         out.push_str(&format!(
-            "{}{}.{}\n",
+            "{} {}.{}\n",
             kind_word(&node.kind),
             parent_id_schema(&node.id),
             node.label
@@ -453,14 +453,19 @@ impl DbConnection {
         );
         let sets = self.run(&col_sql, CATALOG_CAP).await?;
         if let Some(set) = sets.first() {
-            out.push_str("Column  Type  Nullable  Default\n");
-            for row in &set.rows {
-                let name = cell_str(row, &set.columns, "name").unwrap_or_default();
-                let typ = cell_str(row, &set.columns, "typ").unwrap_or_default();
-                let nullable = cell_str(row, &set.columns, "nullable").unwrap_or_default();
-                let default = cell_str(row, &set.columns, "default").unwrap_or_default();
-                out.push_str(&format!("{name}  {typ}  {nullable}  {default}\n"));
-            }
+            let rows: Vec<[String; 4]> = set
+                .rows
+                .iter()
+                .map(|row| {
+                    [
+                        cell_str(row, &set.columns, "name").unwrap_or_default(),
+                        cell_str(row, &set.columns, "typ").unwrap_or_default(),
+                        cell_str(row, &set.columns, "nullable").unwrap_or_default(),
+                        cell_str(row, &set.columns, "default").unwrap_or_default(),
+                    ]
+                })
+                .collect();
+            out.push_str(&format_relation_columns(&rows));
         }
 
         // Indexes.
@@ -527,6 +532,38 @@ impl DbConnection {
 
         Ok(out)
     }
+}
+
+/// Render the four-column relation detail table with aligned rows.
+fn format_relation_columns(rows: &[[String; 4]]) -> String {
+    let width = |index: usize, header: &str| {
+        rows.iter()
+            .map(|row| row[index].chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(header.len())
+    };
+    let name_w = width(0, "Column");
+    let type_w = width(1, "Type");
+    let null_w = width(2, "Nullable");
+    let mut out = format!(
+        "{:<name_w$}  {:<type_w$}  {:<null_w$}  Default\n",
+        "Column", "Type", "Nullable"
+    );
+    for row in rows {
+        if row[3].is_empty() {
+            out.push_str(&format!(
+                "{:<name_w$}  {:<type_w$}  {:<null_w$}\n",
+                row[0], row[1], row[2]
+            ));
+        } else {
+            out.push_str(&format!(
+                "{:<name_w$}  {:<type_w$}  {:<null_w$}  {}\n",
+                row[0], row[1], row[2], row[3]
+            ));
+        }
+    }
+    out
 }
 
 /// Append non-FK constraints under `Constraints:` and FKs under
@@ -788,5 +825,30 @@ mod tests {
     fn parent_id_schema_splits() {
         assert_eq!(parent_id_schema("public.users.id"), "public");
         assert_eq!(parent_id_schema("public"), "public");
+    }
+
+    #[test]
+    fn relation_columns_are_aligned_and_complete() {
+        let rows = vec![
+            [
+                "id".to_owned(),
+                "integer".to_owned(),
+                "not null".to_owned(),
+                "nextval('users_id_seq'::regclass)".to_owned(),
+            ],
+            [
+                "user_id".to_owned(),
+                "integer".to_owned(),
+                "not null".to_owned(),
+                String::new(),
+            ],
+        ];
+        let text = format_relation_columns(&rows);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("Column"));
+        assert_eq!(lines[1].find("integer"), lines[2].find("integer"));
+        assert!(lines[1].contains("nextval('users_id_seq'::regclass)"));
+        assert!(lines[2].trim_end().ends_with("not null"));
     }
 }

@@ -1,0 +1,49 @@
+.TH PGX 1 "December 2026" "pgx 0.1.0" "User Commands"
+.SH NAME
+pgx \- fast keyboard-first PostgreSQL terminal UI
+.SH SYNOPSIS
+.B pgx
+[\fIoptions\fR] [\fIconnection-url\fR]
+.br
+.B pgx
+\-c \fIsql\fR
+.br
+.B pgx
+\-f \fIfile\fR
+.br
+.B pgx
+\-\-read-only [\fIoptions\fR] [\fIconnection-url\fR]
+.SH DESCRIPTION
+pgx is a modal, Helix-style PostgreSQL client for the terminal. It offers
+a results grid, schema browser, autocomplete, query history, snippets,
+CSV/TSV/JSON/NDJSON/Markdown/SQL export, a built-in pager, and native
+implementations of common psql backslash commands.
+.SH OPTIONS
+.TP
+\fIconnection-url\fR
+postgres:// URL; defaults to PG* environment variables.
+.TP
+\-c \fIsql\fR
+Run one command and exit. Backslash commands are supported.
+.TP
+\-f \fIfile\fR
+Run a SQL script and exit.
+.TP
+\-\-read-only
+Reject writes client-side and set default_transaction_read_only on the server.
+.SH ENVIRONMENT
+PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE, PGPASSFILE,
+XDG_CONFIG_HOME, XDG_DATA_HOME.
+.SH FILES
+$XDG_CONFIG_HOME/pgx/config.toml \- theme and layout.
+.br
+$XDG_CONFIG_HOME/pgx/snippets.toml \- pinned SQL snippets.
+.br
+$XDG_DATA_HOME/pgx/history.jsonl \- query history (passwords masked).
+.SH BACKSLASH COMMANDS
+\\l \\dt \\dv \\dm \\di \\ds \\dn \\df \\du \\d \\d+ \\x \\timing \\conninfo
+\\q \\? \\echo \\set \\unset \\i \\o \\copy \\watch \\pset \\e \\c
+.SH EXIT STATUS
+0 on success, non-zero on failure.
+.SH SEE ALSO
+psql(1)

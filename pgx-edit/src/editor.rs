@@ -111,15 +111,22 @@ impl EditorState {
     }
 
     /// Find the next (`forward`) or previous literal occurrence of `needle`,
-    /// wrapping around, and select it. Matching is ASCII case-insensitive.
+    /// wrapping around, and select it. Matching is case-insensitive.
     pub fn search(&mut self, needle: &str, forward: bool) -> bool {
         if needle.is_empty() {
             return false;
         }
         let text = self.buffer.text();
-        let hay: Vec<char> = text.chars().map(|ch| ch.to_ascii_lowercase()).collect();
-        let pat: Vec<char> = needle.chars().map(|ch| ch.to_ascii_lowercase()).collect();
-        if pat.len() > hay.len() {
+        let mut hay = Vec::new();
+        let mut offsets = Vec::new();
+        for (char_index, ch) in text.chars().enumerate() {
+            for lower in ch.to_lowercase() {
+                hay.push(lower);
+                offsets.push(char_index);
+            }
+        }
+        let pat: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+        if pat.is_empty() || pat.len() > hay.len() {
             return false;
         }
         let count = hay.len() - pat.len() + 1;
@@ -138,9 +145,14 @@ impl EditorState {
                 (start + count - 1 - step) % count
             };
             if hay[index..index + pat.len()] == pat[..] {
+                let start_char = offsets[index];
+                let end_char = offsets
+                    .get(index + pat.len())
+                    .copied()
+                    .unwrap_or_else(|| text.chars().count());
                 self.set_selection(Selection {
-                    anchor: index,
-                    head: index + pat.len(),
+                    anchor: start_char,
+                    head: end_char.max(start_char),
                 });
                 return true;
             }
@@ -209,5 +221,18 @@ mod tests {
         let mut editor = EditorState::new("abc");
         assert!(!editor.search("zzz", true));
         assert!(!editor.search("", true));
+    }
+
+    #[test]
+    fn search_is_unicode_case_insensitive() {
+        let mut editor = EditorState::new("привет мир ПРИВЕТ");
+        assert!(editor.search("ПРИВЕТ", true));
+        assert_eq!(editor.selection.range(), (0, 6));
+        assert!(editor.search("привет", true));
+        assert_eq!(editor.selection.range(), (11, 17));
+
+        let mut editor = EditorState::new("café CAFÉ");
+        assert!(editor.search("CAFÉ", true));
+        assert_eq!(editor.selection.range(), (0, 4));
     }
 }

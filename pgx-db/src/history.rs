@@ -58,15 +58,18 @@ impl History {
             .collect()
     }
 
-    /// Record a statement. Duplicate (sql, connection) replaces the old
-    /// entry in place (psql keeps the newest occurrence position).
+    /// Record a statement. Duplicate `(sql, connection)` entries move to the
+    /// front (newest position) with their updated timestamp/duration/status.
     pub fn record(&mut self, entry: HistoryEntry) {
         let key = (entry.sql.clone(), entry.connection.clone());
-        if let Some(index) = self.seen.get(&key).copied()
+        if let Some(index) = self.seen.remove(&key)
             && index < self.entries.len()
         {
-            self.entries[index] = entry;
-            return;
+            self.entries.remove(index);
+            for (i, old) in self.entries.iter().enumerate().skip(index) {
+                self.seen
+                    .insert((old.sql.clone(), old.connection.clone()), i);
+            }
         }
         let index = self.entries.len();
         self.seen.insert(key, index);
@@ -105,9 +108,21 @@ impl History {
     pub fn append(path: &PathBuf, entry: &HistoryEntry) {
         let Some(parent) = path.parent() else { return };
         let _ = fs::create_dir_all(parent);
-        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let Ok(mut file) = options.open(path) else {
             return;
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
         if let Ok(line) = serde_json::to_string(entry) {
             let _ = writeln!(file, "{line}");
         }
@@ -116,6 +131,7 @@ impl History {
     /// Default history path.
     pub fn default_path() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME")
@@ -138,22 +154,47 @@ pub fn mask_secrets(sql: &str) -> String {
     while i < bytes.len() {
         // URL passwords: scheme://user:password@host
         if bytes[i..].starts_with(b"://") {
-            out.extend_from_slice(b"://");
-            i += 3;
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'@' {
-                i += 1;
-            }
-            let userinfo = &bytes[start..i];
-            match userinfo.iter().position(|&byte| byte == b':') {
-                Some(colon) => {
-                    out.extend_from_slice(&userinfo[..colon]);
-                    out.extend_from_slice(b":***");
+            let start = i + 3;
+            let mut j = start;
+            let mut at = None;
+            while j < bytes.len()
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(bytes[j], b'/' | b'?' | b'#' | b'\'' | b'"')
+            {
+                if bytes[j] == b'@' {
+                    at = Some(j);
+                    break;
                 }
-                None => out.extend_from_slice(userinfo),
+                j += 1;
             }
-            if i < bytes.len() {
+            out.extend_from_slice(b"://");
+            if let Some(at) = at {
+                let userinfo = &bytes[start..at];
+                match userinfo.iter().position(|&byte| byte == b':') {
+                    Some(colon) => {
+                        out.extend_from_slice(&userinfo[..colon]);
+                        out.extend_from_slice(b":***");
+                    }
+                    None => out.extend_from_slice(userinfo),
+                }
                 out.push(b'@');
+                i = at + 1;
+            } else {
+                i = start;
+            }
+            continue;
+        }
+        // URL query password: ?password=secret / &password=secret
+        if matches!(bytes[i], b'?' | b'&')
+            && starts_with_ignore_ascii_case(&bytes[i + 1..], b"password=")
+        {
+            out.push(bytes[i]);
+            out.extend_from_slice(b"password=***");
+            i += 1 + b"password=".len();
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'&' | b'\'' | b'"')
+            {
                 i += 1;
             }
             continue;
@@ -169,29 +210,76 @@ pub fn mask_secrets(sql: &str) -> String {
         };
         if let Some(keyword) = keyword {
             let mut j = i + keyword.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
+            skip_sql_gap(bytes, &mut j);
             let has_equals = j < bytes.len() && bytes[j] == b'=';
             if has_equals {
                 j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
+                skip_sql_gap(bytes, &mut j);
             }
-            if j < bytes.len() && bytes[j] == b'\'' {
+            if bytes.get(j) == Some(&b'$')
+                && let Some(tag_end) = dollar_tag_end(bytes, j)
+            {
+                let tag = &bytes[j..tag_end];
+                let mut end = tag_end;
+                while end + tag.len() <= bytes.len() {
+                    if &bytes[end..end + tag.len()] == tag {
+                        end += tag.len();
+                        break;
+                    }
+                    end += 1;
+                }
                 out.extend_from_slice(&bytes[i..i + keyword.len()]);
                 if has_equals {
                     out.push(b'=');
                 }
-                j += 1;
-                while j < bytes.len() && bytes[j] != b'\'' {
-                    j += 1;
+                out.extend_from_slice(tag);
+                out.extend_from_slice(b"***");
+                out.extend_from_slice(tag);
+                i = end;
+                continue;
+            }
+            let escape_prefix = (bytes.get(j).is_some_and(|b| matches!(b, b'E' | b'e'))
+                && bytes.get(j + 1) == Some(&b'\''))
+            .then(|| bytes[j]);
+            let mut quote_at = j + usize::from(escape_prefix.is_some());
+            if bytes.get(quote_at) == Some(&b'\'') {
+                out.extend_from_slice(&bytes[i..i + keyword.len()]);
+                if has_equals {
+                    out.push(b'=');
                 }
-                if j < bytes.len() {
-                    j += 1;
+                if let Some(prefix) = escape_prefix {
+                    out.push(prefix);
                 }
                 out.extend_from_slice(b"'***'");
+                quote_at += 1;
+                while quote_at < bytes.len() {
+                    if escape_prefix.is_some() && bytes[quote_at] == b'\\' {
+                        quote_at = (quote_at + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[quote_at] == b'\'' {
+                        if bytes.get(quote_at + 1) == Some(&b'\'') {
+                            quote_at += 2;
+                            continue;
+                        }
+                        quote_at += 1;
+                        break;
+                    }
+                    quote_at += 1;
+                }
+                i = quote_at;
+                continue;
+            }
+            if has_equals {
+                // Unquoted conninfo password=secret.
+                out.extend_from_slice(&bytes[i..i + keyword.len()]);
+                out.extend_from_slice(b"=***");
+                while j < bytes.len()
+                    && !bytes[j].is_ascii_whitespace()
+                    && !matches!(bytes[j], b';' | b'&' | b'\'' | b'"' | b')')
+                {
+                    j += 1;
+                }
                 i = j;
                 continue;
             }
@@ -210,6 +298,47 @@ pub fn mask_secrets(sql: &str) -> String {
 
 fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn skip_sql_gap(bytes: &[u8], j: &mut usize) {
+    loop {
+        while *j < bytes.len() && bytes[*j].is_ascii_whitespace() {
+            *j += 1;
+        }
+        if bytes.get(*j..*j + 2) == Some(b"/*") {
+            *j += 2;
+            while *j + 1 < bytes.len() && &bytes[*j..*j + 2] != b"*/" {
+                *j += 1;
+            }
+            *j = (*j + 2).min(bytes.len());
+            continue;
+        }
+        if bytes.get(*j..*j + 2) == Some(b"--") {
+            while *j < bytes.len() && bytes[*j] != b'\n' {
+                *j += 1;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+fn dollar_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    if bytes.get(j) == Some(&b'$') {
+        return Some(j + 1);
+    }
+    if !bytes
+        .get(j)
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    (bytes.get(j) == Some(&b'$')).then_some(j + 1)
 }
 
 #[cfg(test)]
@@ -232,10 +361,21 @@ mod tests {
         history.record(entry("select 1", "conn-a"));
         history.record(entry("select 2", "conn-a"));
         assert_eq!(history.len(), 2);
-        // Duplicate replaces in place.
-        history.record(entry("select 1", "conn-a"));
+        let mut rerun = entry("select 1", "conn-a");
+        rerun.at = 1_700_000_123;
+        rerun.duration_ms = 42;
+        rerun.success = false;
+        history.record(rerun);
         assert_eq!(history.len(), 2);
-        assert_eq!(history.entries()[0].sql, "select 1");
+        // Rerun moves to newest position with its updated metadata.
+        assert_eq!(history.entries()[0].sql, "select 2");
+        assert_eq!(history.entries()[1].sql, "select 1");
+        assert_eq!(history.entries()[1].at, 1_700_000_123);
+        assert_eq!(history.entries()[1].duration_ms, 42);
+        assert!(!history.entries()[1].success);
+        assert_eq!(history.entries()[0].sql, "select 2");
+        // Next filtered view (newest first) shows the rerun first.
+        assert_eq!(history.for_connection("conn-a")[0].sql, "select 1");
     }
 
     #[test]
@@ -271,6 +411,30 @@ mod tests {
         let loaded = History::load(&path);
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded.entries()[1].sql, "select 2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_creates_private_file_and_preserves_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgx_history_append_private-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("history.jsonl");
+        History::append(&path, &entry("select 1", "c"));
+        History::append(&path, &entry("select 2", "c"));
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            History::append(&path, &entry("select 3", "c"));
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -312,6 +476,37 @@ mod tests {
     }
 
     #[test]
+    fn masks_escape_strings_doubled_quotes_and_query_passwords() {
+        let masked = mask_secrets("ALTER ROLE x PASSWORD E'hunter2'");
+        assert!(!masked.contains("hunter2"), "{masked}");
+        assert!(masked.contains("***"));
+
+        let masked = mask_secrets("ALTER ROLE x PASSWORD 'it''s-secret'");
+        assert!(!masked.contains("secret"), "{masked}");
+        assert!(masked.contains("'***'"));
+
+        let masked = mask_secrets("set password='it''s-secret' login");
+        assert!(!masked.contains("secret"), "{masked}");
+
+        let masked = mask_secrets("postgres://host/db?password=querysecret&sslmode=require");
+        assert!(!masked.contains("querysecret"), "{masked}");
+        assert!(masked.contains("password=***"));
+        assert!(masked.contains("sslmode=require"));
+
+        let masked = mask_secrets("host=db password=plainsecret user=ada");
+        assert!(!masked.contains("plainsecret"), "{masked}");
+        assert!(masked.contains("password=***"));
+
+        let masked = mask_secrets("ALTER ROLE x PASSWORD /* comment */ 'hunter2'");
+        assert!(!masked.contains("hunter2"), "{masked}");
+        let masked = mask_secrets("ALTER ROLE x PASSWORD $$hunter2$$");
+        assert!(!masked.contains("hunter2"), "{masked}");
+        assert!(masked.contains("$$***$$"), "{masked}");
+        let masked = mask_secrets("ALTER ROLE x PASSWORD $tag$hunter2$tag$");
+        assert!(!masked.contains("hunter2"), "{masked}");
+    }
+
+    #[test]
     fn preserves_unicode_sql_without_panicking() {
         let sql = "select '漢字テスト' as cjk, '🙂' as emoji";
         assert_eq!(mask_secrets(sql), sql);
@@ -337,9 +532,17 @@ mod tests {
         }
         assert_eq!(history.len(), MAX_ENTRIES);
         // Oldest dropped, newest kept.
+        assert_eq!(history.entries()[0].sql, "select 10");
         assert_eq!(
             history.entries().last().map(|e| e.sql.clone()),
             Some(format!("select {}", MAX_ENTRIES + 9))
         );
+        // Dedupe still works after eviction.
+        let mut rerun = entry("select 10", "c");
+        rerun.at = 1_700_000_999;
+        history.record(rerun);
+        assert_eq!(history.len(), MAX_ENTRIES);
+        assert_eq!(history.entries().last().unwrap().sql, "select 10");
+        assert_eq!(history.entries().last().unwrap().at, 1_700_000_999);
     }
 }

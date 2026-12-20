@@ -1,0 +1,194 @@
+use crate::theme::Theme;
+use pgx_edit::{
+    command::Command,
+    keymap::{Key, Keymap},
+};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph},
+};
+
+pub fn render(frame: &mut Frame<'_>, area: Rect, prefix: &[Key], keymap: &Keymap, theme: &Theme) {
+    let mut lines = Vec::new();
+    for key in keymap.next_keys(prefix) {
+        let mut sequence = prefix.to_vec();
+        sequence.push(key);
+        let label = keymap
+            .lookup(&sequence)
+            .map(command_label)
+            .unwrap_or_else(|| "…".to_owned());
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {:3} ", key_label(key)),
+                Style::new().fg(theme.accent()),
+            ),
+            Span::styled(label, Style::new().fg(theme.foreground())),
+        ]));
+    }
+
+    let title = format!(
+        "which-key{}",
+        if prefix.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", key_sequence_label(prefix))
+        }
+    );
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .style(Style::new().fg(theme.foreground()))
+            .border_style(Style::new().fg(theme.accent())),
+    );
+    frame.render_widget(widget, area);
+}
+
+/// Space menu from §4 of the master plan.
+pub fn render_space(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+    let entries = [
+        ("r", "run selection"),
+        ("R", "run buffer"),
+        ("t", "tables / tree"),
+        ("d", "schema map (ER graph)"),
+        ("h", "history page"),
+        ("s", "snippets picker"),
+        ("n", "new tab"),
+        ("w", "close tab"),
+        ("1-9", "switch tab (existing)"),
+        ("e", "export CSV (results)"),
+        ("p", "pager (results)"),
+        ("c", "connections page"),
+        (",", "settings page"),
+        ("x", "expanded (results)"),
+        ("?", "help"),
+    ];
+    let lines: Vec<Line<'static>> = entries
+        .iter()
+        .map(|(key, label)| {
+            Line::from(vec![
+                Span::styled(format!(" {key:3} "), Style::new().fg(theme.accent())),
+                Span::styled((*label).to_owned(), Style::new().fg(theme.foreground())),
+            ])
+        })
+        .collect();
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("space")
+            .style(Style::new().fg(theme.foreground()))
+            .border_style(Style::new().fg(theme.accent())),
+    );
+    frame.render_widget(widget, area);
+}
+
+pub fn key_label(key: Key) -> String {
+    match key {
+        Key::Char(ch) => ch.to_string(),
+        Key::Ctrl(ch) => format!("C-{ch}"),
+        Key::Alt(ch) => format!("A-{ch}"),
+        Key::Enter => "enter".into(),
+        Key::Tab => "tab".into(),
+        Key::Backspace => "bs".into(),
+        Key::Delete => "del".into(),
+        Key::Esc => "esc".into(),
+        Key::Up => "up".into(),
+        Key::Down => "down".into(),
+        Key::Left => "left".into(),
+        Key::Right => "right".into(),
+        Key::Home => "home".into(),
+        Key::End => "end".into(),
+    }
+}
+
+fn key_sequence_label(keys: &[Key]) -> String {
+    keys.iter()
+        .copied()
+        .map(key_label)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn command_label(command: Command) -> String {
+    use pgx_edit::{command::AwaitChar, mode::Mode, motion::Motion, operator::Operator};
+    match command {
+        Command::Motion(motion) => match motion {
+            Motion::Left => "left",
+            Motion::Right => "right",
+            Motion::Up => "up",
+            Motion::Down => "down",
+            Motion::WordForward => "next word",
+            Motion::WordBackward => "prev word",
+            Motion::WordEnd => "word end",
+            Motion::LineStart => "line start",
+            Motion::LineEnd => "line end",
+            Motion::DocStart => "first line",
+            Motion::DocEnd => "last line",
+            Motion::Find(_) => "find char",
+            Motion::Till(_) => "till char",
+            Motion::FindBack(_) => "find back",
+            Motion::TillBack(_) => "till back",
+            Motion::SelectAll => "select all",
+            Motion::SelectLine => "select line",
+            Motion::Collapse => "collapse",
+        }
+        .to_owned(),
+        Command::Operator(operator) => match operator {
+            Operator::Delete => "delete",
+            Operator::Change => "change",
+            Operator::Yank => "yank",
+            Operator::Paste => "paste",
+            Operator::PasteBefore => "paste before",
+            Operator::Indent => "indent",
+            Operator::Outdent => "outdent",
+            Operator::SwapCase => "swap case",
+        }
+        .to_owned(),
+        Command::Mode(mode) => match mode {
+            Mode::Normal => "normal",
+            Mode::Insert => "insert",
+            Mode::Select => "select",
+        }
+        .to_owned(),
+        Command::InsertBefore => "insert before".into(),
+        Command::InsertAfter => "insert after".into(),
+        Command::InsertLineStart => "insert at line start".into(),
+        Command::InsertLineEnd => "insert at line end".into(),
+        Command::OpenBelow => "open line below".into(),
+        Command::OpenAbove => "open line above".into(),
+        Command::Undo => "undo".into(),
+        Command::Redo => "redo".into(),
+        Command::AwaitChar(kind) => match kind {
+            AwaitChar::Find => "find",
+            AwaitChar::Till => "till",
+            AwaitChar::FindBack => "find back",
+            AwaitChar::TillBack => "till back",
+        }
+        .to_owned(),
+        Command::InsertText(_) => "insert".into(),
+        Command::DeleteBackward => "delete back".into(),
+        Command::DeleteForward => "delete fwd".into(),
+        Command::SearchStart => "search".into(),
+        Command::SearchNext => "next match".into(),
+        Command::SearchPrev => "prev match".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{command_label, key_label};
+    use pgx_edit::{command::Command, keymap::Key, motion::Motion};
+
+    #[test]
+    fn labels_keys_and_commands() {
+        assert_eq!(key_label(Key::Char('g')), "g");
+        assert_eq!(key_label(Key::Ctrl('w')), "C-w");
+        assert_eq!(
+            command_label(Command::Motion(Motion::WordForward)),
+            "next word"
+        );
+    }
+}

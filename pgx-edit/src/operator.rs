@@ -96,9 +96,9 @@ fn swap_case(state: &mut EditorState) {
         .chars()
         .map(|ch| {
             if ch.is_uppercase() {
-                ch.to_lowercase().next().unwrap_or(ch)
+                ch.to_lowercase().collect::<String>()
             } else {
-                ch.to_uppercase().next().unwrap_or(ch)
+                ch.to_uppercase().collect::<String>()
             }
         })
         .collect();
@@ -146,5 +146,22 @@ mod tests {
         editor.set_selection(Selection { anchor: 0, head: 5 });
         apply(&mut editor, Operator::SwapCase);
         assert_eq!(editor.buffer.text(), "hELLO");
+    }
+
+    #[test]
+    fn swap_case_handles_expanding_case_mappings() {
+        let mut editor = EditorState::new("Straße");
+        editor.set_selection(Selection { anchor: 0, head: 6 });
+        apply(&mut editor, Operator::SwapCase);
+        assert_eq!(editor.buffer.text(), "sTRASSE");
+    }
+
+    #[test]
+    fn yank_at_eof_keeps_previous_register() {
+        let mut editor = EditorState::new("abc");
+        editor.register.set("keep".into());
+        editor.set_selection(Selection::point(3));
+        apply(&mut editor, Operator::Yank);
+        assert_eq!(editor.register.get(), "keep");
     }
 }

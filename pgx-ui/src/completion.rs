@@ -9,6 +9,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// A ranked completion candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,22 +104,20 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &CompletionState, theme:
     {
         let selected = index == state.selected;
         let style = if selected {
-            Style::new().bg(theme.accent()).fg(theme.background())
+            Style::new().bg(theme.accent()).fg(theme.on_accent())
         } else {
             Style::new().fg(theme.foreground())
         };
-        let detail_width = area.width.saturating_sub(candidate.label.len() as u16 + 4);
+        let label_width = UnicodeWidthStr::width(candidate.label.as_str());
+        let detail_width = (area.width as usize).saturating_sub(label_width + 4);
         let detail = if candidate.detail.is_empty() {
             String::new()
         } else {
-            format!(
-                " {:width$} ",
-                candidate.detail,
-                width = detail_width as usize
-            )
+            format!(" {} ", pad_right(&candidate.detail, detail_width))
         };
+        let label = truncate(&candidate.label, 24);
         lines.push(Line::from(vec![
-            Span::styled(format!(" {:<width$} ", candidate.label, width = 24), style),
+            Span::styled(format!(" {} ", pad_right(&label, 24)), style),
             Span::styled(detail, Style::new().fg(theme.muted())),
         ]));
     }
@@ -133,9 +132,41 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &CompletionState, theme:
     frame.render_widget(widget, area);
 }
 
+fn truncate(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max {
+        return text.to_owned();
+    }
+    let budget = max.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = ch.width().unwrap_or(0);
+        if used + width > budget {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push('…');
+    out
+}
+
+fn pad_right(text: &str, width: usize) -> String {
+    let mut out = text.to_owned();
+    let used = UnicodeWidthStr::width(text);
+    if used < width {
+        out.push_str(&" ".repeat(width - used));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Candidate, CompletionState};
+    use crate::{testing::render_to_string, theme::Theme};
 
     fn state(labels: &[&str]) -> CompletionState {
         CompletionState {
@@ -163,9 +194,8 @@ mod tests {
     fn fuzzy_ranks_prefix_first() {
         let mut state = state(&["user_id", "username", "userversion", "orders"]);
         state.rank("user");
-        // Non-matching labels drop out; matching ones stay.
-        assert!(!state.candidates.iter().any(|c| c.label == "orders"));
-        assert_eq!(state.candidates.len(), 3);
+        let labels: Vec<&str> = state.candidates.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["user_id", "username", "userversion"]);
     }
 
     #[test]
@@ -195,6 +225,31 @@ mod tests {
         state.move_selection(false);
         state.move_selection(false);
         assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn render_shows_candidates_and_title() {
+        let mut state = CompletionState {
+            open: true,
+            candidates: vec![
+                Candidate {
+                    label: "SELECT".into(),
+                    detail: "keyword".into(),
+                },
+                Candidate {
+                    label: "users".into(),
+                    detail: "table".into(),
+                },
+            ],
+            ..CompletionState::default()
+        };
+        state.prefix = "u".into();
+        let rendered = render_to_string(40, 5, |frame| {
+            super::render(frame, frame.area(), &state, &Theme::default());
+        });
+        assert!(rendered.contains("complete u (2)"), "rendered:\n{rendered}");
+        assert!(rendered.contains("SELECT"), "rendered:\n{rendered}");
+        assert!(rendered.contains("table"), "rendered:\n{rendered}");
     }
 
     #[test]

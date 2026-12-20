@@ -13,5 +13,6 @@ pub mod history;
 pub mod meta;
 pub mod notify;
 pub mod result;
+pub mod schema_graph;
 pub mod snippets;
 pub mod splitter;

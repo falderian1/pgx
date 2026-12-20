@@ -18,4 +18,9 @@ tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+insta.workspace = true
+portable-pty = "0.9"
+proptest = "1"
 tokio-postgres.workspace = true
+unicode-width.workspace = true
+vt100 = "0.15"

@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bd6d7809efeccb3fe097f8deb742cd9814fee651391e6333786ecf3dfb156eda # shrinks to events = [Some(Resize(20, 0))]
+cc 9ecabdeaab89d2d96c87c97becbbf32ac80d321ba4c37ae790a0598201833068 # shrinks to events = [Some(Resize(20, 0))], page = 1
+cc 4d29af2448cc9b7a03b26e7ff8f659460a39a0b7eb3746fa7ad3243b5167fae8 # shrinks to events = [Some(Key(KeyEvent { code: Backspace, modifiers: KeyModifiers(0x0), kind: Press, state: KeyEventState(0x0) })), Some(Key(KeyEvent { code: Char('i'), modifiers: KeyModifiers(SHIFT), kind: Press, state: KeyEventState(0x0) })), Some(Key(KeyEvent { code: Char('中'), modifiers: KeyModifiers(0x0), kind: Press, state: KeyEventState(0x0) })), Some(Key(KeyEvent { code: Enter, modifiers: KeyModifiers(SHIFT), kind: Press, state: KeyEventState(0x0) })), Some(Key(KeyEvent { code: Char('h'), modifiers: KeyModifiers(SHIFT), kind: Press, state: KeyEventState(0x0) }))]

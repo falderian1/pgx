@@ -1,0 +1,34 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History  Connections  Settings  Schema                          space menu · : commands
+                     ─────────────                                                                  
+┌connections───────┐┌connections───────────────────────────────────────────────────────────────────┐
+│no saved connectio││○ current: not connected                                                      │
+│ press n to create││  transaction: idle · read-only: no                                           │
+│                  ││                                                                              │
+│                  ││  (no saved connections — press n to create one)                              │
+│                  ││                                                                              │
+│                  ││  :conn add <url> · :connect <url> · :conn remove <name>                      │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+└──────────────────┘└──────────────────────────────────────────────────────────────────────────────┘
+ j/k move · Enter connect · n new · e edit · d delete · r reconnect                                 
+ NORMAL  connections  idle  not connected  ready                                                    
+:

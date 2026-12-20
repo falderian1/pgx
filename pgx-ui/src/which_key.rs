@@ -53,6 +53,7 @@ pub fn render_space(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         ("r", "run selection"),
         ("R", "run buffer"),
         ("t", "tables / tree"),
+        ("d", "schema graph (tab)"),
         ("h", "history page"),
         ("s", "snippets picker"),
         ("n", "new tab"),
@@ -63,6 +64,7 @@ pub fn render_space(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         ("c", "connections page"),
         (",", "settings page"),
         ("x", "expanded (results)"),
+        ("z", "maximize / restore pane"),
         ("?", "help"),
     ];
     let lines: Vec<Line<'static>> = entries

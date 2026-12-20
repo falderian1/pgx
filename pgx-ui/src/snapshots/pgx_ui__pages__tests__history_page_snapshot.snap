@@ -2,11 +2,11 @@
 source: pgx-ui/src/pages.rs
 expression: rendered
 ---
-┌history — Enter opens in SQL · / filter · Esc back────────────────────────────┐
-│    statement                                   status   duration  time       │
-│✓ select c.id, count(o.id) from customers c  ok          18ms  22:13          │
-│✗ update orders set total = 0  failed       2ms  21:56                        │
+┌history detail────────────────────────────────────────────────────────────────┐
+│ ✓ succeeded  ·  18 ms  ·  22:13                                              │
 │                                                                              │
+│  select c.id, count(o.id) from customers c                                   │
 │                                                                              │
+│ connection  dev                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘

@@ -20,21 +20,25 @@ impl Pane {
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutState {
     pub tree_width: f32,
-    pub editor_height: f32,
+    /// Editor share of the width to the right of the sidebar; the rest is results.
+    pub editor_width: f32,
+    /// Temporarily show only the focused SQL pane; cleared on page switch.
+    pub maximized: Option<Pane>,
 }
 
 impl Default for LayoutState {
     fn default() -> Self {
         Self {
             tree_width: 0.20,
-            editor_height: 0.45,
+            editor_width: 0.50,
+            maximized: None,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutRects {
-    /// Top page-tab bar (SQL / History / Connections / Settings).
+    /// Top page-tab bar (Query / History / Connections / Settings).
     pub tabs: Rect,
     pub tree: Rect,
     /// Editor buffer tab bar (first row above the editor body).
@@ -43,24 +47,60 @@ pub struct LayoutRects {
     /// Results panel tab bar (first row above the results body).
     pub panel_tabs: Rect,
     pub results: Rect,
-    /// Editor + panel column; used whole by the non-SQL pages.
+    /// Editor + results columns; used whole by the non-SQL pages.
     pub main: Rect,
+    /// Contextual hotkey hint bar above the status line.
+    pub hint: Rect,
     pub status: Rect,
     pub command: Rect,
 }
 
-/// Split the terminal VS Code-style: page tabs on top, work area
-/// (sidebar | editor over panel), status bar, command line.
+/// Split the terminal VS Code-style: page tabs on top, three columns
+/// (sidebar | editor | results), then hint, status bar and command line.
 pub fn compute(area: Rect, state: &LayoutState) -> LayoutRects {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(2),
             Constraint::Min(3),
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
         .split(area);
+    let body = outer[1];
+    if let Some(pane) = state.maximized {
+        let zero = Rect::new(area.x, area.y, 0, 0);
+        let tab_row = |area: Rect| Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1.min(area.height),
+        };
+        let rest = |area: Rect| Rect {
+            x: area.x,
+            y: area.y.saturating_add(1),
+            width: area.width,
+            height: area.height.saturating_sub(1),
+        };
+        let (tree, editor_tabs, editor, panel_tabs, results, main) = match pane {
+            Pane::Tree => (body, zero, zero, zero, zero, zero),
+            Pane::Editor => (zero, tab_row(body), rest(body), zero, zero, body),
+            Pane::Results => (zero, zero, zero, tab_row(body), rest(body), body),
+        };
+        return LayoutRects {
+            tabs: clip(outer[0], area),
+            tree: clip(tree, area),
+            editor_tabs: clip(editor_tabs, area),
+            editor: clip(editor, area),
+            panel_tabs: clip(panel_tabs, area),
+            results: clip(results, area),
+            main: clip(main, area),
+            hint: clip(outer[2], area),
+            status: clip(outer[3], area),
+            command: clip(outer[4], area),
+        };
+    }
 
     let tree_pct = (state.tree_width.clamp(0.12, 0.45) * 100.0) as u16;
     let columns = Layout::default()
@@ -68,38 +108,61 @@ pub fn compute(area: Rect, state: &LayoutState) -> LayoutRects {
         .constraints([Constraint::Percentage(tree_pct), Constraint::Min(1)])
         .split(outer[1]);
 
-    let editor_pct = (state.editor_height.clamp(0.20, 0.70) * 100.0) as u16;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
+    let editor_pct = (state.editor_width.clamp(0.25, 0.75) * 100.0) as u16;
+    let work = Layout::default()
+        .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(editor_pct), Constraint::Min(1)])
         .split(columns[1]);
 
     let editor_split = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(rows[0]);
+        .split(work[0]);
     let results_split = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(rows[1]);
+        .split(work[1]);
 
     let main = Rect {
-        x: rows[0].x,
-        y: rows[0].y,
-        width: rows[0].width,
-        height: rows[0].height + rows[1].height,
+        x: work[0].x,
+        y: work[0].y,
+        width: work[0].width + work[1].width,
+        height: work[0].height,
     };
 
     LayoutRects {
-        tabs: outer[0],
-        tree: columns[0],
-        editor_tabs: editor_split[0],
-        editor: editor_split[1],
-        panel_tabs: results_split[0],
-        results: results_split[1],
-        main,
-        status: outer[2],
-        command: outer[3],
+        tabs: clip(outer[0], area),
+        tree: clip(columns[0], area),
+        editor_tabs: clip(editor_split[0], area),
+        editor: clip(editor_split[1], area),
+        panel_tabs: clip(results_split[0], area),
+        results: clip(results_split[1], area),
+        main: clip(main, area),
+        hint: clip(outer[2], area),
+        status: clip(outer[3], area),
+        command: clip(outer[4], area),
+    }
+}
+
+/// Constrain a layout rect to the terminal area. Cassowary can return rects
+/// outside the area when constraints exceed a tiny terminal; widgets must
+/// never write outside the buffer.
+fn clip(rect: Rect, area: Rect) -> Rect {
+    let x = rect.x.max(area.x).min(area.right());
+    let y = rect.y.max(area.y).min(area.bottom());
+    let right = rect.right().min(area.right());
+    let bottom = rect.bottom().min(area.bottom());
+    Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+}
+
+/// Union of sidebar + work columns used as the full page surface by the
+/// non-SQL pages (History, Connections, Settings, Schema).
+pub fn content_area(rects: &LayoutRects) -> Rect {
+    Rect {
+        x: rects.tree.x,
+        y: rects.tree.y,
+        width: rects.tree.width + rects.main.width,
+        height: rects.tree.height.max(rects.main.height),
     }
 }
 
@@ -121,36 +184,76 @@ pub fn pane_at(rects: &LayoutRects, x: u16, y: u16) -> Option<Pane> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LayoutRects, LayoutState, Pane, compute, pane_at};
+    use super::{LayoutRects, LayoutState, Pane, compute, content_area, pane_at};
     use ratatui::layout::Rect;
 
     #[test]
-    fn produces_five_non_empty_regions() {
+    fn produces_side_by_side_panes_and_footer_rows() {
         let rects: LayoutRects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
-        assert!(rects.tabs.height == 1);
+        assert!(rects.tabs.height == 2);
         assert!(rects.tree.width > 0);
         assert!(rects.editor_tabs.height == 1);
         assert!(rects.editor.height > 0);
         assert!(rects.panel_tabs.height == 1);
         assert!(rects.results.height > 0);
+        assert_eq!(rects.editor_tabs.y, rects.panel_tabs.y);
+        assert_eq!(rects.editor.y, rects.results.y);
+        assert!(rects.results.x >= rects.editor.x + rects.editor.width);
         assert_eq!(rects.main.y, rects.editor_tabs.y);
+        assert_eq!(rects.main.x, rects.editor_tabs.x);
+        assert_eq!(
+            rects.main.width,
+            rects.editor_tabs.width + rects.panel_tabs.width
+        );
         assert_eq!(
             rects.main.height,
-            rects.editor_tabs.height
-                + rects.editor.height
-                + rects.panel_tabs.height
-                + rects.results.height
+            rects.editor_tabs.height + rects.editor.height
         );
+        assert_eq!(rects.hint.height, 1);
         assert_eq!(rects.status.height, 1);
         assert_eq!(rects.command.height, 1);
     }
 
     #[test]
+    fn maximized_pane_fills_body_and_zeroes_hidden_panes() {
+        let area = Rect::new(0, 0, 100, 40);
+        let mut state = LayoutState {
+            maximized: Some(Pane::Tree),
+            ..Default::default()
+        };
+        let rects = compute(area, &state);
+        assert_eq!(rects.tree.width, 100);
+        assert_eq!(rects.tree.height, 35);
+        assert_eq!(rects.editor.width, 0);
+        assert_eq!(rects.results.width, 0);
+        assert_eq!(content_area(&rects), rects.tree);
+
+        state.maximized = Some(Pane::Editor);
+        let rects = compute(area, &state);
+        assert_eq!(rects.tree.width, 0);
+        assert_eq!(rects.editor.width, 100);
+        assert_eq!(rects.editor_tabs.width, 100);
+        assert_eq!(rects.results.width, 0);
+        assert_eq!(rects.editor.y, rects.tabs.bottom() + 1);
+
+        state.maximized = Some(Pane::Results);
+        let rects = compute(area, &state);
+        assert_eq!(rects.tree.width, 0);
+        assert_eq!(rects.results.width, 100);
+        assert_eq!(rects.panel_tabs.width, 100);
+        assert_eq!(rects.editor.width, 0);
+        assert_eq!(rects.results.y, rects.tabs.bottom() + 1);
+    }
+
+    #[test]
     fn maps_cells_to_panes() {
         let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
-        assert_eq!(pane_at(&rects, 1, 1), Some(Pane::Tree));
-        assert_eq!(pane_at(&rects, 50, 2), Some(Pane::Editor));
-        assert_eq!(pane_at(&rects, 50, 30), Some(Pane::Results));
+        assert_eq!(pane_at(&rects, 1, rects.tree.y + 1), Some(Pane::Tree));
+        assert_eq!(pane_at(&rects, 50, rects.editor.y + 2), Some(Pane::Editor));
+        assert_eq!(
+            pane_at(&rects, 70, rects.results.y + 2),
+            Some(Pane::Results)
+        );
         assert_eq!(pane_at(&rects, 50, 38), None);
         assert_eq!(pane_at(&rects, 50, 0), None);
     }
@@ -169,6 +272,7 @@ mod tests {
                 (rects.editor, "editor"),
                 (rects.panel_tabs, "panel"),
                 (rects.results, "results"),
+                (rects.hint, "hint"),
                 (rects.status, "status"),
                 (rects.command, "command"),
             ] {

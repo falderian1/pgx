@@ -33,6 +33,15 @@ pub fn classify(text_before_cursor: &str) -> Context {
         }
     }
 
+    // Qualified with a partial item after the dot (`u.i`, `public.us`):
+    // keep the base so completion can filter columns/relations by the prefix.
+    if let Some(word) = trailing_word(trimmed)
+        && let Some((base, _partial)) = word.rsplit_once('.')
+        && !base.is_empty()
+    {
+        return Context::SchemaQualified(base.to_owned());
+    }
+
     // Relation context: cursor sits directly after FROM or JOIN, or in the
     // partial relation name being typed there.
     if ends_with_word(trimmed, "FROM") || ends_with_word(trimmed, "JOIN") {
@@ -105,28 +114,34 @@ pub fn aliases(text: &str) -> Vec<(String, String)> {
 }
 
 fn trailing_word(text: &str) -> Option<&str> {
-    let chars: Vec<char> = text.chars().collect();
-    let count = chars
-        .iter()
-        .rev()
-        .take_while(|c| c.is_alphanumeric() || **c == '_' || **c == '.')
-        .count();
-    if count == 0 {
-        return None;
+    let mut start = text.len();
+    let mut found = false;
+    for (index, ch) in text.char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '.' {
+            start = index;
+            found = true;
+        } else {
+            break;
+        }
     }
-    Some(&text[chars.len() - count..])
+    found.then(|| &text[start..])
 }
 
 fn is_word_at(chars: &[char], i: usize, word: &str) -> bool {
-    let words: Vec<char> = word.chars().collect();
-    if i + words.len() > chars.len() {
+    let len = word.chars().count();
+    if i + len > chars.len() {
         return false;
     }
-    if !chars[i..i + words.len()].iter().eq(words.iter()) {
+    if !chars[i..i + len]
+        .iter()
+        .zip(word.chars())
+        .all(|(left, right)| left.eq_ignore_ascii_case(&right))
+    {
         return false;
     }
-    let before_ok = i == 0 || !chars[i - 1].is_alphanumeric();
-    let after_ok = i + words.len() == chars.len() || !chars[i + words.len()].is_alphanumeric();
+    let is_ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let before_ok = i == 0 || !is_ident(chars[i - 1]);
+    let after_ok = i + len == chars.len() || !is_ident(chars[i + len]);
     before_ok && after_ok
 }
 
@@ -176,7 +191,10 @@ fn read_plain_identifier(chars: &[char], i: usize) -> Option<String> {
 fn is_sql_keyword(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
-        "where"
+        "from"
+            | "join"
+            | "as"
+            | "where"
             | "group"
             | "order"
             | "having"
@@ -239,9 +257,17 @@ mod tests {
     }
 
     #[test]
-    fn dot_mid_statement_is_general() {
-        // Cursor after `id`, not after the dot: general context.
-        assert_eq!(classify("select u.id"), Context::General);
+    fn dot_with_partial_prefix_stays_qualified() {
+        assert_eq!(classify("select u.i"), Context::SchemaQualified("u".into()));
+        assert_eq!(
+            classify("select * from public.us"),
+            Context::SchemaQualified("public".into())
+        );
+        assert_eq!(
+            classify("select u.id"),
+            Context::SchemaQualified("u".into())
+        );
+        assert_eq!(classify("select id"), Context::General);
     }
 
     #[test]
@@ -255,6 +281,25 @@ mod tests {
     fn as_alias() {
         let map = aliases("select * from users as usr");
         assert!(map.contains(&("usr".to_owned(), "users".to_owned())));
+    }
+
+    #[test]
+    fn aliases_are_case_insensitive_for_keywords() {
+        let map = aliases("SELECT * FROM Users U JOIN Orders AS O ON U.id = O.user_id");
+        assert!(map.contains(&("U".to_owned(), "Users".to_owned())));
+        assert!(map.contains(&("O".to_owned(), "Orders".to_owned())));
+    }
+
+    #[test]
+    fn join_is_not_parsed_as_alias() {
+        let map = aliases("select * from a join b on a.id = b.id");
+        assert!(map.contains(&("a".to_owned(), "a".to_owned())));
+        assert!(map.contains(&("b".to_owned(), "b".to_owned())));
+        assert!(
+            !map.iter()
+                .any(|(alias, _)| alias.eq_ignore_ascii_case("join"))
+        );
+        assert_eq!(map.len(), 2);
     }
 
     #[test]
@@ -288,5 +333,15 @@ mod tests {
         let map = aliases("from a x join b x on true");
         assert_eq!(map.iter().filter(|(alias, _)| alias == "x").count(), 1);
         assert!(map.contains(&("x".to_owned(), "b".to_owned())));
+    }
+
+    #[test]
+    fn unicode_trailing_words_are_sliced_on_char_boundaries() {
+        assert_eq!(classify("select 中"), Context::General);
+        assert_eq!(
+            classify("select 中."),
+            Context::SchemaQualified("中".into())
+        );
+        assert_eq!(classify("select * from 中"), Context::Relation);
     }
 }

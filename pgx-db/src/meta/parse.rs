@@ -20,49 +20,150 @@ pub struct MetaCommand {
 /// Parse with `:var` interpolation applied to every line, matching psql:
 /// variables interpolate in SQL lines as well as meta-command arguments.
 pub fn parse_with_vars(text: &str, vars: &std::collections::HashMap<String, String>) -> Vec<Line> {
-    let interpolated: String = text
-        .lines()
-        .map(|line| interpolate_line(line, vars))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut interpolated = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            interpolated.push('\n');
+        }
+        interpolated.push_str(&interpolate_line(line, vars));
+    }
     parse(&interpolated)
 }
 
-/// Replace `:name` outside single quotes with the variable value.
-///
-/// Like psql: SQL string literals are left alone, unknown variables stay
-/// as-is, and a colon before a non-name character is literal.
+/// Replace `:name` outside SQL string literals, quoted identifiers, dollar
+/// quotes and comments with the variable value. Unknown variables stay as-is.
 pub fn interpolate_line(line: &str, vars: &std::collections::HashMap<String, String>) -> String {
+    enum Quote {
+        None,
+        Single { escaped: bool },
+        Double,
+        Dollar(String),
+    }
+
+    let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
-    let mut in_quote = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' => {
-                in_quote = !in_quote;
+    let mut state = Quote::None;
+    let mut i = 0;
+    while i < chars.len() {
+        match &state {
+            Quote::None => match chars[i] {
+                '\'' => {
+                    let escaped = i > 0
+                        && matches!(chars[i - 1], 'E' | 'e')
+                        && (i < 2 || !is_word_char(chars[i - 2]));
+                    state = Quote::Single { escaped };
+                    out.push('\'');
+                    i += 1;
+                }
+                '"' => {
+                    state = Quote::Double;
+                    out.push('"');
+                    i += 1;
+                }
+                '$' => {
+                    if let Some(tag) = dollar_tag(&chars, i) {
+                        out.push_str(&tag);
+                        i += tag.chars().count();
+                        state = Quote::Dollar(tag);
+                    } else {
+                        out.push('$');
+                        i += 1;
+                    }
+                }
+                ':' => {
+                    let mut end = i + 1;
+                    while end < chars.len()
+                        && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                    {
+                        end += 1;
+                    }
+                    if end == i + 1 {
+                        out.push(':');
+                    } else {
+                        let name: String = chars[i + 1..end].iter().collect();
+                        if let Some(value) = vars.get(&name) {
+                            out.push_str(value);
+                        } else {
+                            out.push(':');
+                            out.push_str(&name);
+                        }
+                    }
+                    i = end;
+                }
+                ch => {
+                    out.push(ch);
+                    i += 1;
+                }
+            },
+            Quote::Single { escaped } => {
+                let ch = chars[i];
                 out.push(ch);
-            }
-            ':' if !in_quote => {
-                let mut name = String::new();
-                while chars
-                    .peek()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-                {
-                    name.push(chars.next().unwrap());
+                if *escaped && ch == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
                 }
-                if name.is_empty() {
-                    out.push(':');
-                } else if let Some(value) = vars.get(&name) {
-                    out.push_str(value);
-                } else {
-                    out.push(':');
-                    out.push_str(&name);
+                if ch == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        out.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    state = Quote::None;
                 }
+                i += 1;
             }
-            _ => out.push(ch),
+            Quote::Double => {
+                let ch = chars[i];
+                out.push(ch);
+                if ch == '"' {
+                    if chars.get(i + 1) == Some(&'"') {
+                        out.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    state = Quote::None;
+                }
+                i += 1;
+            }
+            Quote::Dollar(tag) => {
+                if chars[i] == '$' {
+                    let tag_chars: Vec<char> = tag.chars().collect();
+                    if chars.get(i..i + tag_chars.len()) == Some(tag_chars.as_slice()) {
+                        out.extend(tag_chars);
+                        i += tag.len();
+                        state = Quote::None;
+                        continue;
+                    }
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
         }
     }
     out
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn dollar_tag(chars: &[char], start: usize) -> Option<String> {
+    let mut j = start + 1;
+    if j < chars.len() && chars[j] == '$' {
+        return Some("$$".into());
+    }
+    if !chars
+        .get(j)
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_')
+    {
+        return None;
+    }
+    j += 1;
+    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+        j += 1;
+    }
+    (chars.get(j) == Some(&'$')).then(|| chars[start..=j].iter().collect())
 }
 
 /// Parse buffer text into meta commands plus SQL runs.
@@ -311,5 +412,20 @@ mod tests {
             Some(Line::Sql(sql)) => assert_eq!(sql, "select * from users where x = 'a:b';"),
             other => panic!("expected sql, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn interpolation_skips_quoted_identifiers_dollar_and_escape_strings() {
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("var".to_owned(), "VALUE".to_owned());
+        let sql =
+            super::interpolate_line(r#"select "col:var", $$:var$$, E'it\'s :var', :var;"#, &vars);
+        assert_eq!(sql, r#"select "col:var", $$:var$$, E'it\'s :var', VALUE;"#);
+        let sql = super::interpolate_line("select $$a :var b$$, :var", &vars);
+        assert_eq!(sql, "select $$a :var b$$, VALUE");
+        assert_eq!(
+            super::interpolate_line("it's '' :var", &vars),
+            "it's '' :var"
+        );
     }
 }

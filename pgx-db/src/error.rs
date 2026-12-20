@@ -30,9 +30,10 @@ impl DbError {
         }
     }
 
+    /// Best-effort human-readable text, including server DB error details.
     pub fn message(&self) -> String {
         match self {
-            DbError::Query(error, _) => {
+            DbError::Query(error, _) | DbError::Connect(error) => {
                 // tokio_postgres::Error's Display is just "db error"; the
                 // server's text lives in the DB error.
                 match error.as_db_error() {

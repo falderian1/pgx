@@ -9,8 +9,8 @@ license=('custom')
 depends=('glibc')
 makedepends=('cargo')
 options=('!lto')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+source=("pgx-$pkgver.tar.gz")
+sha256sums=('c6374341e77fa086d6802a7d65c1bbb1ad00564e549ebbd98a6c30d7fbdd54e9')
 
 build() {
   cd "$pkgname-$pkgver"

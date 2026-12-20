@@ -4,10 +4,11 @@ use crate::theme::Theme;
 use ratatui::{
     Frame,
     layout::{Alignment, Rect},
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
+use unicode_width::UnicodeWidthStr;
 
 /// One editor buffer behind a tab.
 #[derive(Debug, Clone, Default)]
@@ -92,32 +93,151 @@ pub fn bar_labels(state: &TabsState) -> Vec<String> {
     state.tabs.iter().map(|tab| tab.name.clone()).collect()
 }
 
+fn tab_width(tab: &BufferTab) -> u16 {
+    let dot = if tab.text.is_empty() { 0 } else { 2 };
+    4 + UnicodeWidthStr::width(tab.name.as_str()) as u16 + dot
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TabWindow {
+    start: usize,
+    end: usize,
+    overflow: bool,
+}
+
+fn tab_window(state: &TabsState, width: u16) -> TabWindow {
+    let len = state.tabs.len();
+    if len == 0 {
+        return TabWindow {
+            start: 0,
+            end: 0,
+            overflow: false,
+        };
+    }
+    let total: u16 = state.tabs.iter().map(tab_width).sum();
+    if total <= width.saturating_sub(3) {
+        return TabWindow {
+            start: 0,
+            end: len,
+            overflow: false,
+        };
+    }
+    let available = width.saturating_sub(5);
+    let active = state.active.min(len - 1);
+    let mut start = active;
+    let mut end = active + 1;
+    let mut used = tab_width(&state.tabs[active]);
+    loop {
+        let mut expanded = false;
+        if start > 0 {
+            let candidate = tab_width(&state.tabs[start - 1]);
+            if used + candidate <= available {
+                start -= 1;
+                used += candidate;
+                expanded = true;
+            }
+        }
+        if end < len {
+            let candidate = tab_width(&state.tabs[end]);
+            if used + candidate <= available {
+                end += 1;
+                used += candidate;
+                expanded = true;
+            }
+        }
+        if !expanded {
+            break;
+        }
+    }
+    TabWindow {
+        start,
+        end,
+        overflow: true,
+    }
+}
+
+fn tab_spans(
+    tab: &BufferTab,
+    index: usize,
+    state: &TabsState,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let bracket = if index == state.active { "▌" } else { " " };
+    let active = index == state.active;
+    let style = if active {
+        Style::new()
+            .fg(theme.foreground())
+            .bg(theme.background())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.muted()).bg(theme.sidebar())
+    };
+    let mut spans = vec![Span::styled(format!(" {bracket} {}", tab.name), style)];
+    if !tab.text.is_empty() {
+        spans.push(Span::styled(
+            " ●",
+            if active {
+                Style::new()
+                    .fg(theme.accent())
+                    .bg(theme.background())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(theme.accent()).bg(theme.sidebar())
+            },
+        ));
+    }
+    spans.push(Span::styled(" ", style));
+    spans
+}
+
 /// Render the editor tab bar: one cell per buffer, active highlighted,
-/// unsaved buffers (non-empty text) dotted; `hint` right-aligned.
+/// non-empty buffers dotted; long tab lists scroll around the active tab;
+/// `hint` is right-aligned when there is room.
 pub fn render_bar(frame: &mut Frame<'_>, area: Rect, state: &TabsState, hint: &str, theme: &Theme) {
+    let window = tab_window(state, area.width);
     let mut spans = Vec::new();
     let mut left = 0u16;
-    for (index, tab) in state.tabs.iter().enumerate() {
-        let dot = if tab.text.is_empty() { "" } else { " ●" };
-        let bracket = if index == state.active { "▸" } else { " " };
-        let text = format!(" {bracket} {}{dot} ", tab.name);
-        left += text.chars().count() as u16;
-        let style = if index == state.active {
-            Style::new().fg(theme.background()).bg(theme.accent())
+    if window.overflow {
+        let indicator_style = Style::new().fg(theme.muted()).bg(theme.sidebar());
+        if window.start > 0 {
+            spans.push(Span::styled("‹", indicator_style));
         } else {
-            Style::new().fg(theme.muted())
-        };
-        spans.push(Span::styled(text, style));
+            spans.push(Span::styled(" ", indicator_style));
+        }
+        left += 1;
     }
-    spans.push(Span::styled(" + ", Style::new().fg(theme.muted())));
+    for (index, tab) in state
+        .tabs
+        .iter()
+        .enumerate()
+        .skip(window.start)
+        .take(window.end.saturating_sub(window.start))
+    {
+        left += tab_width(tab);
+        spans.extend(tab_spans(tab, index, state, theme));
+    }
+    if window.overflow {
+        let indicator_style = Style::new().fg(theme.muted()).bg(theme.sidebar());
+        if window.end < state.tabs.len() {
+            spans.push(Span::styled("›", indicator_style));
+        } else {
+            spans.push(Span::styled(" ", indicator_style));
+        }
+        left += 1;
+    }
+    spans.push(Span::styled(
+        " + ",
+        Style::new().fg(theme.muted()).bg(theme.sidebar()),
+    ));
+    left = left.saturating_add(3);
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::new().bg(theme.sidebar())),
         area,
     );
     let width = hint.chars().count() as u16 + 2;
-    if area.width > left + width + 4 {
+    if !window.overflow && area.width > left + width + 4 {
         let rect = Rect {
-            x: area.x + area.width - width,
+            x: area.x + area.width.saturating_sub(width.saturating_add(1)),
             y: area.y,
             width,
             height: 1,
@@ -137,14 +257,32 @@ pub fn tab_at(state: &TabsState, area: Rect, x: u16, y: u16) -> Option<usize> {
     if y != area.y || x < area.x || state.tabs.is_empty() {
         return None;
     }
+    let window = tab_window(state, area.width);
     let mut start = area.x;
-    for (index, tab) in state.tabs.iter().enumerate() {
-        let dot = if tab.text.is_empty() { 0 } else { 2 };
-        let width = 4 + tab.name.chars().count() as u16 + dot;
+    if window.overflow {
+        if x == start {
+            return None;
+        }
+        start += 1;
+    }
+    for (index, tab) in state
+        .tabs
+        .iter()
+        .enumerate()
+        .take(window.end)
+        .skip(window.start)
+    {
+        let width = tab_width(tab);
         if x >= start && x < start + width {
             return Some(index);
         }
         start += width;
+    }
+    if window.overflow {
+        if x == start {
+            return None;
+        }
+        start += 1;
     }
     if x >= start && x < start + 3 {
         return Some(state.tabs.len());
@@ -218,6 +356,32 @@ mod tests {
         tabs.create();
         tabs.create();
         assert_eq!(bar_labels(&tabs), vec!["buffer 1", "buffer 2"]);
+    }
+
+    #[test]
+    fn overflow_windows_around_active_tab() {
+        use super::render_bar;
+        use crate::testing::render_to_string;
+        use crate::theme::Theme;
+        use ratatui::layout::Rect;
+        let mut tabs = TabsState::default();
+        for _ in 0..10 {
+            tabs.create();
+        }
+        tabs.switch(8);
+        let area = Rect::new(0, 0, 24, 1);
+        let rendered = render_to_string(24, 1, |frame| {
+            render_bar(frame, frame.area(), &tabs, "", &Theme::default());
+        });
+        assert!(rendered.contains("buffer 9"), "{rendered}");
+        assert!(rendered.contains('‹'), "{rendered}");
+        assert!(rendered.contains('›'), "{rendered}");
+        assert!(!rendered.contains("buffer 1 "), "{rendered}");
+        assert_eq!(super::tab_at(&tabs, area, 0, 0), None);
+        assert!(
+            (1..24).any(|x| super::tab_at(&tabs, area, x, 0) == Some(8)),
+            "active tab must stay clickable: {rendered}"
+        );
     }
 
     #[test]

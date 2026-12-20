@@ -1,0 +1,12 @@
+---
+source: pgx-ui/src/pages.rs
+expression: rendered
+---
+┌history detail────────────────────────────────────────────────────────────────┐
+│ ✓ succeeded  ·  18 ms  ·  22:13                                              │
+│                                                                              │
+│  select c.id, count(o.id) from customers c                                   │
+│                                                                              │
+│ connection  dev                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

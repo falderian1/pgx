@@ -93,6 +93,16 @@ mod tests {
         for text in SAMPLES {
             let chars: Vec<char> = text.chars().collect();
             let len = chars.len();
+            let line_end = text
+                .find('\n')
+                .map(|index| {
+                    if index > 0 && text.as_bytes()[index - 1] == b'\r' {
+                        index - 1
+                    } else {
+                        index
+                    }
+                })
+                .unwrap_or(len);
             let motions = [
                 ("right", Motion::Right, 1.min(len)),
                 (
@@ -100,7 +110,7 @@ mod tests {
                     Motion::WordForward,
                     naive_word_forward(&chars, 0),
                 ),
-                ("line_end", Motion::LineEnd, text.find('\n').unwrap_or(len)),
+                ("line_end", Motion::LineEnd, line_end),
                 ("doc_end", Motion::DocEnd, len),
                 ("left_from_end", Motion::Left, len.saturating_sub(1)),
             ];

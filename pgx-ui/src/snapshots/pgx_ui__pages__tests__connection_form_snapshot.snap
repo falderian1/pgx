@@ -2,7 +2,7 @@
 source: pgx-ui/src/pages.rs
 expression: rendered
 ---
-┌new connection — j/k field · i edit · Enter done · Esc cancel───────┐
+┌new connection──────────────────────────────────────────────────────┐
 │   url        postgres://ada@localhost:5432/?sslmode=prefer         │
 │   name       dev                                                   │
 │   host       localhost                                             │

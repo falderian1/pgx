@@ -96,12 +96,27 @@ pub fn render(
     slow: Option<usize>,
     theme: &Theme,
 ) {
+    render_scrolled(frame, area, lines, slow, theme, 0);
+}
+
+/// Render the plan starting at display line `scroll` (clamped).
+pub fn render_scrolled(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    lines: &[PlanLine],
+    slow: Option<usize>,
+    theme: &Theme,
+    scroll: usize,
+) {
     let visible = area.height.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(visible);
+    let scroll = scroll.min(max_scroll);
     let mut rows = Vec::new();
-    for (index, line) in lines.iter().take(visible).enumerate() {
+    for (offset, line) in lines.iter().skip(scroll).take(visible).enumerate() {
+        let index = scroll + offset;
         let indent = "  ".repeat(line.depth);
         let style = if Some(index) == slow {
-            Style::new().bg(theme.accent()).fg(theme.background())
+            Style::new().bg(theme.accent()).fg(theme.on_accent())
         } else {
             Style::new().fg(theme.foreground())
         };
@@ -110,10 +125,15 @@ pub fn render(
             style,
         )));
     }
+    let title = if max_scroll > 0 {
+        format!("explain {}:{}", scroll + 1, lines.len())
+    } else {
+        "explain".to_owned()
+    };
     let widget = Paragraph::new(rows).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("explain")
+            .title(title)
             .border_style(Style::new().fg(theme.accent())),
     );
     frame.render_widget(widget, area);
@@ -122,6 +142,7 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::{build, slowest};
+    use crate::{testing::render_to_string, theme::Theme};
 
     const PLAN: &str = "Seq Scan on users  (cost=0.00..34.00 rows=2000 width=36) (actual time=0.010..8.123 rows=2000 loops=1)\n  ->  Index Scan using users_pkey on orders  (cost=0.29..8.30 rows=1 width=8) (actual time=0.004..0.005 rows=1 loops=2000)\nPlanning Time: 0.123 ms\nExecution Time: 9.456 ms";
 
@@ -145,10 +166,26 @@ mod tests {
     #[test]
     fn slowest_node_is_the_scan() {
         let lines = build(PLAN);
+        // Execution Time line (9.456) is index 3 and dominates the timed
+        // plan lines; without it the seq scan (index 0, 8.123) is slowest.
+        assert_eq!(slowest(&lines), Some(3));
+        let without_summary = "Seq Scan on users (actual time=0.010..8.123 rows=2000 loops=1)\n  ->  Index Scan on orders (actual time=0.004..0.005 rows=1 loops=1)";
+        assert_eq!(slowest(&build(without_summary)), Some(0));
+    }
+
+    #[test]
+    fn render_shows_plan_and_title() {
+        let lines = build(PLAN);
         let slow = slowest(&lines);
-        // Execution Time line (9.456) dominates; among actual-time nodes
-        // the seq scan (8.123) is slowest.
-        assert!(slow.is_some());
+        let rendered = render_to_string(80, 8, |frame| {
+            super::render(frame, frame.area(), &lines, slow, &Theme::default());
+        });
+        assert!(rendered.contains("explain"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("Seq Scan on users"),
+            "rendered:\n{rendered}"
+        );
+        assert!(rendered.contains("->  Index Scan"), "rendered:\n{rendered}");
     }
 
     #[test]
@@ -156,6 +193,23 @@ mod tests {
         let lines = build("Seq Scan on users (cost=0.00..34.00 rows=2000)");
         assert_eq!(slowest(&lines), None);
         assert_eq!(lines[0].time_ms, None);
+    }
+
+    #[test]
+    fn scroll_shifts_visible_plan_lines() {
+        let mut text = String::new();
+        for index in 0..20 {
+            text.push_str(&format!(
+                "  ->  Node {index} (cost=0.00..1.00 rows=1 width=1)\n"
+            ));
+        }
+        let lines = build(&text);
+        let rendered = render_to_string(80, 6, |frame| {
+            super::render_scrolled(frame, frame.area(), &lines, None, &Theme::default(), 10);
+        });
+        assert!(rendered.contains("explain 11:20"), "{rendered}");
+        assert!(rendered.contains("Node 10"), "{rendered}");
+        assert!(!rendered.contains("Node 0 "), "{rendered}");
     }
 
     #[test]

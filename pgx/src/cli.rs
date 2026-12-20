@@ -75,8 +75,8 @@ pub struct CliRun {
 pub async fn run(run: CliRun) -> anyhow::Result<()> {
     let config = match &run.url {
         Some(url) => ConnectionConfig::from_url(url)
-            .map_err(|_| anyhow::anyhow!("invalid connection string"))?,
-        None => ConnectionConfig::from_env(),
+            .map_err(|error| anyhow::anyhow!("invalid connection string: {error}"))?,
+        None => ConnectionConfig::from_env_checked()?,
     };
 
     let sql = match &run.mode {
@@ -93,7 +93,7 @@ pub async fn run(run: CliRun) -> anyhow::Result<()> {
     let connection = match DbConnection::connect(&config).await {
         Ok(connection) => connection,
         Err(error) => {
-            eprintln!("pgx: connect failed: {error}");
+            eprintln!("pgx: connect failed: {}", error.message());
             std::process::exit(1);
         }
     };
@@ -127,12 +127,29 @@ pub async fn run(run: CliRun) -> anyhow::Result<()> {
                 &mut output,
                 &mut block,
                 &mut sink,
+                run.read_only,
+                &mut Vec::new(),
             )
             .await
                 || failed;
             for line in &meta::parse_with_vars(raw, &vars.as_map()) {
-                match run_line(&connection, &config, &mut vars, &mut output, line).await {
-                    Step::Quit => return Ok(()),
+                match run_line(
+                    &connection,
+                    &config,
+                    &mut vars,
+                    &mut output,
+                    line,
+                    run.read_only,
+                    &mut Vec::new(),
+                )
+                .await
+                {
+                    Step::Quit => {
+                        if failed {
+                            std::process::exit(1);
+                        }
+                        return Ok(());
+                    }
                     Step::Failed => failed = true,
                     Step::Ok => {}
                 }
@@ -151,6 +168,8 @@ pub async fn run(run: CliRun) -> anyhow::Result<()> {
         &mut output,
         &mut block,
         &mut sink,
+        run.read_only,
+        &mut Vec::new(),
     )
     .await
         || failed;
@@ -174,6 +193,7 @@ struct HistorySink {
 }
 
 /// Run accumulated SQL lines as one block; returns true on error.
+#[allow(clippy::too_many_arguments)]
 async fn run_sql_block(
     connection: &DbConnection,
     config: &ConnectionConfig,
@@ -181,6 +201,8 @@ async fn run_sql_block(
     output: &mut Option<PathBuf>,
     block: &mut String,
     sink: &mut HistorySink,
+    read_only: bool,
+    include_stack: &mut Vec<PathBuf>,
 ) -> bool {
     if block.trim().is_empty() {
         block.clear();
@@ -190,7 +212,16 @@ async fn run_sql_block(
     let line = meta::Line::Sql(sql.clone());
     let started = std::time::Instant::now();
     let failed = matches!(
-        run_line(connection, config, vars, output, &line).await,
+        run_line(
+            connection,
+            config,
+            vars,
+            output,
+            &line,
+            read_only,
+            include_stack
+        )
+        .await,
         Step::Failed
     );
     let entry = HistoryEntry {
@@ -211,13 +242,23 @@ async fn run_sql_block(
 }
 
 /// Execute one parsed line, printing output.
+#[allow(clippy::too_many_arguments)]
 async fn run_line(
     connection: &DbConnection,
     config: &ConnectionConfig,
     vars: &mut Vars,
     output: &mut Option<std::path::PathBuf>,
     line: &meta::Line,
+    read_only: bool,
+    include_stack: &mut Vec<PathBuf>,
 ) -> Step {
+    if read_only
+        && let meta::Line::Sql(sql) = line
+        && crate::guard::is_write(sql)
+    {
+        eprintln!("pgx: refused in --read-only mode");
+        return Step::Failed;
+    }
     let outcome = meta::commands::execute(Some(connection), line, Some(config), vars).await;
     match outcome {
         meta::commands::Outcome::Rows(sets) => {
@@ -264,22 +305,43 @@ async fn run_line(
             eprintln!("pgx: \\c is interactive only; pass a connection URL as the first argument");
             Step::Failed
         }
-        meta::commands::Outcome::Include(path) => match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                for included in meta::parse_with_vars(&text, &vars.as_map()) {
-                    let step =
-                        Box::pin(run_line(connection, config, vars, output, &included)).await;
-                    if !matches!(step, Step::Ok) {
-                        return step;
-                    }
+        meta::commands::Outcome::Include(path) => {
+            let resolved = match resolve_include(&path, include_stack) {
+                Ok(path) => path,
+                Err(message) => {
+                    eprintln!("pgx: {message}");
+                    return Step::Failed;
                 }
-                Step::Ok
-            }
-            Err(error) => {
-                eprintln!("pgx: cannot read {path}: {error}");
-                Step::Failed
-            }
-        },
+            };
+            let result = match std::fs::read_to_string(&resolved) {
+                Ok(text) => {
+                    let mut step = Step::Ok;
+                    for included in meta::parse_with_vars(&text, &vars.as_map()) {
+                        let next = Box::pin(run_line(
+                            connection,
+                            config,
+                            vars,
+                            output,
+                            &included,
+                            read_only,
+                            include_stack,
+                        ))
+                        .await;
+                        if !matches!(next, Step::Ok) {
+                            step = next;
+                            break;
+                        }
+                    }
+                    step
+                }
+                Err(error) => {
+                    eprintln!("pgx: cannot read {path}: {error}");
+                    Step::Failed
+                }
+            };
+            include_stack.pop();
+            result
+        }
         meta::commands::Outcome::Output(path) => {
             let next = path.map(std::path::PathBuf::from);
             if let Some(target) = next.as_ref()
@@ -295,7 +357,14 @@ async fn run_line(
             }
             Step::Ok
         }
-        meta::commands::Outcome::Copy(args) => run_copy(connection, &args).await,
+        meta::commands::Outcome::Copy(args) => {
+            if read_only {
+                eprintln!("pgx: \\copy refused in --read-only mode");
+                Step::Failed
+            } else {
+                run_copy(connection, &args).await
+            }
+        }
         meta::commands::Outcome::Watch(count) => {
             eprintln!("pgx: \\watch {count} is interactive only");
             Step::Failed
@@ -309,6 +378,22 @@ async fn run_line(
             Step::Failed
         }
     }
+}
+
+const MAX_INCLUDE_DEPTH: usize = 16;
+
+fn resolve_include(path: &str, stack: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    if stack.contains(&resolved) {
+        return Err(format!("\\i cycle detected: {}", resolved.display()));
+    }
+    if stack.len() >= MAX_INCLUDE_DEPTH {
+        return Err(format!(
+            "\\i nesting too deep (max {MAX_INCLUDE_DEPTH}): {path}"
+        ));
+    }
+    stack.push(resolved.clone());
+    Ok(resolved)
 }
 
 /// `\copy table from/to 'file' [with (…)]`: client-side CSV.
@@ -420,7 +505,7 @@ fn print_set(set: &ResultSet) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CliMode, parse_args};
+    use super::{CliMode, MAX_INCLUDE_DEPTH, parse_args, resolve_include};
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
@@ -453,5 +538,32 @@ mod tests {
     #[test]
     fn missing_value_fails() {
         assert!(parse_args(&args(&["-c"])).is_err());
+    }
+
+    #[test]
+    fn include_cycles_and_depth_are_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgx-cli-include-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.sql");
+        let b = dir.join("b.sql");
+        std::fs::write(&a, "select 1;").unwrap();
+        std::fs::write(&b, "select 2;").unwrap();
+
+        let mut stack = Vec::new();
+        assert!(resolve_include(a.to_str().unwrap(), &mut stack).is_ok());
+        assert!(resolve_include(b.to_str().unwrap(), &mut stack).is_ok());
+        assert!(resolve_include(a.to_str().unwrap(), &mut stack).is_err());
+
+        stack.clear();
+        for i in 0..MAX_INCLUDE_DEPTH {
+            stack.push(dir.join(format!("dummy-{i}.sql")));
+        }
+        assert!(resolve_include(b.to_str().unwrap(), &mut stack).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

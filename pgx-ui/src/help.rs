@@ -9,6 +9,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use unicode_width::UnicodeWidthStr;
 
 /// One help row: key sequence and description.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,15 +30,17 @@ pub fn rows(keymap: &Keymap) -> Vec<HelpRow> {
         row("Space R", "run buffer"),
         row("Alt-Enter", "run selection"),
         row("Ctrl-w h/j/k/l", "focus pane"),
+        row("Ctrl-w z / Space z", "maximize / restore pane"),
         row("Tab / Shift-Tab", "next / previous pane"),
         row("Space t", "schema tree"),
+        row("Space d", "schema graph (tab)"),
         row("Space h", "history page"),
         row("Space s", "snippets picker"),
         row("Space e", "export CSV"),
         row("Space p", "pager"),
         row("Space c", "connections page"),
         row("Space ,", "settings page"),
-        row("Alt-1..4", "switch page"),
+        row("Alt-1..5", "switch page"),
         row(
             "Enter/n/e/d (conn.)",
             "connect / new / edit / delete connection",
@@ -48,6 +51,7 @@ pub fn rows(keymap: &Keymap) -> Vec<HelpRow> {
         row("Space w", "close tab"),
         row("Space 1-9", "switch to an existing tab"),
         row("Ctrl-x", "completion"),
+        row("Ctrl-p", "command palette"),
         row(":", "command mode"),
         row("q", "quit"),
         row("Esc", "close overlay / back to SQL"),
@@ -60,6 +64,15 @@ pub fn rows(keymap: &Keymap) -> Vec<HelpRow> {
         )
     }));
     rows
+}
+
+fn pad_right(text: &str, width: usize) -> String {
+    let mut out = text.to_owned();
+    let used = UnicodeWidthStr::width(text);
+    if used < width {
+        out.push_str(&" ".repeat(width - used));
+    }
+    out
 }
 
 fn row(keys: &str, description: &str) -> HelpRow {
@@ -124,8 +137,38 @@ fn command_label(command: &pgx_edit::command::Command) -> &'static str {
     }
 }
 
+/// Filter help rows by all whitespace-separated tokens (keys or description).
+pub fn filter_rows(rows: &[HelpRow], query: &str) -> Vec<HelpRow> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .collect();
+    if terms.is_empty() {
+        return rows.to_vec();
+    }
+    rows.iter()
+        .filter(|row| {
+            let haystack = format!("{} {}", row.keys, row.description).to_lowercase();
+            terms.iter().all(|term| haystack.contains(term))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Render the help screen.
 pub fn render(frame: &mut Frame<'_>, area: Rect, rows: &[HelpRow], theme: &Theme) {
+    render_filtered(frame, area, rows, "", false, theme);
+}
+
+/// Render help with the live search filter shown in the title border.
+pub fn render_filtered(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    rows: &[HelpRow],
+    filter: &str,
+    searching: bool,
+    theme: &Theme,
+) {
     let visible = area.height.saturating_sub(2) as usize;
     let lines: Vec<Line> = rows
         .iter()
@@ -133,17 +176,24 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, rows: &[HelpRow], theme: &Theme
         .map(|row| {
             Line::from(vec![
                 Span::styled(
-                    format!(" {:<16} ", row.keys),
+                    format!(" {} ", pad_right(&row.keys, 16)),
                     Style::new().fg(theme.accent()),
                 ),
                 Span::styled(row.description.clone(), Style::new().fg(theme.foreground())),
             ])
         })
         .collect();
+    let title = if searching {
+        format!(" pgx help · /{filter}▌ ")
+    } else if !filter.is_empty() {
+        format!(" pgx help · /{filter} · {} matches ", rows.len())
+    } else {
+        " pgx help · / search ".to_owned()
+    };
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("pgx help")
+            .title(title)
             .border_style(Style::new().fg(theme.accent())),
     );
     frame.render_widget(widget, area);
@@ -152,6 +202,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, rows: &[HelpRow], theme: &Theme
 #[cfg(test)]
 mod tests {
     use super::rows;
+    use crate::theme::Theme;
     use pgx_edit::keymap::Keymap;
 
     #[test]
@@ -159,6 +210,13 @@ mod tests {
         let rows = rows(&Keymap::normal());
         assert!(rows.iter().any(|r| r.keys == "Space r"));
         assert!(rows.iter().any(|r| r.description == "undo"));
+        let filtered = super::filter_rows(&rows, "pane maximize");
+        assert!(
+            filtered
+                .iter()
+                .any(|row| row.description.contains("maximize"))
+        );
+        assert!(super::filter_rows(&rows, "zzzz-no-match").is_empty());
         // Every keymap binding appears.
         assert!(rows.len() > Keymap::normal().all_bindings().len());
     }
@@ -173,5 +231,31 @@ mod tests {
             );
             assert!(!row.keys.is_empty());
         }
+    }
+
+    #[test]
+    fn render_aligns_wide_key_column() {
+        let rows = vec![
+            super::HelpRow {
+                keys: "中".into(),
+                description: "desc1".into(),
+            },
+            super::HelpRow {
+                keys: "ab".into(),
+                description: "desc2".into(),
+            },
+        ];
+        let backend = ratatui::backend::TestBackend::new(40, 4);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test backend");
+        terminal
+            .draw(|frame| {
+                super::render(frame, frame.area(), &rows, &Theme::default());
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        // Inner starts at x=1; " {key:<16} " is 18 cells, so descriptions
+        // start at x=19 for both ASCII and CJK keys.
+        assert_eq!(buffer[(19, 1)].symbol(), "d");
+        assert_eq!(buffer[(19, 2)].symbol(), "d");
     }
 }

@@ -2,13 +2,13 @@
 source: pgx-ui/src/pages.rs
 expression: rendered
 ---
-┌connections — Enter connect · n new · e edit · d delete─────────────┐
+┌connections─────────────────────────────────────────────────────────┐
 │● current: postgres://ada@localhost:5432/app                        │
 │  transaction: idle · read-only: no                                 │
 │                                                                    │
-│  ● dev              ada@localhost:5432/app                         │
-│  ○ prod             bob@db.internal:5433/app                       │
-│                                                                    │
-│  Enter connect · n new · e edit · d delete twice · r reconnect     │
-│  :conn add <url> · :connect <url> · :conn remove <name>            │
+│  selected  prod                                                    │
+│  host       db.internal:5433                                       │
+│  user       bob                                                    │
+│  database   app                                                    │
+│  sslmode    require                                                │
 └────────────────────────────────────────────────────────────────────┘

@@ -1,0 +1,12 @@
+---
+source: pgx-ui/src/results.rs
+expression: rendered
+---
+┌results───────────────────────────────────────────────────┐
+│id             email          spend                       │
+│          1042 ada@example.d…        1284.50              │
+│          1187 null                   998.00              │
+│          1204 linus@example…           null              │
+│ truncated — press space e to export all                  │
+│                                                          │
+└──────────────────────────────────────────────────────────┘

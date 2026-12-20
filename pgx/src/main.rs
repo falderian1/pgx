@@ -3,6 +3,8 @@ mod cli;
 mod config;
 mod event;
 mod guard;
+#[cfg(test)]
+mod tui_tests;
 
 use action::{Action, AppState};
 use anyhow::Result;
@@ -31,7 +33,10 @@ use pgx_ui::{
     tree, which_key,
 };
 use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect};
-use signal_hook::{consts::SIGTERM, iterator::Signals};
+use signal_hook::{
+    consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM},
+    iterator::Signals,
+};
 use std::{
     env, io,
     sync::{
@@ -59,6 +64,77 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Result of a background connection attempt.
+struct ConnectOutcome {
+    result: Result<(DbConnection, ConnectionConfig), String>,
+    prefix: String,
+    reconnect: bool,
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Sends DB events tagged with their connection session so results from an
+/// old connection can never leak into a newly connected session.
+#[derive(Clone)]
+struct EventSender {
+    session: u64,
+    tx: mpsc::UnboundedSender<(u64, DbEvent)>,
+}
+
+impl EventSender {
+    fn send(&self, event: DbEvent) -> bool {
+        self.tx.send((self.session, event)).is_ok()
+    }
+}
+
+/// Connect without blocking the UI thread, with a bounded timeout and
+/// human-readable server errors (auth failure, missing database, refused).
+async fn connect_task(
+    config: ConnectionConfig,
+    read_only: bool,
+) -> Result<(DbConnection, ConnectionConfig), String> {
+    let connection =
+        match tokio::time::timeout(CONNECT_TIMEOUT, DbConnection::connect(&config)).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => return Err(error.message()),
+            Err(_) => {
+                return Err(format!(
+                    "connection timed out after {}s",
+                    CONNECT_TIMEOUT.as_secs()
+                ));
+            }
+        };
+    if read_only {
+        match tokio::time::timeout(Duration::from_secs(5), connection.set_read_only()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(format!("read-only setup failed: {}", error.message()));
+            }
+            Err(_) => return Err("read-only setup timed out".into()),
+        }
+    }
+    Ok((connection, config))
+}
+
+fn spawn_connect(
+    tx: &mpsc::UnboundedSender<ConnectOutcome>,
+    config: ConnectionConfig,
+    read_only: bool,
+    prefix: impl Into<String>,
+    reconnect: bool,
+) {
+    let tx = tx.clone();
+    let prefix = prefix.into();
+    tokio::spawn(async move {
+        let result = connect_task(config, read_only).await;
+        let _ = tx.send(ConnectOutcome {
+            result,
+            prefix,
+            reconnect,
+        });
+    });
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match real_main().await {
@@ -81,27 +157,26 @@ async fn real_main() -> Result<()> {
         return Ok(());
     }
     let cli_read_only = args.iter().any(|arg| arg == "--read-only");
-    let mut connection_config = match args.first() {
+    let mut connection_config = match positional_url(&args) {
         Some(url) => ConnectionConfig::from_url(url)?,
-        None => ConnectionConfig::from_env(),
+        None => ConnectionConfig::from_env_checked()?,
     };
-    let label = connection_config.masked();
-
-    let (tx, mut rx) = mpsc::unbounded_channel::<DbEvent>();
-    let mut db = match DbConnection::connect(&connection_config).await {
-        Ok(connection) => {
-            let _ = tx.send(DbEvent::Connected(label.clone()));
-            Some(connection)
-        }
-        Err(error) => {
-            eprintln!("connect failed: {error}");
-            None
-        }
-    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, DbEvent)>();
+    let (connect_tx, mut connect_rx) = mpsc::unbounded_channel::<ConnectOutcome>();
+    let mut session: u64 = 1;
+    let mut db: Option<DbConnection> = None;
+    let mut connecting = true;
+    spawn_connect(
+        &connect_tx,
+        connection_config.clone(),
+        cli_read_only,
+        "connect failed",
+        false,
+    );
 
     let mut state = AppState::default();
     state.layout.tree_width = config.tree_width;
-    state.layout.editor_height = config.editor_height;
+    state.layout.editor_width = config.editor_width;
     state.confirm_dangerous = config.confirm_dangerous;
     // History and snippets load off the event loop before the UI starts;
     // both are small files and failures degrade to empty state.
@@ -114,29 +189,23 @@ async fn real_main() -> Result<()> {
     if let Some(path) = state.connections_path.clone() {
         state.connections = pgx_db::connections::Connections::load(&path);
     }
-    // --read-only: server-side enforcement on the main connection.
-    if cli_read_only
-        && let Some(connection) = db.as_ref()
-        && connection.set_read_only().await.is_ok()
-    {
+    // --read-only: server-side enforcement is applied by the background
+    // connect task; failure is reported instead of silently running writable.
+    if cli_read_only {
         state.read_only = true;
-        state.status_message = "read-only".into();
     }
     // NOTIFY listener state: receiver + task, started on :listen. The task
     // is aborted when a new :listen replaces it.
     let mut notify_rx: Option<tokio::sync::mpsc::UnboundedReceiver<pgx_db::notify::Notification>> =
         None;
     let mut notify_task: Option<tokio::task::JoinHandle<()>> = None;
-    if db.is_none() {
-        state.status_message = "connection failed — :connect <url>".into();
-    } else {
-        state.pending_tree_refresh = true;
-    }
+    state.status_message = "connecting...".into();
     let theme = Theme::builtin(&config.theme);
     state.theme = theme.clone();
     state.theme_name = config.theme.clone();
 
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(
         stdout,
@@ -146,15 +215,56 @@ async fn real_main() -> Result<()> {
     )?;
     let backend = TerminalBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    let _guard = TerminalGuard;
     if let Ok(size) = terminal.size() {
         state.term_size = (size.width, size.height);
     }
     let mut clipboard = arboard::Clipboard::new().ok();
 
     while !terminated.load(Ordering::SeqCst) && !state.quit {
-        while let Ok(event) = rx.try_recv() {
+        while let Ok((event_session, event)) = rx.try_recv() {
+            if event_session != session {
+                continue;
+            }
+            let disconnected = matches!(event, DbEvent::Disconnected);
             state.reduce(Action::DbEvent(event));
+            if disconnected {
+                if let Some(task) = notify_task.take() {
+                    task.abort();
+                }
+                notify_rx = None;
+                session = session.wrapping_add(1);
+            }
+        }
+        while let Ok(outcome) = connect_rx.try_recv() {
+            connecting = false;
+            match outcome.result {
+                Ok((connection, config)) => {
+                    if let Some(old) = db.as_ref() {
+                        old.cancel();
+                    }
+                    if let Some(task) = notify_task.take() {
+                        task.abort();
+                    }
+                    notify_rx = None;
+                    session = session.wrapping_add(1);
+                    connection_config = config;
+                    db = Some(connection);
+                    let label = connection_config.masked();
+                    state.reduce(Action::DbEvent(DbEvent::Connected(label)));
+                    if state.read_only {
+                        state.status_message = "connected (read-only)".into();
+                    }
+                }
+                Err(message) => {
+                    let text = format!("{}: {}", outcome.prefix, message);
+                    state.status_message = text.clone();
+                    state.toasts.show(&text, 30);
+                    if outcome.reconnect {
+                        state.connection_lost = true;
+                    }
+                    state.dirty = true;
+                }
+            }
         }
 
         if let Some(text) = state.pending_edit.take() {
@@ -239,25 +349,25 @@ async fn real_main() -> Result<()> {
                         connection.cancel();
                     }
                     if matches!(action, Action::Reconnect) {
-                        match DbConnection::connect(&connection_config).await {
-                            Ok(connection) => {
-                                db = Some(connection);
-                                let _ = tx.send(DbEvent::Connected(label.clone()));
-                            }
-                            Err(error) => {
-                                state.status_message = format!("reconnect failed: {error}");
-                                state.dirty = true;
-                            }
+                        state.reduce(action);
+                        if connecting {
+                            state.status_message = "connect already in progress".into();
+                            state.dirty = true;
+                        } else {
+                            connecting = true;
+                            let config = connection_config.clone();
+                            let read_only = state.read_only;
+                            spawn_connect(&connect_tx, config, read_only, "reconnect failed", true);
+                            state.status_message = "reconnecting...".into();
+                            state.dirty = true;
                         }
                         continue;
                     }
                     state.reduce(action);
                 }
-                let clipboard_text = state
-                    .pending_clipboard
-                    .take()
-                    .unwrap_or_else(|| state.editor.register.get().to_owned());
-                if !clipboard_text.is_empty() {
+                if let Some(clipboard_text) = state.pending_clipboard.take()
+                    && !clipboard_text.is_empty()
+                {
                     // arboard for the local session; OSC 52 escape for SSH
                     // sessions where no clipboard server exists.
                     let copied = clipboard
@@ -305,43 +415,58 @@ async fn real_main() -> Result<()> {
             }
         }
 
-        if state.toasts.tick() {
-            state.dirty = true;
-        }
+        tick_toasts(&mut state);
 
-        if let Some(entry) = state.pending_connect_saved.take() {
-            let config = entry.to_config();
-            let label = config.masked();
-            match DbConnection::connect(&config).await {
-                Ok(connection) => {
-                    db = Some(connection);
-                    connection_config = config;
-                    state.reduce(Action::DbEvent(DbEvent::Connected(label)));
-                }
+        if let Some(read_only) = state.pending_read_only.take()
+            && let Some(connection) = db.as_ref()
+        {
+            match apply_server_read_only(connection, read_only).await {
+                Ok(()) => {}
                 Err(error) => {
-                    state.status_message = format!("connect failed: {}: {error}", entry.name);
+                    state.read_only = true;
+                    state.status_message = format!("read-only server failed: {error}");
                     state.dirty = true;
                 }
             }
         }
 
+        if let Some(entry) = state.pending_connect_saved.take() {
+            if connecting {
+                state.status_message = "connect already in progress".into();
+                state.dirty = true;
+            } else {
+                connecting = true;
+                let config = entry.to_config();
+                let read_only = state.read_only;
+                spawn_connect(
+                    &connect_tx,
+                    config,
+                    read_only,
+                    format!("connect failed: {}", entry.name),
+                    false,
+                );
+                state.status_message = format!("connecting {}", entry.name);
+                state.dirty = true;
+            }
+        }
+
         if let Some(url) = state.pending_connect.take() {
-            match ConnectionConfig::from_target(&url, Some(&connection_config)) {
-                Ok(parsed) => match DbConnection::connect(&parsed).await {
-                    Ok(connection) => {
-                        connection_config = parsed;
-                        db = Some(connection);
-                        let label = connection_config.masked();
-                        state.reduce(Action::DbEvent(DbEvent::Connected(label)));
-                    }
-                    Err(error) => {
-                        state.status_message = format!("connect failed: {error}");
+            if connecting {
+                state.status_message = "connect already in progress".into();
+                state.dirty = true;
+            } else {
+                match ConnectionConfig::from_target(&url, Some(&connection_config)) {
+                    Ok(parsed) => {
+                        connecting = true;
+                        let read_only = state.read_only;
+                        spawn_connect(&connect_tx, parsed, read_only, "connect failed", false);
+                        state.status_message = "connecting...".into();
                         state.dirty = true;
                     }
-                },
-                Err(error) => {
-                    state.status_message = format!("connect failed: {error}");
-                    state.dirty = true;
+                    Err(error) => {
+                        state.status_message = format!("connect failed: {}", error.message());
+                        state.dirty = true;
+                    }
                 }
             }
         }
@@ -350,7 +475,10 @@ async fn real_main() -> Result<()> {
             state.pending_tree_refresh = false;
             if let Some(connection) = db.as_ref() {
                 let connection = connection.clone();
-                let sender = tx.clone();
+                let sender = EventSender {
+                    session,
+                    tx: tx.clone(),
+                };
                 tokio::spawn(async move {
                     match connection.list_schemas().await {
                         Ok(nodes) => {
@@ -358,6 +486,38 @@ async fn real_main() -> Result<()> {
                             if let Ok(all) = connection.load_catalog().await {
                                 let _ = sender.send(DbEvent::CatalogLoaded(all));
                             }
+                            if let Ok(graph) = connection.load_schema_graph().await {
+                                let _ = sender.send(DbEvent::SchemaGraph(Box::new(graph)));
+                            }
+                        }
+                        Err(error) => {
+                            let _ = sender.send(DbEvent::Error {
+                                message: error.message(),
+                                position: error.position(),
+                                buffer_start: 0,
+                                txn: connection.transaction_status(),
+                            });
+                        }
+                    }
+                });
+            } else {
+                state.status_message = "not connected".into();
+                state.dirty = true;
+            }
+        }
+
+        if state.pending_graph_refresh {
+            state.pending_graph_refresh = false;
+            if let Some(connection) = db.as_ref() {
+                let connection = connection.clone();
+                let sender = EventSender {
+                    session,
+                    tx: tx.clone(),
+                };
+                tokio::spawn(async move {
+                    match connection.load_schema_graph().await {
+                        Ok(graph) => {
+                            let _ = sender.send(DbEvent::SchemaGraph(Box::new(graph)));
                         }
                         Err(error) => {
                             let _ = sender.send(DbEvent::Error {
@@ -379,7 +539,10 @@ async fn real_main() -> Result<()> {
             if let Some(node) = state.tree_nodes.get(&parent_id).cloned() {
                 if let Some(connection) = db.as_ref() {
                     let connection = connection.clone();
-                    let sender = tx.clone();
+                    let sender = EventSender {
+                        session,
+                        tx: tx.clone(),
+                    };
                     tokio::spawn(async move {
                         match connection.detail(&node).await {
                             Ok(text) => {
@@ -412,7 +575,10 @@ async fn real_main() -> Result<()> {
             if let Some(node) = state.tree_nodes.get(&parent_id).cloned() {
                 if let Some(connection) = db.as_ref() {
                     let connection = connection.clone();
-                    let sender = tx.clone();
+                    let sender = EventSender {
+                        session,
+                        tx: tx.clone(),
+                    };
                     tokio::spawn(async move {
                         match connection.list_children(&node).await {
                             Ok(nodes) => {
@@ -444,7 +610,10 @@ async fn real_main() -> Result<()> {
         if let Some(export) = state.pending_export.take() {
             if let Some(connection) = db.as_ref() {
                 let connection = connection.clone();
-                let sender = tx.clone();
+                let sender = EventSender {
+                    session,
+                    tx: tx.clone(),
+                };
                 tokio::spawn(async move {
                     let result = pgx_db::copy::copy_query_to_file(
                         &connection,
@@ -475,9 +644,16 @@ async fn real_main() -> Result<()> {
         }
 
         if let Some(request) = state.pending_run.take() {
-            if let Some(connection) = db.as_ref() {
+            if state.read_only && interpolated_sql_is_write(&request.sql, &state.vars) {
+                state.status_message = "read-only: write rejected".into();
+                state.running = false;
+                state.dirty = true;
+            } else if let Some(connection) = db.as_ref() {
                 let connection = connection.clone();
-                let sender = tx.clone();
+                let sender = EventSender {
+                    session,
+                    tx: tx.clone(),
+                };
                 let config = connection_config.clone();
                 let vars = state.vars.clone();
                 let previous_sql = state.last_sql.clone();
@@ -900,13 +1076,131 @@ async fn run_tui_copy(
     }
 }
 
+fn positional_url(args: &[String]) -> Option<&str> {
+    args.iter()
+        .map(String::as_str)
+        .find(|arg| *arg != "--read-only")
+}
+
+/// Apply server-side read-only mode, or explicitly turn it back off.
+async fn apply_server_read_only(connection: &DbConnection, read_only: bool) -> Result<(), String> {
+    if read_only {
+        connection
+            .set_read_only()
+            .await
+            .map_err(|error| error.message())
+    } else {
+        connection
+            .run("SET default_transaction_read_only = off", 1)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.message())
+    }
+}
+
+/// Reject writes hidden behind `:var` interpolation or `\set` earlier in the
+/// same buffer before the run task executes anything.
+fn interpolated_sql_is_write(sql: &str, vars: &meta::Vars) -> bool {
+    let mut vars = vars.clone();
+    let mut batch = String::new();
+    for raw in sql.split('\n') {
+        let interpolated = meta::interpolate_line(raw, &vars.as_map());
+        let trimmed = interpolated.trim_start();
+        if trimmed.starts_with('\\') {
+            if crate::guard::is_write(&batch) {
+                return true;
+            }
+            batch.clear();
+            if let Some(meta::Line::Meta(command)) = meta::parse(trimmed).into_iter().next() {
+                match command.name.as_str() {
+                    "set" => {
+                        let _ = vars.set(&command.args);
+                    }
+                    "unset" => {
+                        let _ = vars.unset(&command.args);
+                    }
+                    "copy"
+                        if command
+                            .args
+                            .get(1)
+                            .is_some_and(|direction| direction.eq_ignore_ascii_case("from")) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            if !batch.is_empty() {
+                batch.push('\n');
+            }
+            batch.push_str(&interpolated);
+        }
+    }
+    crate::guard::is_write(&batch)
+}
+
+fn tick_toasts(state: &mut AppState) {
+    if state.toasts.tick() {
+        state.dirty = true;
+    }
+}
+
+/// Clamp a popup rectangle into `area`, returning `None` when it would be
+/// zero-sized.
+fn clamp_popup(area: Rect, x: u16, y: u16, width: u16, height: u16) -> Option<Rect> {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let max_x = area.x.saturating_add(area.width.saturating_sub(width));
+    let max_y = area.y.saturating_add(area.height.saturating_sub(height));
+    Some(Rect {
+        x: x.clamp(area.x, max_x),
+        y: y.clamp(area.y, max_y),
+        width,
+        height,
+    })
+}
+
 fn draw(frame: &mut Frame<'_>, state: &AppState) {
+    let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if area.width < 20 || area.height < 7 {
+        frame.render_widget(
+            ratatui::widgets::Paragraph::new("pgx: terminal too small"),
+            area,
+        );
+        return;
+    }
     let theme = &state.theme;
-    let rects = compute(frame.area(), &state.layout);
+    let rects = compute(area, &state.layout);
+    let tab_hint = if state.connected {
+        let handle = pgx_ui::pages::handle_from_label(&state.connection_label);
+        let short: String = handle.chars().take(22).collect();
+        format!("{short} · Space w")
+    } else {
+        "Space w close".to_owned()
+    };
 
     if state.help_open {
-        let rows = pgx_ui::help::rows(&state.keymap);
-        pgx_ui::help::render(frame, frame.area(), &rows, theme);
+        let all_rows = pgx_ui::help::rows(&state.keymap);
+        let rows = pgx_ui::help::filter_rows(&all_rows, &state.help_filter);
+        let visible = area.height.saturating_sub(2) as usize;
+        let max_scroll = rows.len().saturating_sub(visible);
+        let scroll = state.help_scroll.min(max_scroll);
+        let window = rows.get(scroll..).unwrap_or(&[]);
+        pgx_ui::help::render_filtered(
+            frame,
+            frame.area(),
+            window,
+            &state.help_filter,
+            state.help_searching,
+            theme,
+        );
         return;
     }
 
@@ -930,7 +1224,14 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         if text.contains("cost=") {
             let lines = pgx_ui::explain::build(&text);
             let slow = pgx_ui::explain::slowest(&lines);
-            pgx_ui::explain::render(frame, frame.area(), &lines, slow, theme);
+            pgx_ui::explain::render_scrolled(
+                frame,
+                frame.area(),
+                &lines,
+                slow,
+                theme,
+                state.grid.row,
+            );
             return;
         }
     }
@@ -939,13 +1240,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
 
     match state.page {
         pgx_ui::pages::Page::Sql => {
-            pgx_ui::tabs::render_bar(
-                frame,
-                rects.editor_tabs,
-                &state.tabs,
-                "▶ Alt-Enter run",
-                theme,
-            );
+            pgx_ui::tabs::render_bar(frame, rects.editor_tabs, &state.tabs, &tab_hint, theme);
             editor::render(
                 frame,
                 rects.editor,
@@ -1019,12 +1314,22 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         }
         pgx_ui::pages::Page::History => {
             let entries = state.history_filtered();
+            let scope = if state.connected && !state.history_scope_all {
+                "current"
+            } else {
+                "all"
+            };
+            let title = if state.history_query.is_empty() {
+                format!("history · {scope}")
+            } else {
+                format!("history · {scope} /{}", state.history_query)
+            };
             pgx_ui::pages::render_history_sidebar(
                 frame,
                 rects.tree,
                 &entries,
                 state.history_selected,
-                &state.history_query,
+                &title,
                 state.focus == Pane::Tree,
                 theme,
             );
@@ -1047,7 +1352,8 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
                     selected: state.conn_selected,
                     current_handle: &handle,
                     connected: state.connected,
-                    focused: state.focus == Pane::Tree,
+                    focused: state.focus == Pane::Tree && state.conn_form.is_none(),
+                    editing: state.conn_form.is_some(),
                 },
                 theme,
             );
@@ -1083,12 +1389,23 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
                 pgx_ui::pages::SettingsView {
                     theme_name: &state.theme_name,
                     tree_width: state.layout.tree_width,
-                    editor_height: state.layout.editor_height,
+                    editor_width: state.layout.editor_width,
                     read_only: state.read_only,
                     confirm_dangerous: state.confirm_dangerous,
+                    zebra: state.grid.zebra,
                     selected: state.settings_selected,
                 },
                 state.focus != Pane::Tree,
+                theme,
+            );
+        }
+        pgx_ui::pages::Page::Schema => {
+            let content = pgx_ui::layout::content_area(&rects);
+            pgx_ui::schema_map::render(
+                frame,
+                content,
+                &state.schema_map,
+                &state.schema_graph,
                 theme,
             );
         }
@@ -1122,6 +1439,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
                 "settings".into()
             }
         }
+        pgx_ui::pages::Page::Schema => "schema".into(),
     };
     let conn_short: String = state.connection_label.chars().take(36).collect();
     let mut details: Vec<&str> = vec![state.txn.as_str()];
@@ -1139,9 +1457,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
                 state.editor.buffer.column(head) + 1
             )
         }
-        pgx_ui::pages::Page::History => "Enter opens in SQL".into(),
-        pgx_ui::pages::Page::Connections => "Enter connect · n new · e edit · d delete".into(),
-        pgx_ui::pages::Page::Settings => "theme · widths · safety".into(),
+        _ => String::new(),
     };
     status::render(
         frame,
@@ -1152,6 +1468,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         &details,
         &right,
     );
+    pgx_ui::hints::render(frame, rects.hint, state.context_hints(), theme);
     command::render(
         frame,
         rects.command,
@@ -1160,67 +1477,107 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         theme,
     );
 
-    if !state.key_prefix.is_empty() || state.space_prefix {
-        let area = frame.area();
-        let height = 16.min(area.height.saturating_sub(2));
-        let width = 42.min(area.width.saturating_sub(2));
-        let popup = Rect {
-            x: area.x + area.width.saturating_sub(width + 1),
-            // Keep the status and command lines visible below the menu.
-            y: area.y + area.height.saturating_sub(height + 2),
-            width,
-            height,
-        };
-        if state.space_prefix {
-            which_key::render_space(frame, popup, theme);
-        } else {
-            which_key::render(frame, popup, &state.key_prefix, &state.keymap, theme);
-        }
-    }
-
     if state.page == pgx_ui::pages::Page::Sql
         && state.completion.open
         && !state.completion.candidates.is_empty()
     {
-        let height = state.completion.candidates.len().min(12).saturating_add(2) as u16;
-        let height = height.min(rects.editor.height);
+        let desired = state.completion.candidates.len().min(12).saturating_add(2) as u16;
+        let height = desired.min(rects.editor.height);
         let width = 40.min(rects.editor.width.saturating_sub(2));
-        let popup = Rect {
-            x: rects.editor.x + rects.editor.width.saturating_sub(width),
-            y: rects.editor.y + rects.editor.height.saturating_sub(height + 1),
-            width,
-            height,
-        };
-        pgx_ui::completion::render(frame, popup, &state.completion, theme);
+        let x = rects
+            .editor
+            .x
+            .saturating_add(rects.editor.width.saturating_sub(width));
+        let y = rects
+            .editor
+            .y
+            .saturating_add(rects.editor.height.saturating_sub(height.saturating_add(1)));
+        if let Some(popup) = clamp_popup(area, x, y, width, height) {
+            pgx_ui::completion::render(frame, popup, &state.completion, theme);
+        }
     }
 
-    if state.page == pgx_ui::pages::Page::Sql && state.picker.open {
+    if state.picker.open {
         let height = 12.min(rects.editor.height);
         let width = 60.min(rects.editor.width.saturating_sub(2));
-        let popup = Rect {
-            x: rects.editor.x + rects.editor.width.saturating_sub(width),
-            y: rects.editor.y + rects.editor.height.saturating_sub(height + 1),
-            width,
-            height,
-        };
-        pgx_ui::picker::render(frame, popup, &state.picker, theme);
+        let x = rects
+            .editor
+            .x
+            .saturating_add(rects.editor.width.saturating_sub(width));
+        let y = rects
+            .editor
+            .y
+            .saturating_add(rects.editor.height.saturating_sub(height.saturating_add(1)));
+        if let Some(popup) = clamp_popup(area, x, y, width, height) {
+            pgx_ui::picker::render(frame, popup, &state.picker, theme);
+        }
     }
 
     if state.page == pgx_ui::pages::Page::Sql && state.editor_searching {
-        let area = frame.area();
         let width = 60.min(area.width.saturating_sub(2));
-        let popup = Rect {
-            x: area.x + area.width.saturating_sub(width + 1),
-            y: area.y + 1,
+        let height = 3.min(area.height);
+        let x = area
+            .x
+            .saturating_add(area.width.saturating_sub(width.saturating_add(1)));
+        let y = area.y.saturating_add(1);
+        if let Some(popup) = clamp_popup(area, x, y, width, height) {
+            pgx_ui::editor::render_search_prompt(frame, popup, &state.editor_search, theme);
+        }
+    }
+
+    if state.connection_lost && area.width >= 20 && area.height >= 6 {
+        let width = 58.min(area.width.saturating_sub(4));
+        let height = 3.min(area.height.saturating_sub(2));
+        let x = area.x + (area.width.saturating_sub(width)) / 2;
+        let y = rects.tabs.y + rects.tabs.height;
+        let banner = Rect {
+            x,
+            y,
             width,
-            height: 3,
+            height,
         };
-        pgx_ui::editor::render_search_prompt(frame, popup, &state.editor_search, theme);
+        frame.render_widget(ratatui::widgets::Clear, banner);
+        let widget = ratatui::widgets::Paragraph::new(ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled(
+                " ⚠ connection lost ",
+                ratatui::style::Style::new()
+                    .fg(theme.error())
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            ),
+            ratatui::text::Span::styled(
+                "— press Enter to reconnect",
+                ratatui::style::Style::new().fg(theme.foreground()),
+            ),
+        ]))
+        .block(
+            ratatui::widgets::Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .border_style(ratatui::style::Style::new().fg(theme.error()))
+                .style(ratatui::style::Style::new().bg(theme.background())),
+        );
+        frame.render_widget(widget, banner);
     }
 
     pgx_ui::context_menu::render(frame, frame.area(), &state.context, theme);
 
     pgx_ui::toast::render(frame, frame.area(), &state.toasts, theme);
+
+    // The Space which-key menu has the highest z-index: draw it last so no
+    // completion, picker, context menu, toast or page widget covers it.
+    if !state.key_prefix.is_empty() || state.space_prefix {
+        let height = 18.min(area.height.saturating_sub(3));
+        let width = 42.min(area.width.saturating_sub(2));
+        let x = area.x + area.width.saturating_sub(width + 1);
+        // Keep the hint, status and command lines visible below the menu.
+        let y = area.y + area.height.saturating_sub(height + 3);
+        if let Some(popup) = clamp_popup(area, x, y, width, height) {
+            if state.space_prefix {
+                which_key::render_space(frame, popup, theme);
+            } else {
+                which_key::render(frame, popup, &state.key_prefix, &state.keymap, theme);
+            }
+        }
+    }
 }
 
 fn install_panic_hook() {
@@ -1238,9 +1595,13 @@ fn install_panic_hook() {
     }));
 }
 
+fn termination_signals() -> [i32; 4] {
+    [SIGTERM, SIGINT, SIGHUP, SIGQUIT]
+}
+
 fn install_signal_hook() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut signals) = Signals::new([SIGTERM]) {
+    if let Ok(mut signals) = Signals::new(termination_signals()) {
         let hook = flag.clone();
         std::thread::spawn(move || {
             for _ in signals.forever() {
@@ -1253,8 +1614,101 @@ fn install_signal_hook() -> Arc<AtomicBool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{pset_export_format, run_editor};
-    use pgx_db::{export::Format, meta::Vars};
+    use super::{
+        clamp_popup, connect_task, interpolated_sql_is_write, positional_url, pset_export_format,
+        run_editor, termination_signals, tick_toasts,
+    };
+    use crate::action::AppState;
+    use pgx_db::{config::ConnectionConfig, export::Format, meta::Vars};
+    use ratatui::layout::Rect;
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+
+    #[test]
+    fn positional_url_skips_read_only_flag() {
+        let args = vec!["--read-only".to_owned(), "postgres://h/db".to_owned()];
+        assert_eq!(positional_url(&args), Some("postgres://h/db"));
+        let args = vec!["postgres://h/db".to_owned(), "--read-only".to_owned()];
+        assert_eq!(positional_url(&args), Some("postgres://h/db"));
+        assert_eq!(positional_url(&["--read-only".to_owned()]), None);
+    }
+
+    #[test]
+    fn termination_signals_cover_interrupt_hangup_quit_and_term() {
+        let signals = termination_signals();
+        for signal in [SIGTERM, SIGINT, SIGHUP, SIGQUIT] {
+            assert!(signals.contains(&signal));
+        }
+    }
+
+    #[test]
+    fn interpolated_read_only_guard_catches_expanded_writes() {
+        assert!(!interpolated_sql_is_write("select 1", &Vars::default()));
+        assert!(interpolated_sql_is_write("delete from t", &Vars::default()));
+        let mut vars = Vars::default();
+        vars.set(&["payload".into(), "drop table t".into()])
+            .unwrap();
+        assert!(interpolated_sql_is_write("select 1; :payload", &vars));
+        // Sequential \set hides a write only after interpolation.
+        let text = "\\set stmt delete from users\n:stmt";
+        assert!(interpolated_sql_is_write(text, &Vars::default()));
+        assert!(interpolated_sql_is_write(
+            "\\copy users from 'x.csv'",
+            &Vars::default()
+        ));
+        assert!(!interpolated_sql_is_write(
+            "\\copy users to 'x.csv'",
+            &Vars::default()
+        ));
+    }
+
+    #[test]
+    fn popup_clamp_rejects_zero_size_and_stays_in_area() {
+        let area = Rect::new(0, 0, 20, 7);
+        assert_eq!(clamp_popup(area, 0, 0, 0, 3), None);
+        assert_eq!(clamp_popup(area, 0, 0, 3, 0), None);
+        let popup = clamp_popup(area, 100, 100, 30, 10).expect("clamped");
+        assert!(popup.x + popup.width <= area.width);
+        assert!(popup.y + popup.height <= area.height);
+        assert_eq!((popup.x, popup.y, popup.width, popup.height), (0, 0, 20, 7));
+    }
+
+    #[test]
+    fn toast_tick_marks_dirty_until_expired() {
+        let mut state = AppState {
+            dirty: false,
+            ..AppState::default()
+        };
+        state.toasts.show("notify: job_done", 2);
+        state.dirty = false;
+        tick_toasts(&mut state);
+        assert!(state.dirty);
+        state.dirty = false;
+        tick_toasts(&mut state);
+        assert!(state.dirty);
+        state.dirty = false;
+        tick_toasts(&mut state);
+        assert!(state.dirty);
+        state.dirty = false;
+        tick_toasts(&mut state);
+        assert!(!state.dirty);
+    }
+
+    #[tokio::test]
+    async fn connect_task_returns_human_readable_connection_error() {
+        let config = ConnectionConfig::from_url("postgres://user@127.0.0.1:1/db?sslmode=disable")
+            .expect("valid config");
+        let error = match connect_task(config, false).await {
+            Ok(_) => panic!("port 1 must refuse the connection"),
+            Err(error) => error,
+        };
+        assert!(!error.is_empty());
+        let lower = error.to_lowercase();
+        assert!(
+            lower.contains("refused") || lower.contains("connect"),
+            "unhelpful connect error: {error}"
+        );
+        assert_ne!(error, "db error", "server details must not be hidden");
+    }
 
     #[test]
     fn pset_format_selects_export_format() {

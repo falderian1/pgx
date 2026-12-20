@@ -1,0 +1,10 @@
+---
+source: pgx-ui/src/pages.rs
+expression: rendered
+---
+┌connections─────────────────┐
+│ ● dev              ada@loca│
+│ ○ prod             bob@db.i│
+│                            │
+│ n new · e edit · d delete  │
+└────────────────────────────┘

@@ -5,6 +5,7 @@
 
 use crate::theme::Theme;
 use pgx_db::history::HistoryEntry;
+use pgx_edit::highlight::{TokenKind, lex};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -12,6 +13,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// One top-level page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -21,27 +23,30 @@ pub enum Page {
     History,
     Connections,
     Settings,
+    Schema,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::Sql, Page::History, Page::Connections, Page::Settings];
+    pub const ALL: [Page; 5] = [
+        Page::Sql,
+        Page::History,
+        Page::Connections,
+        Page::Settings,
+        Page::Schema,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Page::Sql => "SQL Editor",
+            Page::Sql => "Query",
             Page::History => "History",
             Page::Connections => "Connections",
             Page::Settings => "Settings",
+            Page::Schema => "Schema",
         }
     }
 
     fn tab_label(self) -> &'static str {
-        match self {
-            Page::Sql => "▣ SQL Editor",
-            Page::History => "↺ History",
-            Page::Connections => "⌘ Connections",
-            Page::Settings => "⚙ Settings",
-        }
+        self.label()
     }
 
     pub fn next(self) -> Page {
@@ -53,15 +58,15 @@ impl Page {
 const BRAND: &str = " pgx ";
 
 fn tab_width(page: Page) -> u16 {
-    page.tab_label().chars().count() as u16 + 2
+    UnicodeWidthStr::width(page.tab_label()) as u16 + 2
 }
 
 /// Which page tab contains `x` on the tab-bar row, if any.
 pub fn page_at(area: Rect, x: u16, y: u16) -> Option<Page> {
-    if y != area.y || x < area.x {
+    if y < area.y || y >= area.y + area.height || x < area.x {
         return None;
     }
-    let mut start = area.x + BRAND.chars().count() as u16;
+    let mut start = area.x + UnicodeWidthStr::width(BRAND) as u16;
     for page in Page::ALL {
         let width = tab_width(page);
         if x >= start && x < start + width {
@@ -72,8 +77,21 @@ pub fn page_at(area: Rect, x: u16, y: u16) -> Option<Page> {
     None
 }
 
-/// Render the top page-tab bar.
+/// Render the top page-tab bar in VS Code tab style: the active tab sits on
+/// the editor background with a bottom underline, inactive tabs on the bar.
 pub fn render_tabs(frame: &mut Frame<'_>, area: Rect, active: Page, theme: &Theme) {
+    frame
+        .buffer_mut()
+        .set_style(area, Style::new().bg(theme.sidebar()));
+    let top = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: 1.min(area.height),
+    };
+    if top.height == 0 {
+        return;
+    }
     let mut spans = vec![Span::styled(
         BRAND.to_owned(),
         Style::new()
@@ -81,32 +99,63 @@ pub fn render_tabs(frame: &mut Frame<'_>, area: Rect, active: Page, theme: &Them
             .bg(theme.sidebar())
             .add_modifier(Modifier::BOLD),
     )];
-    let mut left = BRAND.chars().count() as u16;
+    let mut left = UnicodeWidthStr::width(BRAND) as u16;
+    let mut active_span = (0u16, 0u16);
     for page in Page::ALL {
-        let text = format!(" {} ", page.tab_label());
-        left += text.chars().count() as u16;
-        let style = if page == active {
-            Style::new().fg(theme.background()).bg(theme.accent())
+        let label = page.tab_label();
+        let width = UnicodeWidthStr::width(label) as u16 + 2;
+        let start = left;
+        left += width;
+        if page == active {
+            active_span = (start, width);
+            spans.push(Span::styled(
+                format!(" {label} "),
+                Style::new()
+                    .fg(theme.foreground())
+                    .bg(theme.background())
+                    .add_modifier(Modifier::BOLD),
+            ));
         } else {
-            Style::new().fg(theme.muted()).bg(theme.sidebar())
-        };
-        spans.push(Span::styled(text, style));
+            spans.push(Span::styled(
+                format!(" {label} "),
+                Style::new().fg(theme.muted()).bg(theme.sidebar()),
+            ));
+        }
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::new().bg(theme.sidebar())),
-        area,
+        top,
     );
     render_right(
         frame,
-        area,
+        top,
         left,
         "space menu · : commands",
         Style::new().fg(theme.muted()).bg(theme.sidebar()),
     );
+    if area.height >= 2 && active_span.1 > 0 {
+        let row = Rect {
+            x: area.x,
+            y: area.y + 1,
+            width: area.width,
+            height: 1,
+        };
+        let before = active_span.0.saturating_sub(area.x).min(area.width) as usize;
+        let after = (area.width as usize).saturating_sub(before + active_span.1 as usize);
+        let spans = vec![
+            Span::styled(" ".repeat(before), Style::new().bg(theme.sidebar())),
+            Span::styled(
+                "─".repeat(active_span.1 as usize),
+                Style::new().fg(theme.accent()).bg(theme.background()),
+            ),
+            Span::styled(" ".repeat(after), Style::new().bg(theme.sidebar())),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), row);
+    }
 }
 
 fn render_right(frame: &mut Frame<'_>, area: Rect, left: u16, text: &str, style: Style) {
-    let width = text.chars().count() as u16 + 2;
+    let width = UnicodeWidthStr::width(text) as u16 + 2;
     if area.width <= left + width {
         return;
     }
@@ -135,7 +184,46 @@ fn block(title: &str, focused: bool, theme: &Theme) -> Block<'static> {
         .borders(Borders::ALL)
         .title(title.to_owned())
         .border_style(Style::new().fg(border))
-        .style(Style::new().fg(theme.foreground()))
+        .style(Style::new().fg(theme.foreground()).bg(theme.background()))
+}
+
+fn sidebar_block(title: &str, focused: bool, theme: &Theme) -> Block<'static> {
+    let border = if focused {
+        theme.accent()
+    } else {
+        theme.border()
+    };
+    Block::default()
+        .borders(Borders::ALL)
+        .title(title.to_owned())
+        .border_style(Style::new().fg(border))
+        .style(Style::new().fg(theme.foreground()).bg(theme.sidebar()))
+}
+
+fn render_block(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    focused: bool,
+    theme: &Theme,
+) -> Rect {
+    let widget = block(title, focused, theme);
+    let inner = widget.inner(area);
+    frame.render_widget(widget, area);
+    inner
+}
+
+fn render_sidebar_block(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    focused: bool,
+    theme: &Theme,
+) -> Rect {
+    let widget = sidebar_block(title, focused, theme);
+    let inner = widget.inner(area);
+    frame.render_widget(widget, area);
+    inner
 }
 
 /// Bottom-panel tab: results grid or plain output log.
@@ -149,8 +237,8 @@ pub enum PanelTab {
 impl PanelTab {
     pub fn label(self) -> &'static str {
         match self {
-            PanelTab::Results => "RESULTS",
-            PanelTab::Output => "OUTPUT",
+            PanelTab::Results => "DATA",
+            PanelTab::Output => "MESSAGES",
         }
     }
 
@@ -177,16 +265,26 @@ pub fn render_panel_tabs(
     let mut spans = Vec::new();
     let mut left = 0u16;
     for tab in [PanelTab::Results, PanelTab::Output] {
-        let text = format!(" {} ", tab.label());
-        left += text.chars().count() as u16;
-        let style = if tab == active {
-            Style::new()
-                .fg(theme.accent())
-                .add_modifier(Modifier::UNDERLINED)
+        let label = tab.label();
+        left += UnicodeWidthStr::width(label) as u16 + 2;
+        if tab == active {
+            spans.push(Span::styled(
+                "▌",
+                Style::new().fg(theme.accent()).bg(theme.sidebar()),
+            ));
+            spans.push(Span::styled(
+                format!("{label} "),
+                Style::new()
+                    .fg(theme.foreground())
+                    .bg(theme.sidebar())
+                    .add_modifier(Modifier::BOLD),
+            ));
         } else {
-            Style::new().fg(theme.muted())
-        };
-        spans.push(Span::styled(text, style));
+            spans.push(Span::styled(
+                format!(" {label} "),
+                Style::new().fg(theme.muted()).bg(theme.sidebar()),
+            ));
+        }
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::new().bg(theme.sidebar())),
@@ -210,7 +308,7 @@ pub fn panel_tab_at(area: Rect, x: u16, y: u16) -> Option<PanelTab> {
     }
     let mut start = area.x;
     for tab in [PanelTab::Results, PanelTab::Output] {
-        let width = tab.label().chars().count() as u16 + 2;
+        let width = UnicodeWidthStr::width(tab.label()) as u16 + 2;
         if x >= start && x < start + width {
             return Some(tab);
         }
@@ -221,20 +319,21 @@ pub fn panel_tab_at(area: Rect, x: u16, y: u16) -> Option<PanelTab> {
 
 // ---------------------------------------------------------------- settings
 
-pub const SETTING_COUNT: usize = 5;
+pub const SETTING_COUNT: usize = 6;
 
 fn settings_rows(
     theme_name: &str,
     tree_width: f32,
-    editor_height: f32,
+    editor_width: f32,
     read_only: bool,
     confirm_dangerous: bool,
+    zebra: bool,
 ) -> Vec<(&'static str, String, &'static str)> {
     vec![
         (
             "Theme",
             theme_name.to_owned(),
-            "built-in themes: petrol, default (:theme <name>)",
+            "built-in: vscode, petrol, terminal, nord, tokyo, catppuccin (:theme <name>)",
         ),
         (
             "Sidebar width",
@@ -242,9 +341,9 @@ fn settings_rows(
             "schema panel share of width (h/l adjust, drag border)",
         ),
         (
-            "Editor / panel split",
-            format!("editor {}%", (editor_height * 100.0) as u16),
-            "editor share of the main column (h/l adjust, drag border)",
+            "Editor / results split",
+            format!("editor {}%", (editor_width * 100.0) as u16),
+            "editor share beside results (h/l adjust, drag border)",
         ),
         (
             "Read-only",
@@ -261,6 +360,11 @@ fn settings_rows(
             .into(),
             "prompt before DROP / TRUNCATE / UPDATE·DELETE without WHERE",
         ),
+        (
+            "Zebra stripes",
+            if zebra { "[x] on" } else { "[ ] off" }.into(),
+            "alternate row background in the results grid",
+        ),
     ]
 }
 
@@ -275,20 +379,23 @@ pub fn render_settings_sidebar(
     let names = [
         "Theme",
         "Sidebar width",
-        "Editor / panel split",
+        "Editor / results split",
         "Read-only",
         "Confirm dangerous",
+        "Zebra stripes",
     ];
-    let inner = block("settings", focused, theme).inner(area);
-    frame.render_widget(block("settings", focused, theme), area);
+    let inner = render_sidebar_block(frame, area, "settings", focused, theme);
     let lines: Vec<Line<'static>> = names
         .iter()
         .enumerate()
         .map(|(index, name)| {
             let style = if index == selected {
-                Style::new().bg(theme.accent()).fg(theme.background())
+                Style::new()
+                    .bg(theme.accent())
+                    .fg(theme.on_accent())
+                    .add_modifier(Modifier::BOLD)
             } else {
-                Style::new().fg(theme.foreground())
+                Style::new().fg(theme.foreground()).bg(theme.sidebar())
             };
             Line::from(Span::styled(format!(" {name}"), style))
         })
@@ -301,9 +408,10 @@ pub fn render_settings_sidebar(
 pub struct SettingsView<'a> {
     pub theme_name: &'a str,
     pub tree_width: f32,
-    pub editor_height: f32,
+    pub editor_width: f32,
     pub read_only: bool,
     pub confirm_dangerous: bool,
+    pub zebra: bool,
     pub selected: usize,
 }
 
@@ -318,20 +426,20 @@ pub fn render_settings(
     let rows = settings_rows(
         view.theme_name,
         view.tree_width,
-        view.editor_height,
+        view.editor_width,
         view.read_only,
         view.confirm_dangerous,
+        view.zebra,
     );
     let selected = view.selected;
-    let title = "settings — j/k move · Enter toggle · h/l adjust";
-    let inner = block(title, focused, theme).inner(area);
-    frame.render_widget(block(title, focused, theme), area);
+    let title = "settings";
+    let inner = render_block(frame, area, title, focused, theme);
     let mut lines = Vec::new();
     for (index, (name, value, desc)) in rows.iter().enumerate() {
         let marker = if index == selected { "▸ " } else { "  " };
         let mut spans = vec![
             Span::styled(marker.to_owned(), Style::new().fg(theme.accent())),
-            Span::styled(format!("{name:<22}"), Style::new().fg(theme.foreground())),
+            Span::styled(pad_right(name, 24), Style::new().fg(theme.foreground())),
             Span::styled(value.clone(), Style::new().fg(theme.accent())),
         ];
         if index == selected {
@@ -521,8 +629,12 @@ fn entry_line(entry: &SavedConnection, current_handle: &str, connected: bool) ->
         "○"
     };
     format!(
-        "{mark} {:<16} {}@{}:{}/{}",
-        entry.name, entry.user, entry.host, entry.port, entry.dbname
+        "{mark} {} {}@{}:{}/{}",
+        pad_right(&entry.name, 16),
+        entry.user,
+        entry.host,
+        entry.port,
+        entry.dbname
     )
 }
 
@@ -534,6 +646,8 @@ pub struct ConnectionsSidebarView<'a> {
     pub current_handle: &'a str,
     pub connected: bool,
     pub focused: bool,
+    /// A create/edit form owns the cursor; the saved-list cursor is hidden.
+    pub editing: bool,
 }
 
 /// Connections sidebar: saved entries, live one marked.
@@ -549,9 +663,9 @@ pub fn render_connections_sidebar(
         current_handle,
         connected,
         focused,
+        editing,
     } = view;
-    let inner = block("connections", focused, theme).inner(area);
-    frame.render_widget(block("connections", focused, theme), area);
+    let inner = render_sidebar_block(frame, area, "connections", focused, theme);
     if entries.is_empty() {
         frame.render_widget(
             Paragraph::new("no saved connections\n press n to create one"),
@@ -563,10 +677,15 @@ pub fn render_connections_sidebar(
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            let style = if index == selected {
-                Style::new().bg(theme.accent()).fg(theme.background())
+            let style = if editing {
+                Style::new().fg(theme.muted()).bg(theme.sidebar())
+            } else if index == selected {
+                Style::new()
+                    .bg(theme.accent())
+                    .fg(theme.on_accent())
+                    .add_modifier(Modifier::BOLD)
             } else {
-                Style::new().fg(theme.foreground())
+                Style::new().fg(theme.foreground()).bg(theme.sidebar())
             };
             Line::from(Span::styled(
                 format!(" {}", entry_line(entry, current_handle, connected)),
@@ -576,7 +695,11 @@ pub fn render_connections_sidebar(
         .collect();
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " n new · e edit · d delete",
+        if editing {
+            " form open · Esc cancels"
+        } else {
+            " n new · e edit · d delete"
+        },
         Style::new().fg(theme.muted()),
     )));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -608,16 +731,14 @@ pub fn render_connections(
         read_only,
         connected,
     } = view;
-    let title = "connections — Enter connect · n new · e edit · d delete";
-    let inner = block(title, false, theme).inner(area);
-    frame.render_widget(block(title, false, theme), area);
+    let title = "connections";
+    let inner = render_block(frame, area, title, false, theme);
     let dot = if connected { "●" } else { "○" };
     let dot_color = if connected {
-        theme.color("#73C991")
+        theme.success()
     } else {
         theme.muted()
     };
-    let current_handle = handle_from_label(current_label);
     let mut lines = vec![
         Line::from(vec![
             Span::styled(format!("{dot} "), Style::new().fg(dot_color)),
@@ -640,22 +761,53 @@ pub fn render_connections(
             "  (no saved connections — press n to create one)",
             Style::new().fg(theme.muted()),
         )));
-    } else {
-        for (index, entry) in entries.iter().enumerate() {
-            let text = format!("  {}", entry_line(entry, &current_handle, connected));
-            let style = if index == selected {
-                Style::new().bg(theme.accent()).fg(theme.background())
-            } else {
-                Style::new().fg(theme.foreground())
-            };
-            lines.push(Line::from(Span::styled(text, style)));
+    } else if let Some(entry) = entries.get(selected) {
+        let label = Style::new().fg(theme.muted());
+        let value = Style::new().fg(theme.foreground());
+        let password = if entry.password.as_deref().is_some_and(|p| !p.is_empty()) {
+            "stored".to_owned()
+        } else {
+            "not stored (uses .pgpass / PGPASSWORD)".to_owned()
+        };
+        let live = connected && entry.handle() == handle_from_label(current_label);
+        let mut title_spans = vec![
+            Span::styled("  selected  ", label),
+            Span::styled(
+                entry.name.clone(),
+                Style::new().fg(theme.accent()).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if live {
+            title_spans.push(Span::styled(
+                " live ",
+                Style::new()
+                    .bg(theme.success())
+                    .fg(ratatui::style::Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ));
         }
+        lines.push(Line::from(title_spans));
+        let fields = [
+            ("host", format!("{}:{}", entry.host, entry.port)),
+            ("user", entry.user.clone()),
+            ("database", entry.dbname.clone()),
+            ("sslmode", entry.sslmode.label().to_owned()),
+            ("password", password),
+            ("handle", entry.handle()),
+        ];
+        for (name, text) in fields {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {} ", pad_right(name, 10)), label),
+                Span::styled(text, value),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Enter connect · e edit · d delete · n new",
+            Style::new().fg(theme.muted()),
+        )));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  Enter connect · n new · e edit · d delete twice · r reconnect",
-        Style::new().fg(theme.muted()),
-    )));
     lines.push(Line::from(Span::styled(
         "  :conn add <url> · :connect <url> · :conn remove <name>",
         Style::new().fg(theme.muted()),
@@ -671,12 +823,11 @@ pub fn render_connection_form(
     theme: &Theme,
 ) {
     let title = if form.editing.is_some() {
-        "edit connection — j/k field · i edit · Enter done · Esc cancel"
+        "edit connection"
     } else {
-        "new connection — j/k field · i edit · Enter done · Esc cancel"
+        "new connection"
     };
-    let inner = block(title, true, theme).inner(area);
-    frame.render_widget(block(title, true, theme), area);
+    let inner = render_block(frame, area, title, true, theme);
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (index, label) in CONN_FIELDS.iter().enumerate() {
         let selected = index == form.selected;
@@ -697,9 +848,12 @@ pub fn render_connection_form(
         if selected && form.typing {
             value.push('▏');
         }
-        let text = format!(" {marker} {label:<10} {value}");
+        let text = format!(" {marker} {} {value}", pad_right(label, 10));
         let style = if selected {
-            Style::new().bg(theme.accent()).fg(theme.background())
+            Style::new()
+                .bg(theme.accent())
+                .fg(theme.on_accent())
+                .add_modifier(Modifier::BOLD)
         } else if muted {
             Style::new().fg(theme.muted())
         } else {
@@ -709,7 +863,10 @@ pub fn render_connection_form(
     }
     let save_selected = form.selected == CONN_SAVE_ROW;
     let save_style = if save_selected {
-        Style::new().bg(theme.accent()).fg(theme.background())
+        Style::new()
+            .bg(theme.accent())
+            .fg(theme.on_accent())
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::new().fg(theme.muted())
     };
@@ -736,20 +893,39 @@ fn time_of_day(epoch_secs: u64) -> String {
     )
 }
 
+fn pad_right(text: &str, width: usize) -> String {
+    let mut out = text.to_owned();
+    let used = UnicodeWidthStr::width(text);
+    if used < width {
+        out.push_str(&" ".repeat(width - used));
+    }
+    out
+}
+
 fn truncate(text: &str, max: usize) -> String {
     let flat: String = text
         .chars()
         .map(|c| if c == '\n' { ' ' } else { c })
         .collect();
-    if flat.chars().count() <= max {
-        flat
-    } else if max == 0 {
-        String::new()
-    } else {
-        let mut out: String = flat.chars().take(max - 1).collect();
-        out.push('…');
-        out
+    if max == 0 {
+        return String::new();
     }
+    if UnicodeWidthStr::width(flat.as_str()) <= max {
+        return flat;
+    }
+    let budget = max - 1;
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in flat.chars() {
+        let width = ch.width().unwrap_or(0);
+        if used + width > budget {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push('…');
+    out
 }
 
 /// History sidebar: newest statements first, `/` query in the title.
@@ -758,17 +934,11 @@ pub fn render_history_sidebar(
     area: Rect,
     entries: &[&HistoryEntry],
     selected: usize,
-    query: &str,
+    title: &str,
     focused: bool,
     theme: &Theme,
 ) {
-    let title = if query.is_empty() {
-        "history".to_owned()
-    } else {
-        format!("history /{query}")
-    };
-    let inner = block(&title, focused, theme).inner(area);
-    frame.render_widget(block(&title, focused, theme), area);
+    let inner = render_sidebar_block(frame, area, title, focused, theme);
     if entries.is_empty() {
         frame.render_widget(
             Paragraph::new("no history yet — run a statement with Alt-Enter"),
@@ -787,9 +957,12 @@ pub fn render_history_sidebar(
         .map(|(offset, entry)| {
             let index = start + offset;
             let style = if index == selected {
-                Style::new().bg(theme.accent()).fg(theme.background())
+                Style::new()
+                    .bg(theme.accent())
+                    .fg(theme.on_accent())
+                    .add_modifier(Modifier::BOLD)
             } else {
-                Style::new().fg(theme.foreground())
+                Style::new().fg(theme.foreground()).bg(theme.sidebar())
             };
             Line::from(Span::styled(
                 format!(" {}", truncate(&entry.sql, width.saturating_sub(1))),
@@ -800,18 +973,17 @@ pub fn render_history_sidebar(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// History main: full statement table for the selected entry.
+/// History main: detail view for the selected sidebar entry, not a second list.
 pub fn render_history_page(
     frame: &mut Frame<'_>,
     area: Rect,
     entries: &[&HistoryEntry],
     selected: usize,
-    top: usize,
+    _top: usize,
     theme: &Theme,
 ) {
-    let title = "history — Enter opens in SQL · / filter · Esc back";
-    let inner = block(title, false, theme).inner(area);
-    frame.render_widget(block(title, false, theme), area);
+    let title = "history detail";
+    let inner = render_block(frame, area, title, false, theme);
     if entries.is_empty() {
         frame.render_widget(
             Paragraph::new("no history yet — run a statement with Alt-Enter"),
@@ -819,32 +991,121 @@ pub fn render_history_page(
         );
         return;
     }
-    let sql_width = (inner.width as usize).saturating_sub(36).max(8);
-    let mut lines = vec![Line::from(Span::styled(
-        format!("    {:<sql_width$}  status   duration  time", "statement"),
-        Style::new().fg(theme.muted()),
-    ))];
-    let visible = (inner.height as usize).saturating_sub(1);
-    for (offset, entry) in entries.iter().skip(top).take(visible).enumerate() {
-        let index = top + offset;
-        let mark = if entry.success { "✓" } else { "✗" };
-        let text = format!(
-            "{mark} {}  {:<7} {:>6}ms  {}",
-            truncate(&entry.sql, sql_width),
-            if entry.success { "ok" } else { "failed" },
-            entry.duration_ms,
-            time_of_day(entry.at),
-        );
-        let style = if index == selected {
-            Style::new().bg(theme.accent()).fg(theme.background())
-        } else if entry.success {
-            Style::new().fg(theme.foreground())
-        } else {
-            Style::new().fg(theme.color("#D97062"))
-        };
-        lines.push(Line::from(Span::styled(text, style)));
+    let entry = entries.get(selected).or_else(|| entries.first()).copied();
+    let Some(entry) = entry else {
+        return;
+    };
+    let (badge, badge_color) = if entry.success {
+        ("✓ succeeded", theme.success())
+    } else {
+        ("✗ failed", theme.error())
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" {badge}"),
+                Style::new().fg(badge_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "  ·  {} ms  ·  {}",
+                    entry.duration_ms,
+                    time_of_day(entry.at)
+                ),
+                Style::new().fg(theme.muted()),
+            ),
+        ]),
+        Line::from(""),
+    ];
+    let wrap_width = (inner.width as usize).saturating_sub(4).max(8);
+    for sql_line in wrap_sql(&entry.sql, wrap_width) {
+        let mut spans = vec![Span::styled("  ", Style::new())];
+        spans.extend(highlight_sql_spans(&sql_line, theme));
+        lines.push(Line::from(spans));
     }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" connection  ", Style::new().fg(theme.muted())),
+        Span::styled(
+            truncate(&entry.connection, (inner.width as usize).saturating_sub(15)),
+            Style::new().fg(theme.foreground()),
+        ),
+    ]));
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn highlight_sql_spans(line: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for token in lex(line) {
+        let text = line[token.start..token.end].to_owned();
+        let style = match token.kind {
+            TokenKind::Keyword => Style::new().fg(theme.keyword()),
+            TokenKind::String => Style::new().fg(theme.string()),
+            TokenKind::Number => Style::new().fg(theme.number()),
+            TokenKind::Comment => Style::new().fg(theme.comment()),
+            TokenKind::Function => Style::new().fg(theme.function()),
+            TokenKind::Identifier => Style::new().fg(theme.foreground()),
+            TokenKind::Punctuation | TokenKind::Whitespace => Style::new().fg(theme.muted()),
+        };
+        spans.push(Span::styled(text, style));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(
+            String::new(),
+            Style::new().fg(theme.foreground()),
+        ));
+    }
+    spans
+}
+
+/// Wrap each SQL line to `width` display cells, preferring spaces for long lines.
+fn wrap_sql(sql: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for raw in sql.lines() {
+        if UnicodeWidthStr::width(raw) <= width {
+            out.push(raw.to_owned());
+            continue;
+        }
+        let mut rest = raw;
+        while UnicodeWidthStr::width(rest) > width {
+            let mut used = 0;
+            let mut cut = rest.len();
+            let mut last_space = None;
+            for (index, ch) in rest.char_indices() {
+                let ch_width = ch.width().unwrap_or(0);
+                if used + ch_width > width {
+                    cut = index;
+                    break;
+                }
+                used += ch_width;
+                if ch == ' ' {
+                    last_space = Some(index);
+                }
+            }
+            if cut == 0 {
+                cut = rest
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(rest.len());
+            }
+            let mut split = cut;
+            if let Some(pos) = last_space
+                && pos > 0
+                && UnicodeWidthStr::width(&rest[..pos]) > width / 3
+            {
+                split = pos;
+            }
+            out.push(rest[..split].trim_end().to_owned());
+            rest = rest[split..].trim_start();
+        }
+        out.push(rest.to_owned());
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -855,15 +1116,29 @@ mod tests {
     use crate::{testing::render_to_string, theme::Theme};
     use pgx_db::history::HistoryEntry;
     use ratatui::layout::Rect;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn history_truncate_and_wrap_use_display_width() {
+        let cut = super::truncate("漢字かな", 4);
+        assert_eq!(UnicodeWidthStr::width(cut.as_str()), 3);
+        assert!(cut.ends_with('…'));
+        assert_eq!(
+            super::wrap_sql("漢字かな漢字", 4),
+            vec!["漢字", "かな", "漢字"]
+        );
+        let combining = super::wrap_sql("e\u{0301}x", 1);
+        assert_eq!(combining, vec!["e\u{0301}", "x"]);
+    }
 
     #[test]
     fn page_at_maps_tab_spans() {
         let area = Rect::new(0, 0, 100, 1);
         assert_eq!(page_at(area, 2, 0), None);
         assert_eq!(page_at(area, 6, 0), Some(Page::Sql));
-        assert_eq!(page_at(area, 20, 0), Some(Page::History));
-        assert_eq!(page_at(area, 31, 0), Some(Page::Connections));
-        assert_eq!(page_at(area, 47, 0), Some(Page::Settings));
+        assert_eq!(page_at(area, 15, 0), Some(Page::History));
+        assert_eq!(page_at(area, 25, 0), Some(Page::Connections));
+        assert_eq!(page_at(area, 38, 0), Some(Page::Settings));
         assert_eq!(page_at(area, 6, 1), None);
     }
 
@@ -871,13 +1146,42 @@ mod tests {
     fn panel_tab_at_maps_spans() {
         let area = Rect::new(0, 5, 100, 1);
         assert_eq!(panel_tab_at(area, 1, 5), Some(PanelTab::Results));
-        assert_eq!(panel_tab_at(area, 11, 5), Some(PanelTab::Output));
-        assert_eq!(panel_tab_at(area, 30, 5), None);
+        assert_eq!(panel_tab_at(area, 7, 5), Some(PanelTab::Output));
+        assert_eq!(panel_tab_at(area, 20, 5), None);
+    }
+
+    #[test]
+    fn active_page_tab_uses_bottom_border_below_text() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+
+        let mut term = Terminal::new(TestBackend::new(60, 2)).unwrap();
+        let theme = Theme::default();
+        term.draw(|frame| {
+            render_tabs(frame, frame.area(), Page::Sql, &theme);
+        })
+        .unwrap();
+        let buffer = term.backend().buffer();
+        let mut row = String::new();
+        for x in 0..buffer.area.width {
+            row.push_str(buffer[(x, 0)].symbol());
+        }
+        assert!(!row.contains('▌'), "left marker should be gone: {row}");
+        let active = &buffer[(6, 0)];
+        assert_eq!(active.symbol(), "Q");
+        assert!(!active.modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(active.fg, theme.foreground());
+        // Bottom border sits on the padding row under the active tab.
+        let border = &buffer[(6, 1)];
+        assert_eq!(border.symbol(), "─");
+        assert_eq!(border.fg, theme.accent());
+        assert_eq!(buffer[(1, 1)].symbol(), " ");
     }
 
     #[test]
     fn tabs_snapshot() {
-        let rendered = render_to_string(80, 1, |frame| {
+        let rendered = render_to_string(80, 2, |frame| {
             render_tabs(frame, frame.area(), Page::History, &Theme::default());
         });
         insta::assert_snapshot!(rendered);
@@ -891,11 +1195,12 @@ mod tests {
                 frame,
                 frame.area(),
                 SettingsView {
-                    theme_name: "petrol",
+                    theme_name: "vscode",
                     tree_width: 0.20,
-                    editor_height: 0.45,
+                    editor_width: 0.50,
                     read_only: false,
                     confirm_dangerous: true,
+                    zebra: false,
                     selected: 3,
                 },
                 false,
@@ -960,6 +1265,7 @@ mod tests {
                     current_handle: "ada@localhost:5432/app",
                     connected: true,
                     focused: false,
+                    editing: false,
                 },
                 &Theme::default(),
             );

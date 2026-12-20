@@ -2,4 +2,5 @@
 source: pgx-ui/src/pages.rs
 expression: rendered
 ---
- pgx  ▣ SQL Editor  ↺ History  ⌘ Connections  ⚙ Settings
+ pgx  Query  History  Connections  Settings  Schema      space menu · : commands
+            ─────────

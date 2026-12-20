@@ -31,13 +31,13 @@ async fn run_sql(connection: &DbConnection, sql: &str) -> Result<(), String> {
 
 #[tokio::test]
 async fn five_million_rows_export_in_constant_memory() {
-    let Some(url) = std::env::var("PGX_TEST_URL").ok() else {
+    let Ok(url) = std::env::var("PGX_TEST_URL") else {
         return;
     };
-    let config = ConnectionConfig::from_url(&url).expect("valid url");
-    let Some(connection) = DbConnection::connect(&config).await.ok() else {
-        return;
-    };
+    let config = ConnectionConfig::from_url(&url).expect("valid PGX_TEST_URL");
+    let connection = DbConnection::connect(&config)
+        .await
+        .expect("connect PGX_TEST_URL");
 
     // Build the fixture once; later runs reuse it.
     run_sql(

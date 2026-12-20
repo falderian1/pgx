@@ -39,6 +39,7 @@ impl Snippets {
     /// Default snippets path.
     pub fn default_path() -> Option<PathBuf> {
         let base = env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
         Some(base.join("pgx").join("snippets.toml"))
@@ -94,5 +95,20 @@ mod tests {
     fn load_missing_file_is_empty() {
         let snippets = Snippets::load(&PathBuf::from("/nonexistent/snippets.toml"));
         assert!(snippets.is_empty());
+    }
+
+    #[test]
+    fn load_invalid_toml_is_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgx-snippets-bad-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snippets.toml");
+        fs::write(&path, "not = [valid").unwrap();
+        assert!(Snippets::load(&path).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

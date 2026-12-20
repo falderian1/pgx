@@ -85,7 +85,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, menu: &ContextMenu, theme: &The
         .enumerate()
         .map(|(index, item)| {
             let style = if index == menu.selected {
-                Style::new().bg(theme.accent()).fg(theme.background())
+                Style::new().bg(theme.accent()).fg(theme.on_accent())
             } else {
                 Style::new().fg(theme.foreground())
             };

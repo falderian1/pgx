@@ -49,6 +49,11 @@ impl SavedConnection {
             sslmode: self.sslmode,
         };
         if config.password.is_none() {
+            config.password = std::env::var("PGPASSWORD")
+                .ok()
+                .filter(|value| !value.is_empty());
+        }
+        if config.password.is_none() {
             config.load_pgpass();
         }
         config
@@ -57,16 +62,22 @@ impl SavedConnection {
     /// Round-trip URL including the password, as typed into the form's
     /// `url` row and accepted by `:conn add <url>`.
     pub fn url(&self) -> String {
+        let user = percent_encode(&self.user);
         let credentials = match &self.password {
-            Some(password) => format!("{}:{}@", self.user, password),
-            None => format!("{}@", self.user),
+            Some(password) => format!("{}:{}@", user, percent_encode(password)),
+            None => format!("{user}@"),
+        };
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host.trim_matches(['[', ']']))
+        } else {
+            percent_encode(&self.host)
         };
         format!(
             "postgres://{}{}:{}/{}?sslmode={}",
             credentials,
-            self.host,
+            host,
             self.port,
-            self.dbname,
+            percent_encode(&self.dbname),
             self.sslmode.label()
         )
     }
@@ -126,6 +137,7 @@ struct ConnectionsFile {
 #[derive(Debug, Clone, Default)]
 pub struct Connections {
     entries: Vec<SavedConnection>,
+    load_error: bool,
 }
 
 impl Connections {
@@ -162,20 +174,37 @@ impl Connections {
 
     /// Load the store; missing or malformed file yields an empty store.
     pub fn load(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => {
+                return Self {
+                    entries: Vec::new(),
+                    load_error: true,
+                };
+            }
         };
         let Ok(file) = toml::from_str::<ConnectionsFile>(&text) else {
-            return Self::default();
+            return Self {
+                entries: Vec::new(),
+                load_error: true,
+            };
         };
         Self {
             entries: file.connection,
+            load_error: false,
         }
     }
 
     /// Persist the store with `0600` permissions (tightened even when
     /// the file already exists with wider permissions).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.load_error && path.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "refusing to overwrite malformed connections.toml; fix or remove it first",
+            ));
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -192,6 +221,7 @@ impl Connections {
 
     pub fn default_path() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
         Some(base.join("pgx").join("connections.toml"))
@@ -219,6 +249,19 @@ fn restrict(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -255,6 +298,29 @@ mod tests {
         assert_eq!(config.password, entry.password);
         assert_eq!(config.dbname, entry.dbname);
         assert_eq!(config.sslmode, entry.sslmode);
+    }
+
+    #[test]
+    fn url_encodes_special_characters_and_ipv6_hosts() {
+        let entry = SavedConnection::new(
+            "special",
+            "::1",
+            5432,
+            "a@b",
+            Some("p@ss:/w rd".into()),
+            "app db",
+            SslMode::VerifyFull,
+        )
+        .expect("valid entry");
+        let url = entry.url();
+        assert!(url.starts_with("postgres://a%40b:p%40ss%3A%2Fw%20rd@[::1]:5432/"));
+        assert!(url.ends_with("?sslmode=verify-full"));
+        let config = crate::config::ConnectionConfig::from_url(&url).expect("parses back");
+        assert_eq!(config.host, "::1");
+        assert_eq!(config.user, "a@b");
+        assert_eq!(config.password.as_deref(), Some("p@ss:/w rd"));
+        assert_eq!(config.dbname, "app db");
+        assert_eq!(config.sslmode, SslMode::VerifyFull);
     }
 
     #[test]
@@ -337,12 +403,21 @@ mod tests {
     #[test]
     fn load_missing_or_malformed_is_empty() {
         assert!(Connections::load(std::path::Path::new("/nonexistent/pgx.toml")).is_empty());
-        let dir = std::env::temp_dir().join("pgx_connections_test_bad");
+        let dir = std::env::temp_dir().join(format!(
+            "pgx_connections_test_bad-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("connections.toml");
         fs::write(&path, "not = [valid").unwrap();
-        assert!(Connections::load(&path).is_empty());
+        let loaded = Connections::load(&path);
+        assert!(loaded.is_empty());
+        // Saving over a malformed store is refused instead of silently
+        // destroying the user's file.
+        assert!(loaded.save(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not = [valid");
         let _ = fs::remove_dir_all(&dir);
     }
 }

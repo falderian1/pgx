@@ -46,13 +46,13 @@ pub fn matching_rows(rows: &[Vec<Option<String>>], query: &str) -> Vec<usize> {
     if query.is_empty() {
         return (0..rows.len()).collect();
     }
-    let needle = query.to_ascii_lowercase();
+    let needle = query.to_lowercase();
     rows.iter()
         .enumerate()
         .filter(|(_, row)| {
             row.iter()
                 .flatten()
-                .any(|value| value.to_ascii_lowercase().contains(&needle))
+                .any(|value| value.to_lowercase().contains(&needle))
         })
         .map(|(index, _)| index)
         .collect()
@@ -95,6 +95,8 @@ mod tests {
     #[test]
     fn searches_case_insensitively() {
         assert_eq!(matching_rows(&rows(), "ADA"), vec![1]);
+        let unicode = vec![vec![Some("Über".into())], vec![Some("plain".into())]];
+        assert_eq!(matching_rows(&unicode, "über"), vec![0]);
     }
 
     #[test]

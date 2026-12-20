@@ -3,7 +3,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -208,7 +208,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
         .borders(Borders::ALL)
         .title(title)
         .border_style(Style::new().fg(border))
-        .style(Style::new().fg(theme.foreground()));
+        .style(Style::new().fg(theme.foreground()).bg(theme.sidebar()));
     frame.render_widget(block, area);
     let inner = inner_area(area);
 
@@ -232,7 +232,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
 }
 
 fn disclosure(node: &TreeNode) -> &'static str {
-    if node.leaf || node.children.is_empty() {
+    if node.leaf {
         "  "
     } else if node.expanded {
         "▾ "
@@ -251,9 +251,12 @@ fn build_line(
     let indent = "  ".repeat(*depth);
     let text = format!("{indent}{marker}{label}");
     let style = if selected {
-        Style::new().bg(theme.accent()).fg(theme.background())
+        Style::new()
+            .bg(theme.accent())
+            .fg(theme.on_accent())
+            .add_modifier(Modifier::BOLD)
     } else {
-        Style::new().fg(theme.foreground())
+        Style::new().fg(theme.foreground()).bg(theme.sidebar())
     };
     Line::from(Span::styled(text, style))
 }
@@ -451,6 +454,21 @@ mod tests {
         assert_eq!(state.selected, "public");
         state.toggle();
         assert!(!state.find_mut("public").map(|n| n.expanded).unwrap_or(true));
+    }
+
+    #[test]
+    fn lazy_branch_nodes_show_disclosure_marker() {
+        let mut state = TreeState::default();
+        state.set_roots(vec![branch("auth", "auth", false, Vec::new())]);
+        let collapsed = render_to_string(40, 4, |frame| {
+            render(frame, frame.area(), &state, &Theme::default(), false);
+        });
+        assert!(collapsed.contains("▸ auth"), "rendered:\n{collapsed}");
+        state.find_mut("auth").expect("node").expanded = true;
+        let expanded = render_to_string(40, 4, |frame| {
+            render(frame, frame.area(), &state, &Theme::default(), false);
+        });
+        assert!(expanded.contains("▾ auth"), "rendered:\n{expanded}");
     }
 
     #[test]

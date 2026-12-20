@@ -40,7 +40,7 @@ impl ToastState {
             }
             Some(_) => {
                 self.current = None;
-                false
+                true
             }
             None => false,
         }
@@ -64,7 +64,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &ToastState, theme: &The
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!(" {text} "),
-            Style::new().bg(theme.accent()).fg(theme.background()),
+            Style::new().bg(theme.accent()).fg(theme.on_accent()),
         ))),
         popup,
     );
@@ -83,8 +83,9 @@ mod tests {
         assert!(state.tick());
         assert!(state.tick());
         assert!(state.tick());
-        assert!(!state.tick());
+        assert!(state.tick());
         assert!(state.text().is_none());
+        assert!(!state.tick());
     }
 
     #[test]
