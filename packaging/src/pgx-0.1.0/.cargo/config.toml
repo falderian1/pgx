@@ -1,4 +1,0 @@
-# why: rustc 1.100.1 (Arch) LLVM segfaults emitting full DWARF for rustls;
-# line-tables-only keeps file/line backtraces without the crashing codegen path.
-[profile.dev]
-debug = "line-tables-only"

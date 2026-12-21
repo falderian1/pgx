@@ -1,3 +1,4 @@
+use crate::config::Config;
 use pgx_db::{
     catalog::CatalogNode,
     completion::{CatalogSnapshot, CompletionKind, keyword_items},
@@ -28,13 +29,14 @@ fn command_item(value: &str, label: &str, preview: &str) -> PickerItem {
         label: label.to_owned(),
         value: value.to_owned(),
         preview: preview.to_owned(),
+        hint: preview.split(" · ").next().unwrap_or("").to_owned(),
     }
 }
 use pgx_ui::results::GridState;
 use pgx_ui::tabs::TabsState;
 use pgx_ui::tree::{TreeNode, TreeState};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -70,6 +72,60 @@ pub struct RunRequest {
     pub start: usize,
 }
 
+/// Prompt state while filling `{name}` placeholders from a snippet.
+#[derive(Debug, Clone)]
+pub struct SnippetPrompt {
+    pub template: String,
+    pub names: Vec<String>,
+    pub values: Vec<(String, String)>,
+    pub index: usize,
+}
+
+impl SnippetPrompt {
+    pub fn current_name(&self) -> &str {
+        self.names.get(self.index).map_or("", String::as_str)
+    }
+}
+
+/// Saved EXPLAIN plan for history/compare.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedPlan {
+    pub sql: String,
+    pub at: u64,
+    pub text: String,
+}
+
+/// Snapshot of a result grid pinned for later viewing/compare.
+#[derive(Debug, Clone)]
+pub struct PinnedResult {
+    pub name: String,
+    pub sets: Vec<ResultSet>,
+    pub result_sql: Option<String>,
+}
+
+/// One staged inline edit (SQL statement generated from a grid cell edit).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataEdit {
+    pub sql: String,
+    pub row: usize,
+    pub col: usize,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    /// Full row snapshot for staged deletes so rollback can restore it.
+    pub removed_row: Option<Vec<Option<String>>>,
+}
+
+/// Active prompt for editing one cell value in the results grid.
+#[derive(Debug, Clone)]
+pub struct DataEditPrompt {
+    pub row: usize,
+    pub col: usize,
+    pub table: String,
+    pub column: String,
+    pub key_column: String,
+    pub key_value: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     Focus(Pane),
@@ -85,6 +141,7 @@ pub enum Action {
     ResizeEditor(f32),
     EditorKey(Key),
     EditorScroll(i16),
+    EditorScrollHorizontal(i16),
     EditorPointer { index: usize, extend: bool },
     EditorCommand(Command),
     SpacePrefix,
@@ -92,6 +149,8 @@ pub enum Action {
     RunConfirmed,
     HelpOpen,
     HelpClose,
+    HelpTab(pgx_ui::help::HelpTab),
+    HelpNextTab(bool),
     HelpScroll(isize),
     HelpGoto(bool),
     HelpSearchStart,
@@ -101,7 +160,14 @@ pub enum Action {
     HelpSearchCancel,
     CancelQuery,
     Reconnect,
+    ReconnectTick,
     DbEvent(DbEvent),
+    NotificationsFilterStart,
+    NotificationsFilterChar(char),
+    NotificationsFilterBackspace,
+    NotificationsFilterSubmit,
+    NotificationsFilterCancel,
+    NotificationsClear,
     GridMove { drow: i32, dcol: i32 },
     GridGoto(bool),
     GridColumn(bool),
@@ -115,10 +181,26 @@ pub enum Action {
     GridCancel,
     GridToggleExpanded,
     GridToggleFreeze,
+    GridToggleFilterOnly,
+    GridToggleRowNumbers,
+    GridAutoFitColumn(usize),
     GridPointer { row: usize, col: usize },
     GridResize { col: usize, delta: i16 },
+    PickerOpenColumns,
+    PickerOpenPlans,
+    PickerOpenPinned,
+    PickerOpenThemes,
+    PickerOpenStartup,
+    GridPinResult,
+    DataEditCell,
+    DataDeleteRow,
+    DataEditCommit,
+    DataEditRollback,
+    ComparePlans,
+    ShowLineage,
     GridCopyCell,
     GridCopyRow,
+    GridCopyFormat(pgx_db::export::Format),
     GridExport(pgx_db::export::Format),
     ResultMove(i32),
     PagerOpen,
@@ -146,6 +228,7 @@ pub enum Action {
     TreeGoto { end: bool },
     TreePrefix,
     TreePointer { index: usize },
+    TreeScrollHorizontal(i16),
     TreeToggle,
     TreeFilterStart,
     TreeFilterChar(char),
@@ -169,6 +252,10 @@ pub enum Action {
     SchemaMapZoom(i8),
     SchemaMapReset,
     SchemaMapFit,
+    SchemaMapCycleFocus,
+    SchemaMapToggleEdgeLabels,
+    SchemaMapToggleLayout,
+    SchemaMapOpenInTree,
     SchemaMapDrag { x: u16, y: u16 },
     SchemaMapDragEnd,
     SchemaContextOpen { x: u16, y: u16, table: usize },
@@ -182,6 +269,7 @@ pub enum Action {
     SchemaMapFilterCancel,
     SchemaMapQuery,
     TabCreate,
+    TabRenameStart,
     TabSwitch(usize),
     TabClose,
     PageSwitch(Page),
@@ -191,6 +279,7 @@ pub enum Action {
     HistoryOpen,
     HistoryCopy,
     HistoryToggleScope,
+    HistoryTogglePin,
     HistoryFilterStart,
     HistoryFilterChar(char),
     HistoryFilterBackspace,
@@ -223,6 +312,13 @@ pub enum Action {
     Quit,
 }
 
+/// One captured LISTEN/NOTIFY message for the MESSAGES inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyMessage {
+    pub channel: String,
+    pub payload: String,
+}
+
 #[derive(Debug)]
 pub struct AppState {
     pub focus: Pane,
@@ -230,6 +326,8 @@ pub struct AppState {
     pub command: String,
     pub layout: LayoutState,
     pub editor: EditorState,
+    /// Direct plain-text editing in the SQL editor instead of Helix modes.
+    pub casual_editing: bool,
     pub keymap: Keymap,
     pub key_prefix: Vec<Key>,
     pub await_char: Option<AwaitChar>,
@@ -238,6 +336,9 @@ pub struct AppState {
     pub connected: bool,
     pub connection_lost: bool,
     pub connection_label: String,
+    /// Host/user/port/db/sslmode fingerprint used as history connection tag.
+    pub connection_identity: String,
+    pub snippet_prompt: Option<SnippetPrompt>,
     pub running: bool,
     pub txn: String,
     pub status_message: String,
@@ -271,6 +372,9 @@ pub struct AppState {
     pub help_filter: String,
     pub help_searching: bool,
     pub pending_listen: Option<Vec<String>>,
+    pub notifications: Vec<NotifyMessage>,
+    pub notify_filter: String,
+    pub notifications_filtering: bool,
     pub toasts: pgx_ui::toast::ToastState,
     pub pending_connect: Option<String>,
     pub pending_cancel: bool,
@@ -280,6 +384,22 @@ pub struct AppState {
     pub tree_prefix: bool,
     pub editor_searching: bool,
     pub editor_search: String,
+    pub editor_search_regex: bool,
+    pub editor_search_replacing: bool,
+    pub editor_search_replacement: String,
+    pub help_tab: pgx_ui::help::HelpTab,
+    pub last_connection: Option<String>,
+    pub column_widths: BTreeMap<String, Vec<usize>>,
+    pub custom_theme: Option<pgx_ui::theme::Theme>,
+    pub theme_preview_original: Option<String>,
+    pub saved_plans: Vec<SavedPlan>,
+    pub pinned_results: Vec<PinnedResult>,
+    pub data_edits: Vec<DataEdit>,
+    pub data_edit_prompt: Option<DataEditPrompt>,
+    pub data_edit_commit_running: bool,
+    pub reconnect_remaining: u8,
+    pub last_connected_at: Option<u64>,
+    pub pending_reconnect: bool,
     pub tree_nodes: HashMap<String, CatalogNode>,
     /// Nodes whose children were fetched or bulk-loaded completely.
     pub tree_loaded: HashSet<String>,
@@ -289,6 +409,7 @@ pub struct AppState {
     pub schema_graph: pgx_db::schema_graph::SchemaGraph,
     pub schema_map: pgx_ui::schema_map::SchemaMapState,
     pub pending_graph_refresh: bool,
+    pub pending_catalog_refresh: bool,
     pub schema_drag: Option<(u16, u16)>,
     pub schema_menu_target: Option<usize>,
     pub completion: CompletionState,
@@ -297,12 +418,15 @@ pub struct AppState {
     pub history_path: Option<PathBuf>,
     pub picker: PickerState,
     pub picker_mode: PickerMode,
+    /// Most recently accepted command-palette values (top of next palette).
+    pub command_recents: Vec<String>,
     pub tabs: TabsState,
     pub theme: pgx_ui::theme::Theme,
     pub theme_name: String,
     pub context: pgx_ui::context_menu::ContextMenu,
     pub last_click: Option<(std::time::Instant, u16, u16)>,
     pub snippets: Snippets,
+    pub snippets_path: Option<PathBuf>,
     pub pager: pgx_ui::pager::PagerState,
     pub page: Page,
     pub panel_tab: PanelTab,
@@ -316,6 +440,8 @@ pub struct AppState {
     pub settings_selected: usize,
     pub connections: Connections,
     pub connections_path: Option<PathBuf>,
+    /// Where Settings changes are persisted; `None` disables config writes.
+    pub config_path: Option<PathBuf>,
     pub conn_selected: usize,
     pub conn_form: Option<ConnectionForm>,
     pub conn_confirm_delete: bool,
@@ -336,6 +462,11 @@ pub enum PickerMode {
     History,
     Snippets,
     Commands,
+    Connections,
+    Columns,
+    Plans,
+    PinnedResults,
+    Themes,
 }
 
 impl Default for AppState {
@@ -346,6 +477,7 @@ impl Default for AppState {
             command: String::new(),
             layout: LayoutState::default(),
             editor: EditorState::new("-- pgx\nselect 1;\n"),
+            casual_editing: false,
             keymap: Keymap::normal(),
             key_prefix: Vec::new(),
             await_char: None,
@@ -354,6 +486,8 @@ impl Default for AppState {
             connected: false,
             connection_lost: false,
             connection_label: "not connected".into(),
+            connection_identity: "not connected".into(),
+            snippet_prompt: None,
             running: false,
             txn: "idle".into(),
             status_message: "ready".into(),
@@ -380,6 +514,9 @@ impl Default for AppState {
             help_filter: String::new(),
             help_searching: false,
             pending_listen: None,
+            notifications: Vec::new(),
+            notify_filter: String::new(),
+            notifications_filtering: false,
             toasts: pgx_ui::toast::ToastState::default(),
             pending_connect: None,
             pending_cancel: false,
@@ -389,6 +526,22 @@ impl Default for AppState {
             tree_prefix: false,
             editor_searching: false,
             editor_search: String::new(),
+            editor_search_regex: false,
+            editor_search_replacing: false,
+            editor_search_replacement: String::new(),
+            help_tab: pgx_ui::help::HelpTab::Keys,
+            last_connection: None,
+            column_widths: BTreeMap::new(),
+            custom_theme: None,
+            theme_preview_original: None,
+            saved_plans: Vec::new(),
+            pinned_results: Vec::new(),
+            data_edits: Vec::new(),
+            data_edit_prompt: None,
+            data_edit_commit_running: false,
+            reconnect_remaining: 0,
+            last_connected_at: None,
+            pending_reconnect: false,
             tree_nodes: HashMap::new(),
             tree_loaded: HashSet::new(),
             pending_tree_refresh: false,
@@ -397,6 +550,7 @@ impl Default for AppState {
             schema_graph: pgx_db::schema_graph::SchemaGraph::default(),
             schema_map: pgx_ui::schema_map::SchemaMapState::default(),
             pending_graph_refresh: false,
+            pending_catalog_refresh: false,
             schema_drag: None,
             schema_menu_target: None,
             completion: CompletionState::default(),
@@ -405,12 +559,14 @@ impl Default for AppState {
             history_path: History::default_path(),
             picker: PickerState::default(),
             picker_mode: PickerMode::None,
+            command_recents: Vec::new(),
             tabs: {
                 let mut tabs = TabsState::default();
                 tabs.create();
                 tabs
             },
             snippets: Snippets::default(),
+            snippets_path: None,
             theme: pgx_ui::theme::Theme::default(),
             theme_name: "vscode".into(),
             context: pgx_ui::context_menu::ContextMenu::default(),
@@ -427,6 +583,7 @@ impl Default for AppState {
             settings_selected: 0,
             connections: Connections::default(),
             connections_path: Connections::default_path(),
+            config_path: None,
             conn_selected: 0,
             conn_form: None,
             conn_confirm_delete: false,
@@ -442,7 +599,10 @@ impl Default for AppState {
 impl AppState {
     /// Pure reducer: every input becomes an Action, UI state is mutated here only.
     pub fn reduce(&mut self, action: Action) {
-        let follow_cursor = !matches!(action, Action::EditorScroll(_));
+        let follow_cursor = !matches!(
+            action,
+            Action::EditorScroll(_) | Action::EditorScrollHorizontal(_)
+        );
         if !matches!(action, Action::Quit | Action::Tick | Action::Redraw) {
             self.quit_pending = false;
         }
@@ -489,6 +649,13 @@ impl AppState {
                 }
             }
             Action::SetMode(mode) => {
+                if mode != Mode::Command
+                    && (self.snippet_prompt.is_some() || self.data_edit_prompt.is_some())
+                {
+                    self.snippet_prompt = None;
+                    self.data_edit_prompt = None;
+                    self.command.clear();
+                }
                 self.mode = mode;
                 self.dirty = true;
             }
@@ -512,10 +679,16 @@ impl AppState {
             }
             Action::CommandSubmit => {
                 if self.mode == Mode::Command {
-                    let command = self.command.trim().to_owned();
-                    self.command.clear();
-                    self.mode = Mode::Normal;
-                    self.submit_command(&command);
+                    if self.snippet_prompt.is_some() {
+                        self.submit_snippet_prompt();
+                    } else if self.data_edit_prompt.is_some() {
+                        self.submit_data_edit_prompt();
+                    } else {
+                        let command = self.command.trim().to_owned();
+                        self.command.clear();
+                        self.mode = Mode::Normal;
+                        self.submit_command(&command);
+                    }
                     self.dirty = true;
                 }
             }
@@ -527,15 +700,79 @@ impl AppState {
                 self.layout.editor_width = width.clamp(0.25, 0.75);
                 self.dirty = true;
             }
+            Action::NotificationsFilterStart => {
+                self.notifications_filtering = true;
+                self.dirty = true;
+            }
+            Action::NotificationsFilterChar(ch) => {
+                if self.notifications_filtering {
+                    self.notify_filter.push(ch);
+                    self.dirty = true;
+                }
+            }
+            Action::NotificationsFilterBackspace => {
+                if self.notifications_filtering {
+                    self.notify_filter.pop();
+                    self.dirty = true;
+                }
+            }
+            Action::NotificationsFilterSubmit => {
+                self.notifications_filtering = false;
+                self.dirty = true;
+            }
+            Action::NotificationsFilterCancel => {
+                self.notifications_filtering = false;
+                self.notify_filter.clear();
+                self.dirty = true;
+            }
+            Action::NotificationsClear => {
+                self.notifications.clear();
+                self.notify_filter.clear();
+                self.notifications_filtering = false;
+                self.status_message = "notifications cleared".into();
+                self.dirty = true;
+            }
             Action::GridMove { drow, dcol } => {
-                self.grid.row = (self.grid.row as i32 + drow).max(0) as usize;
+                if drow != 0 && self.grid.filter_only && !self.grid.query.trim().is_empty() {
+                    if let Some(set) = self.first_set() {
+                        let indices = pgx_ui::results::visible_row_indices(set, &self.grid);
+                        if !indices.is_empty() {
+                            let position = indices
+                                .iter()
+                                .position(|row| *row == self.grid.row)
+                                .unwrap_or_else(|| {
+                                    indices
+                                        .iter()
+                                        .position(|row| *row > self.grid.row)
+                                        .unwrap_or(indices.len().saturating_sub(1))
+                                });
+                            let next = if drow > 0 {
+                                (position + 1).min(indices.len() - 1)
+                            } else {
+                                position.saturating_sub(1)
+                            };
+                            self.grid.row = indices[next];
+                        }
+                    }
+                } else {
+                    self.grid.row = (self.grid.row as i32 + drow).max(0) as usize;
+                }
                 self.grid.col = (self.grid.col as i32 + dcol).max(0) as usize;
                 self.clamp_grid();
                 self.dirty = true;
             }
             Action::GridGoto(end) => {
-                let rows = self.first_set().map_or(0, |set| set.rows.len());
-                self.grid.row = if end { rows.saturating_sub(1) } else { 0 };
+                if self.grid.filter_only && !self.grid.query.trim().is_empty() {
+                    if let Some(set) = self.first_set() {
+                        let indices = pgx_ui::results::visible_row_indices(set, &self.grid);
+                        if let Some(row) = if end { indices.last() } else { indices.first() } {
+                            self.grid.row = *row;
+                        }
+                    }
+                } else {
+                    let rows = self.first_set().map_or(0, |set| set.rows.len());
+                    self.grid.row = if end { rows.saturating_sub(1) } else { 0 };
+                }
                 self.clamp_grid();
                 self.dirty = true;
             }
@@ -651,6 +888,41 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            Action::GridToggleFilterOnly => {
+                self.grid.filter_only = !self.grid.filter_only;
+                self.status_message = if self.grid.filter_only {
+                    if self.grid.query.trim().is_empty() {
+                        "row filter: on — use / to match rows".into()
+                    } else {
+                        "row filter: on".into()
+                    }
+                } else {
+                    "row filter: off".into()
+                };
+                self.clamp_grid();
+                self.dirty = true;
+            }
+            Action::GridToggleRowNumbers => {
+                self.grid.show_rownums = !self.grid.show_rownums;
+                self.status_message = format!(
+                    "row numbers: {}",
+                    if self.grid.show_rownums { "on" } else { "off" }
+                );
+                self.persist_settings();
+                self.dirty = true;
+            }
+            Action::GridAutoFitColumn(col) => {
+                if let Some(set) = self.first_set().filter(|set| col < set.columns.len()) {
+                    let width = pgx_ui::results::fitted_column_width(set, col);
+                    self.grid.ensure_widths(set.columns.len());
+                    if let Some(slot) = self.grid.widths.get_mut(col) {
+                        *slot = width;
+                    }
+                    self.remember_grid_widths();
+                    self.status_message = format!("column {} width {}", col + 1, width);
+                    self.dirty = true;
+                }
+            }
             Action::GridPointer { row, col } => {
                 self.grid.row = row;
                 self.grid.col = col;
@@ -660,39 +932,70 @@ impl AppState {
             Action::GridResize { col, delta } => {
                 if let Some(width) = self.grid.widths.get_mut(col) {
                     *width = (*width as i32 + delta as i32).clamp(6, 80) as usize;
+                    self.remember_grid_widths();
                     self.dirty = true;
                 }
             }
+            Action::PickerOpenColumns => self.open_column_picker(),
+            Action::PickerOpenPlans => self.open_plans_picker(),
+            Action::PickerOpenPinned => self.open_pinned_picker(),
+            Action::PickerOpenThemes => self.open_themes_picker(),
+            Action::PickerOpenStartup => self.open_startup_picker(),
+            Action::GridPinResult => self.pin_current_result(),
+            Action::DataEditCell => self.begin_data_edit(),
+            Action::DataDeleteRow => self.delete_selected_row(),
+            Action::DataEditCommit => self.commit_data_edits(),
+            Action::DataEditRollback => self.rollback_data_edits(),
+            Action::ComparePlans => self.compare_plans(),
+            Action::ShowLineage => self.show_lineage(),
             Action::GridCopyCell => {
-                if let Some(set) = self.first_set()
-                    && let Some(row) = set.rows.get(self.grid.row)
-                    && let Some(cell) = row.get(self.grid.col)
-                {
-                    match cell {
-                        Some(value) => {
-                            self.pending_clipboard = Some(value.clone());
-                            self.status_message = "cell copied".into();
-                        }
-                        None => {
-                            self.pending_clipboard = Some(self.grid.null_text.clone());
-                            self.status_message = "NULL cell".into();
-                        }
-                    }
+                let copied = self.first_set().and_then(|set| {
+                    let row = set.rows.get(self.grid.row)?;
+                    let cell = row.get(self.grid.col)?;
+                    Some(match cell {
+                        Some(value) => (value.clone(), "cell copied"),
+                        None => (self.grid.null_text.clone(), "NULL cell"),
+                    })
+                });
+                if let Some((text, message)) = copied {
+                    self.copy_out(text, message);
                     self.dirty = true;
                 }
             }
             Action::GridCopyRow => {
-                if let Some(set) = self.first_set().filter(|set| !set.rows.is_empty()) {
-                    let row = &set.rows[self.grid.row.min(set.rows.len() - 1)];
-                    let joined = row
-                        .iter()
-                        .map(|value| value.clone().unwrap_or_else(|| "null".into()))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    self.pending_clipboard = Some(joined);
-                    self.status_message = "row copied".into();
+                let copied = self
+                    .first_set()
+                    .filter(|set| !set.rows.is_empty())
+                    .map(|set| {
+                        let row = &set.rows[self.grid.row.min(set.rows.len() - 1)];
+                        row.iter()
+                            .map(|value| value.clone().unwrap_or_else(|| "null".into()))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    });
+                if let Some(joined) = copied {
+                    self.copy_out(joined, "row copied");
                 } else {
                     self.status_message = "no row to copy".into();
+                }
+                self.dirty = true;
+            }
+            Action::GridCopyFormat(format) => {
+                let text = self.first_set().map(|set| {
+                    if format == pgx_db::export::Format::Sql {
+                        let table = self.clipboard_table_name();
+                        let mut out = Vec::new();
+                        let _ = pgx_db::export::write_inserts_as(&mut out, &table, set);
+                        String::from_utf8_lossy(&out).into_owned()
+                    } else {
+                        pgx_db::export::format_set(set, format)
+                    }
+                });
+                if let Some(text) = text {
+                    let message = format!("copied as {}", format.label());
+                    self.copy_out(text, &message);
+                } else {
+                    self.status_message = "nothing to copy".into();
                 }
                 self.dirty = true;
             }
@@ -725,9 +1028,10 @@ impl AppState {
                 self.dirty = true;
             }
             Action::SetTheme(name) => {
-                self.theme = pgx_ui::theme::Theme::builtin(&name);
+                self.theme = self.theme_by_name(&name);
                 self.theme_name = name.clone();
                 self.status_message = format!("theme: {name}");
+                self.persist_settings();
                 self.dirty = true;
             }
             Action::ContextOpen { x, y } => {
@@ -747,6 +1051,22 @@ impl AppState {
                         pgx_ui::context_menu::Item {
                             id: "inspect",
                             label: "inspect cell",
+                        },
+                        pgx_ui::context_menu::Item {
+                            id: "copy_tsv",
+                            label: "copy as TSV",
+                        },
+                        pgx_ui::context_menu::Item {
+                            id: "copy_json",
+                            label: "copy as JSON",
+                        },
+                        pgx_ui::context_menu::Item {
+                            id: "copy_md",
+                            label: "copy as Markdown",
+                        },
+                        pgx_ui::context_menu::Item {
+                            id: "copy_sql",
+                            label: "copy as SQL INSERT",
                         },
                         pgx_ui::context_menu::Item {
                             id: "export",
@@ -774,26 +1094,59 @@ impl AppState {
                     Some("copy_cell") => self.reduce(Action::GridCopyCell),
                     Some("copy_row") => self.reduce(Action::GridCopyRow),
                     Some("inspect") => self.reduce(Action::GridInspect(true)),
+                    Some("copy_tsv") => {
+                        self.reduce(Action::GridCopyFormat(pgx_db::export::Format::Tsv))
+                    }
+                    Some("copy_json") => {
+                        self.reduce(Action::GridCopyFormat(pgx_db::export::Format::Json))
+                    }
+                    Some("copy_md") => {
+                        self.reduce(Action::GridCopyFormat(pgx_db::export::Format::Markdown))
+                    }
+                    Some("copy_sql") => {
+                        self.reduce(Action::GridCopyFormat(pgx_db::export::Format::Sql))
+                    }
                     Some("export") => self.reduce(Action::GridExport(pgx_db::export::Format::Csv)),
                     Some("schema_query") => self.reduce(Action::SchemaMapQuery),
                     Some("schema_copy_table") => {
-                        if let Some(table) = target.and_then(|i| self.schema_graph.tables.get(i)) {
-                            let name = format!("{}.{}", table.schema, table.name);
-                            self.pending_clipboard = Some(name);
-                            self.status_message = "copied table name".into();
+                        let copied = target
+                            .and_then(|i| self.schema_graph.tables.get(i))
+                            .map(|table| format!("{}.{}", table.schema, table.name));
+                        if let Some(name) = copied {
+                            self.copy_out(name, "copied table name");
                         }
                     }
                     Some("schema_copy_select") => {
-                        if let Some(table) = target.and_then(|i| self.schema_graph.tables.get(i)) {
-                            let sql = format!(
-                                "SELECT * FROM {}.{} LIMIT 100;",
-                                quote_identifier(&table.schema),
-                                quote_identifier(&table.name)
-                            );
-                            self.pending_clipboard = Some(sql);
-                            self.status_message = "copied SELECT".into();
+                        let copied =
+                            target
+                                .and_then(|i| self.schema_graph.tables.get(i))
+                                .map(|table| {
+                                    format!(
+                                        "SELECT * FROM {}.{} LIMIT 100;",
+                                        quote_identifier(&table.schema),
+                                        quote_identifier(&table.name)
+                                    )
+                                });
+                        if let Some(sql) = copied {
+                            self.copy_out(sql, "copied SELECT");
                         }
                     }
+                    Some("schema_copy_quoted") => {
+                        let copied =
+                            target
+                                .and_then(|i| self.schema_graph.tables.get(i))
+                                .map(|table| {
+                                    format!(
+                                        "{}.{}",
+                                        quote_identifier(&table.schema),
+                                        quote_identifier(&table.name)
+                                    )
+                                });
+                        if let Some(name) = copied {
+                            self.copy_out(name, "copied quoted identifier");
+                        }
+                    }
+                    Some("schema_open_tree") => self.reduce(Action::SchemaMapOpenInTree),
                     Some("schema_filter") => self.reduce(Action::SchemaMapFilterStart),
                     _ => {}
                 }
@@ -956,6 +1309,13 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            Action::TreeScrollHorizontal(delta) => {
+                let view_w = self.layout_rects().map_or(20, |rects| {
+                    usize::from(rects.tree.width.saturating_sub(2)).max(1)
+                });
+                self.tree.scroll_horizontal(delta, view_w);
+                self.dirty = true;
+            }
             Action::TreeToggle => {
                 let id = self.tree.selected.clone();
                 let loaded = self.tree_loaded.contains(&id);
@@ -1065,7 +1425,7 @@ impl AppState {
             Action::PickerOpenHistory => {
                 let items: Vec<PickerItem> = self
                     .history
-                    .for_connection(&self.connection_label)
+                    .for_connection(&self.connection_identity)
                     .into_iter()
                     .map(|entry| PickerItem {
                         label: entry.sql.chars().take(60).collect(),
@@ -1075,6 +1435,7 @@ impl AppState {
                             entry.duration_ms,
                             if entry.success { "ok" } else { "failed" }
                         ),
+                        hint: "Enter".into(),
                     })
                     .collect();
                 self.picker.set_items(items, "history");
@@ -1099,10 +1460,11 @@ impl AppState {
                             .get(name)
                             .map(|snippet| snippet.body.clone())
                             .unwrap_or_default(),
+                        hint: "Enter".into(),
                     })
                     .collect();
                 if items.is_empty() {
-                    self.status_message = "no snippets — add them to snippets.toml".into();
+                    self.status_message = "no snippets — :snippet add <name> <sql>".into();
                     self.dirty = true;
                     return;
                 }
@@ -1112,7 +1474,7 @@ impl AppState {
                 self.dirty = true;
             }
             Action::PickerOpenCommands => {
-                let items = vec![
+                let mut items = vec![
                     command_item("run_selection", "run selection", "Space r · run selection"),
                     command_item("run_buffer", "run buffer", "Space R · run whole buffer"),
                     command_item("cancel", "cancel query", "Ctrl-c · cancel running query"),
@@ -1124,6 +1486,21 @@ impl AppState {
                         "Alt-5 · open schema graph tab",
                     ),
                     command_item("schema_tree", "schema tree", "Space t · focus schema tree"),
+                    command_item(
+                        "schema_edge_labels",
+                        "schema: toggle edge labels",
+                        "e · show FK labels on graph edges",
+                    ),
+                    command_item(
+                        "schema_layout",
+                        "schema: toggle layout",
+                        "v · layered <-> grid graph layout",
+                    ),
+                    command_item(
+                        "schema_focus",
+                        "schema: cycle focus mode",
+                        "c · all / connected / schema",
+                    ),
                     command_item("history", "history page", "Alt-2 · open history page"),
                     command_item(
                         "connections",
@@ -1132,6 +1509,40 @@ impl AppState {
                     ),
                     command_item("settings", "settings", "Alt-4 · open settings page"),
                     command_item("snippets", "snippets picker", "Space s · insert snippet"),
+                    command_item("format_sql", "format SQL", ":format · format active buffer"),
+                    command_item(
+                        "columns",
+                        "column visibility",
+                        "c · toggle columns in results",
+                    ),
+                    command_item("pin_result", "pin result", "p · save result snapshot"),
+                    command_item(
+                        "pinned_results",
+                        "pinned results",
+                        ":pinned · browse pinned results",
+                    ),
+                    command_item("themes", "theme gallery", ":themes · live preview"),
+                    command_item("plans", "query plans", ":plans · saved EXPLAIN plans"),
+                    command_item(
+                        "compare_plans",
+                        "compare plans",
+                        ":compare-plans · diff last two plans",
+                    ),
+                    command_item(
+                        "lineage",
+                        "show lineage",
+                        ":lineage · tables/columns touched",
+                    ),
+                    command_item(
+                        "commit_edits",
+                        "commit staged edits",
+                        ":commit-edits · apply inline edits",
+                    ),
+                    command_item(
+                        "rollback_edits",
+                        "rollback staged edits",
+                        ":rollback-edits · discard edits",
+                    ),
                     command_item(
                         "history_picker",
                         "history picker",
@@ -1154,13 +1565,160 @@ impl AppState {
                         "toggle zebra stripes",
                         "Alternate row background in results",
                     ),
+                    command_item(
+                        "row_numbers",
+                        "toggle row numbers",
+                        "r · sticky row-number gutter",
+                    ),
+                    command_item(
+                        "filter_only",
+                        "toggle row filter",
+                        "F · show only rows matching / query",
+                    ),
+                    command_item("copy_tsv", "copy as TSV", "Clipboard TSV"),
+                    command_item("copy_json", "copy as JSON", "Clipboard JSON array"),
+                    command_item("copy_md", "copy as Markdown", "Clipboard Markdown table"),
+                    command_item(
+                        "copy_sql",
+                        "copy as SQL INSERT",
+                        "Clipboard INSERT statements",
+                    ),
                     command_item("export_csv", "export CSV", "Space e · export results"),
+                    command_item("export_tsv", "export TSV", "Write export.tsv"),
+                    command_item("export_json", "export JSON", "Write export.json"),
+                    command_item("export_md", "export Markdown", "Write export.md"),
+                    command_item("export_sql", "export SQL", "Write export.sql"),
                     command_item("pager", "pager", "Space p · open results pager"),
+                    command_item(
+                        "messages_panel",
+                        "messages / notifications inbox",
+                        "Switch results panel to MESSAGES",
+                    ),
+                    command_item(
+                        "notifications_clear",
+                        "clear notifications",
+                        "Clear NOTIFY inbox",
+                    ),
                     command_item("refresh", "refresh schema", "r · reload schema tree/graph"),
                     command_item("help", "help", "? · searchable help"),
                     command_item("quit", "quit", "q · quit pgx"),
                 ];
-                self.picker.set_items(items, "commands");
+                // Dynamic: theme entries.
+                for name in [
+                    "vscode",
+                    "petrol",
+                    "terminal",
+                    "nord",
+                    "tokyo",
+                    "catppuccin",
+                ] {
+                    items.push(PickerItem {
+                        label: format!("theme: {name}"),
+                        value: format!("theme:{name}"),
+                        preview: format!("Switch theme to {name}"),
+                        hint: String::new(),
+                    });
+                }
+                // Dynamic: settings rows.
+                for (index, name) in pgx_ui::pages::setting_names().into_iter().enumerate() {
+                    items.push(PickerItem {
+                        label: format!("settings: {name}"),
+                        value: format!("setting:{index}"),
+                        preview: "Jump to this row in Settings".into(),
+                        hint: String::new(),
+                    });
+                }
+                // Dynamic: saved connections.
+                for entry in self.connections.entries() {
+                    items.push(PickerItem {
+                        label: format!("connect: {}", entry.name),
+                        value: format!("conn:{}", entry.name),
+                        preview: format!(
+                            "{}@{}:{}/{}",
+                            entry.user, entry.host, entry.port, entry.dbname
+                        ),
+                        hint: String::new(),
+                    });
+                }
+                // Dynamic: editor tabs.
+                for (index, tab) in self.tabs.tabs.iter().enumerate() {
+                    items.push(PickerItem {
+                        label: format!("tab: {} {}", index + 1, tab.name),
+                        value: format!("tab:{index}"),
+                        preview: "Switch to editor tab".into(),
+                        hint: String::new(),
+                    });
+                }
+                // Dynamic: current-scope history entries (recent 30).
+                for entry in self.history_filtered().into_iter().take(30) {
+                    let label: String = entry.sql.chars().take(50).collect();
+                    items.push(PickerItem {
+                        label: format!("query: {label}"),
+                        value: format!("insert:{}", entry.sql),
+                        preview: format!(
+                            "history · {}{}· {} ms",
+                            entry.connection,
+                            if entry.pinned { " · pinned " } else { " · " },
+                            entry.duration_ms
+                        ),
+                        hint: String::new(),
+                    });
+                }
+                // Recents first, then context-relevant groups, then the rest.
+                let mut ordered: Vec<PickerItem> = Vec::new();
+                let mut used: Vec<String> = Vec::new();
+                for recent in &self.command_recents {
+                    if let Some(item) = items.iter().find(|item| &item.value == recent)
+                        && !used.contains(&item.value)
+                    {
+                        ordered.push(item.clone());
+                        used.push(item.value.clone());
+                    }
+                }
+                let context_prefix = match self.page {
+                    Page::Settings => Some("setting:"),
+                    Page::Connections => Some("conn:"),
+                    Page::History => Some("insert:"),
+                    Page::Schema => Some("schema_"),
+                    Page::Sql => None,
+                };
+                if let Some(prefix) = context_prefix {
+                    for item in &items {
+                        if item.value.starts_with(prefix) && !used.contains(&item.value) {
+                            ordered.push(item.clone());
+                            used.push(item.value.clone());
+                        }
+                    }
+                }
+                if self.page == Page::Sql {
+                    let preferred: &[&str] = match self.focus {
+                        Pane::Results => &[
+                            "copy_",
+                            "export_",
+                            "columns",
+                            "pin_result",
+                            "compare_plans",
+                            "lineage",
+                            "Pager",
+                        ],
+                        Pane::Editor => &["run_", "format_sql", "help", "snippets"],
+                        Pane::Tree => &["schema_", "refresh", "lineage"],
+                    };
+                    for prefix in preferred {
+                        for item in &items {
+                            if item.value.starts_with(prefix) && !used.contains(&item.value) {
+                                ordered.push(item.clone());
+                                used.push(item.value.clone());
+                            }
+                        }
+                    }
+                }
+                for item in items {
+                    if !used.contains(&item.value) {
+                        ordered.push(item);
+                    }
+                }
+                self.picker.set_items(ordered, "commands");
                 self.picker.open = true;
                 self.picker_mode = PickerMode::Commands;
                 self.dirty = true;
@@ -1180,6 +1738,13 @@ impl AppState {
             Action::PickerMove(down) => {
                 if self.picker.open {
                     self.picker.move_selection(down);
+                    if self.picker_mode == PickerMode::Themes
+                        && let Some(name) =
+                            self.picker.selected_item().map(|item| item.value.clone())
+                    {
+                        self.theme = self.theme_by_name(&name);
+                        self.theme_name = name;
+                    }
                     self.dirty = true;
                 }
             }
@@ -1199,12 +1764,26 @@ impl AppState {
                             && let Some(snippet) = self.snippets.get(&name)
                         {
                             let body = snippet.body.clone();
-                            self.insert_text(&body);
+                            let names = snippet_placeholders(&body);
+                            if names.is_empty() {
+                                self.insert_text(&body);
+                            } else {
+                                self.command.clear();
+                                self.mode = Mode::Command;
+                                self.status_message = format!("fill {{{}}}", names[0]);
+                                self.snippet_prompt = Some(SnippetPrompt {
+                                    template: body,
+                                    names,
+                                    values: Vec::new(),
+                                    index: 0,
+                                });
+                            }
                         }
                     }
                     PickerMode::Commands => {
                         if let Some(item) = picked {
-                            match item.value.as_str() {
+                            let value = item.value.clone();
+                            match value.as_str() {
                                 "run_selection" => self.reduce(Action::Run(false)),
                                 "run_buffer" => self.reduce(Action::Run(true)),
                                 "cancel" => self.reduce(Action::CancelQuery),
@@ -1215,11 +1794,39 @@ impl AppState {
                                     self.reduce(Action::PageSwitch(Page::Sql));
                                     self.reduce(Action::Focus(Pane::Tree));
                                 }
+                                "schema_edge_labels" => {
+                                    if self.page != Page::Schema {
+                                        self.reduce(Action::SchemaMapOpen);
+                                    }
+                                    self.reduce(Action::SchemaMapToggleEdgeLabels);
+                                }
+                                "schema_layout" => {
+                                    if self.page != Page::Schema {
+                                        self.reduce(Action::SchemaMapOpen);
+                                    }
+                                    self.reduce(Action::SchemaMapToggleLayout);
+                                }
+                                "schema_focus" => {
+                                    if self.page != Page::Schema {
+                                        self.reduce(Action::SchemaMapOpen);
+                                    }
+                                    self.reduce(Action::SchemaMapCycleFocus);
+                                }
                                 "history" => self.reduce(Action::PageSwitch(Page::History)),
                                 "connections" => self.reduce(Action::PageSwitch(Page::Connections)),
                                 "settings" => self.reduce(Action::PageSwitch(Page::Settings)),
                                 "snippets" => self.reduce(Action::PickerOpenSnippets),
                                 "history_picker" => self.reduce(Action::PickerOpenHistory),
+                                "format_sql" => self.format_sql_buffer(),
+                                "columns" => self.reduce(Action::PickerOpenColumns),
+                                "pin_result" => self.reduce(Action::GridPinResult),
+                                "pinned_results" => self.reduce(Action::PickerOpenPinned),
+                                "themes" => self.reduce(Action::PickerOpenThemes),
+                                "plans" => self.reduce(Action::PickerOpenPlans),
+                                "compare_plans" => self.reduce(Action::ComparePlans),
+                                "lineage" => self.reduce(Action::ShowLineage),
+                                "commit_edits" => self.reduce(Action::DataEditCommit),
+                                "rollback_edits" => self.reduce(Action::DataEditRollback),
                                 "theme_next" => {
                                     self.settings_selected = 0;
                                     self.toggle_settings_row();
@@ -1233,17 +1840,148 @@ impl AppState {
                                         "zebra stripes: {}",
                                         if self.grid.zebra { "on" } else { "off" }
                                     );
+                                    self.persist_settings();
+                                }
+                                "row_numbers" => self.reduce(Action::GridToggleRowNumbers),
+                                "filter_only" => self.reduce(Action::GridToggleFilterOnly),
+                                "copy_tsv" => {
+                                    self.reduce(Action::GridCopyFormat(pgx_db::export::Format::Tsv))
+                                }
+                                "copy_json" => self
+                                    .reduce(Action::GridCopyFormat(pgx_db::export::Format::Json)),
+                                "copy_md" => self.reduce(Action::GridCopyFormat(
+                                    pgx_db::export::Format::Markdown,
+                                )),
+                                "copy_sql" => {
+                                    self.reduce(Action::GridCopyFormat(pgx_db::export::Format::Sql))
                                 }
                                 "export_csv" => {
                                     self.reduce(Action::GridExport(pgx_db::export::Format::Csv))
                                 }
+                                "export_tsv" => {
+                                    self.reduce(Action::GridExport(pgx_db::export::Format::Tsv))
+                                }
+                                "export_json" => {
+                                    self.reduce(Action::GridExport(pgx_db::export::Format::Json))
+                                }
+                                "export_md" => self
+                                    .reduce(Action::GridExport(pgx_db::export::Format::Markdown)),
+                                "export_sql" => {
+                                    self.reduce(Action::GridExport(pgx_db::export::Format::Sql))
+                                }
                                 "pager" => self.reduce(Action::PagerOpen),
+                                "messages_panel" => {
+                                    self.reduce(Action::PanelSwitch(PanelTab::Output));
+                                    self.reduce(Action::Focus(Pane::Results));
+                                }
+                                "notifications_clear" => self.reduce(Action::NotificationsClear),
                                 "refresh" => self.reduce(Action::TreeRefresh),
                                 "help" => self.reduce(Action::HelpOpen),
                                 "quit" => self.reduce(Action::Quit),
+                                _ if let Some(name) = value.strip_prefix("theme:") => {
+                                    self.reduce(Action::SetTheme(name.to_owned()));
+                                }
+                                _ if let Some(index) = value.strip_prefix("tab:") => {
+                                    if let Ok(index) = index.parse::<usize>() {
+                                        self.reduce(Action::TabSwitch(index));
+                                    }
+                                }
+                                _ if let Some(index) = value.strip_prefix("setting:") => {
+                                    if let Ok(index) = index.parse::<usize>() {
+                                        self.reduce(Action::PageSwitch(Page::Settings));
+                                        self.reduce(Action::SettingsSelect(index));
+                                    }
+                                }
+                                _ if let Some(name) = value.strip_prefix("conn:") => {
+                                    if let Some(entry) = self.connections.get(name).cloned() {
+                                        self.last_connection = Some(entry.name.clone());
+                                        self.pending_connect_saved = Some(entry.clone());
+                                        self.status_message = format!("connecting {}", entry.name);
+                                        self.persist_settings();
+                                    } else {
+                                        self.status_message = format!("no connection: {name}");
+                                    }
+                                }
+                                _ if let Some(sql) = value.strip_prefix("insert:") => {
+                                    self.insert_text(sql);
+                                    self.page = Page::Sql;
+                                    self.focus = Pane::Editor;
+                                    self.status_message = "inserted from history".into();
+                                }
                                 _ => {}
                             }
+                            if value.len() <= 120 && !value.starts_with("insert:") {
+                                self.command_recents.retain(|recent| recent != &value);
+                                self.command_recents.insert(0, value);
+                                self.command_recents.truncate(8);
+                            }
                         }
+                    }
+                    PickerMode::Connections => {
+                        if let Some(item) = picked
+                            && let Some(entry) = self.connections.get(&item.value).cloned()
+                        {
+                            self.last_connection = Some(entry.name.clone());
+                            self.pending_connect_saved = Some(entry.clone());
+                            self.status_message = format!("connecting {}", entry.name);
+                            self.persist_settings();
+                        }
+                    }
+                    PickerMode::Columns => {
+                        if let Some(item) = picked
+                            && let Ok(index) = item.value.parse::<usize>()
+                        {
+                            let columns = self.first_set().map_or(0, |set| set.columns.len());
+                            self.grid.toggle_column_hidden(index, columns);
+                            self.clamp_grid();
+                        }
+                        self.open_column_picker();
+                    }
+                    PickerMode::Plans => {
+                        if let Some(item) = picked
+                            && let Ok(index) = item.value.parse::<usize>()
+                            && let Some(plan) = self.saved_plans.get(index).cloned()
+                        {
+                            self.open_plan(&plan);
+                        }
+                    }
+                    PickerMode::PinnedResults => {
+                        if let Some(item) = picked
+                            && let Ok(index) = item.value.parse::<usize>()
+                            && let Some(pinned) = self.pinned_results.get(index).cloned()
+                        {
+                            self.results = pinned.sets;
+                            self.result_index = 0;
+                            self.result_sql = pinned.result_sql;
+                            self.grid.sort = None;
+                            self.grid.detail_mode = false;
+                            self.grid.expanded = false;
+                            self.grid.inspecting = false;
+                            self.grid.hidden_columns.clear();
+                            self.grid.row = 0;
+                            self.grid.col = 0;
+                            self.grid.top = 0;
+                            let columns = self.results.first().map_or(0, |set| set.columns.len());
+                            self.grid.widths.clear();
+                            if let Some(set) = self.results.get(self.result_index) {
+                                self.grid.fit_widths(set);
+                            } else {
+                                self.grid.ensure_widths(columns);
+                            }
+                            self.apply_saved_widths();
+                            self.clamp_grid();
+                            self.status_message = format!("viewing {}", pinned.name);
+                        }
+                    }
+                    PickerMode::Themes => {
+                        if let Some(item) = picked {
+                            let name = item.value;
+                            self.theme = self.theme_by_name(&name);
+                            self.theme_name = name.clone();
+                            self.status_message = format!("theme: {name}");
+                            self.persist_settings();
+                        }
+                        self.theme_preview_original = None;
                     }
                     PickerMode::None => {}
                 }
@@ -1256,6 +1994,13 @@ impl AppState {
                 self.dirty = true;
             }
             Action::PickerCancel => {
+                if self.picker_mode == PickerMode::Themes
+                    && let Some(original) = self.theme_preview_original.take()
+                {
+                    self.theme = self.theme_by_name(&original);
+                    self.theme_name = original.clone();
+                    self.status_message = format!("theme: {original}");
+                }
                 self.picker.close();
                 self.picker_mode = PickerMode::None;
                 self.dirty = true;
@@ -1309,6 +2054,67 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            Action::SchemaMapCycleFocus => {
+                if self.page == Page::Schema {
+                    self.schema_map.cycle_focus_mode();
+                    self.schema_map.normalize_selection(&self.schema_graph);
+                    self.status_message =
+                        format!("schema view: {}", self.schema_map.focus_mode_label());
+                    self.schema_map.offset_x = 0;
+                    self.schema_map.offset_y = 0;
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapToggleEdgeLabels => {
+                if self.page == Page::Schema {
+                    self.schema_map.show_edge_labels = !self.schema_map.show_edge_labels;
+                    self.status_message = format!(
+                        "edge labels: {}",
+                        if self.schema_map.show_edge_labels {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapToggleLayout => {
+                if self.page == Page::Schema {
+                    self.schema_map.compact_layout = !self.schema_map.compact_layout;
+                    self.schema_map.offset_x = 0;
+                    self.schema_map.offset_y = 0;
+                    self.status_message = format!(
+                        "schema layout: {}",
+                        if self.schema_map.compact_layout {
+                            "grid"
+                        } else {
+                            "layered"
+                        }
+                    );
+                    self.focus_schema_view();
+                    self.dirty = true;
+                }
+            }
+            Action::SchemaMapOpenInTree => {
+                if self.page == Page::Schema
+                    && let Some(table) = self.schema_graph.tables.get(self.schema_map.selected)
+                {
+                    let id = format!("{}.{}", table.schema, table.name);
+                    self.page = Page::Sql;
+                    self.layout.maximized = None;
+                    self.focus = Pane::Tree;
+                    if self.tree_nodes.contains_key(&id) {
+                        self.tree.selected = id;
+                        self.status_message = "focused in schema tree".into();
+                    } else {
+                        self.tree.selected = id;
+                        self.status_message = "table not loaded in tree — press r".into();
+                    }
+                    self.dirty = true;
+                }
+            }
             Action::SchemaMapDrag { x, y } => {
                 if self.page == Page::Schema {
                     if let Some((prev_x, prev_y)) = self.schema_drag {
@@ -1342,8 +2148,16 @@ impl AppState {
                                 label: "copy table name",
                             },
                             pgx_ui::context_menu::Item {
+                                id: "schema_copy_quoted",
+                                label: "copy quoted identifier",
+                            },
+                            pgx_ui::context_menu::Item {
                                 id: "schema_copy_select",
                                 label: "copy SELECT",
+                            },
+                            pgx_ui::context_menu::Item {
+                                id: "schema_open_tree",
+                                label: "open in schema tree",
                             },
                             pgx_ui::context_menu::Item {
                                 id: "schema_filter",
@@ -1488,6 +2302,13 @@ impl AppState {
                 self.status_message = "tab created".into();
                 self.dirty = true;
             }
+            Action::TabRenameStart => {
+                self.sync_active_tab();
+                self.command = "rename ".into();
+                self.mode = Mode::Command;
+                self.status_message = "type tab name · Enter save · Esc cancel".into();
+                self.dirty = true;
+            }
             Action::TabSwitch(index) => {
                 if index >= self.tabs.len() {
                     self.status_message = format!("no tab {} — Space n creates one", index + 1);
@@ -1523,6 +2344,9 @@ impl AppState {
                 self.picker_mode = PickerMode::None;
                 if page == Page::History {
                     self.clamp_history();
+                }
+                if page == Page::Settings {
+                    self.focus = Pane::Results;
                 }
                 if page == Page::Connections {
                     self.focus = if self.conn_form.is_some() {
@@ -1586,6 +2410,31 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            Action::HistoryTogglePin => {
+                self.clamp_history();
+                let target = self
+                    .history_filtered()
+                    .get(self.history_selected)
+                    .map(|entry| (entry.sql.clone(), entry.connection.clone()));
+                if let Some((sql, connection)) = target {
+                    if let Some(pinned) = self.history.toggle_pin(&sql, &connection) {
+                        self.status_message = if pinned {
+                            "pinned query".into()
+                        } else {
+                            "unpinned query".into()
+                        };
+                        if let Some(path) = &self.history_path
+                            && let Err(error) = self.history.rewrite(path)
+                        {
+                            self.status_message =
+                                format!("{} · history save failed: {error}", self.status_message);
+                        }
+                    }
+                } else {
+                    self.status_message = "no history entry".into();
+                }
+                self.dirty = true;
+            }
             Action::HistoryCopy => {
                 self.clamp_history();
                 let sql = self
@@ -1594,8 +2443,7 @@ impl AppState {
                     .map(|entry| entry.sql.clone());
                 match sql {
                     Some(sql) => {
-                        self.pending_clipboard = Some(sql);
-                        self.status_message = "copied SQL".into();
+                        self.copy_out(sql, "copied SQL");
                     }
                     None => self.status_message = "no history entry".into(),
                 }
@@ -1687,6 +2535,9 @@ impl AppState {
                     }
                     _ => self.toggle_settings_row(),
                 }
+                if matches!(self.settings_selected, 1 | 2) {
+                    self.persist_settings();
+                }
                 self.dirty = true;
             }
             Action::ConnMove(down) => {
@@ -1714,9 +2565,11 @@ impl AppState {
             }
             Action::ConnConnect => {
                 self.clamp_conn();
-                if let Some(entry) = self.connections.entries().get(self.conn_selected) {
+                if let Some(entry) = self.connections.entries().get(self.conn_selected).cloned() {
+                    self.last_connection = Some(entry.name.clone());
                     self.pending_connect_saved = Some(entry.clone());
                     self.status_message = format!("connecting {}", entry.name);
+                    self.persist_settings();
                 } else {
                     self.status_message = "no saved connection — n to create".into();
                 }
@@ -1895,6 +2748,24 @@ impl AppState {
                 self.help_searching = false;
                 self.dirty = true;
             }
+            Action::HelpTab(tab) => {
+                self.help_tab = tab;
+                self.help_scroll = 0;
+                self.help_filter.clear();
+                self.help_searching = false;
+                self.dirty = true;
+            }
+            Action::HelpNextTab(back) => {
+                self.help_tab = if back {
+                    self.help_tab.prev()
+                } else {
+                    self.help_tab.next()
+                };
+                self.help_scroll = 0;
+                self.help_filter.clear();
+                self.help_searching = false;
+                self.dirty = true;
+            }
             Action::HelpClose => {
                 self.help_open = false;
                 self.help_scroll = 0;
@@ -1969,8 +2840,21 @@ impl AppState {
             }
             Action::Reconnect => {
                 self.connection_lost = false;
+                self.reconnect_remaining = 0;
+                self.pending_reconnect = true;
                 self.status_message = "reconnecting".into();
                 self.dirty = true;
+            }
+            Action::ReconnectTick => {
+                if self.connection_lost && !self.pending_reconnect {
+                    self.reconnect_remaining = self.reconnect_remaining.saturating_sub(1);
+                    if self.reconnect_remaining == 0 {
+                        self.connection_lost = false;
+                        self.pending_reconnect = true;
+                        self.status_message = "reconnecting".into();
+                    }
+                    self.dirty = true;
+                }
             }
             Action::DbEvent(event) => self.apply_db_event(event),
             Action::EditorKey(key) => {
@@ -2049,6 +2933,21 @@ impl AppState {
             Action::EditorScroll(delta) => {
                 let scroll = (self.editor.scroll as i32 + delta as i32).max(0) as usize;
                 self.editor.scroll = scroll.min(self.editor.buffer.line_count());
+                self.dirty = true;
+            }
+            Action::EditorScrollHorizontal(delta) => {
+                if let Some(rects) = self.layout_rects() {
+                    let inner_w = usize::from(rects.editor.width.saturating_sub(2)).max(1);
+                    let gutter = pgx_ui::editor::gutter_width(self.editor.buffer.line_count());
+                    let text_w = inner_w.saturating_sub(gutter).max(1);
+                    let content_w = (0..self.editor.buffer.line_count())
+                        .map(|line| self.editor.buffer.line_visual_width(line))
+                        .max()
+                        .unwrap_or(0);
+                    let max_left = content_w.saturating_sub(text_w);
+                    let next = self.editor.left_col as i32 + i32::from(delta);
+                    self.editor.left_col = next.clamp(0, max_left as i32) as usize;
+                }
                 self.dirty = true;
             }
             Action::EditorPointer { index, extend } => {
@@ -2189,6 +3088,10 @@ impl AppState {
     fn clamp_tree(&mut self) {
         let height = self.tree_height();
         self.tree.clamp(height);
+        if let Some(rects) = self.layout_rects() {
+            let width = usize::from(rects.tree.width.saturating_sub(2)).max(1);
+            self.tree.clamp_horizontal(width);
+        }
     }
 
     fn clamp_help(&mut self) {
@@ -2274,23 +3177,40 @@ impl AppState {
             .or_else(|| self.results.first())
     }
 
+    /// Notifications matching the MESSAGES inbox filter, newest first.
+    pub fn notifications_filtered(&self) -> Vec<&NotifyMessage> {
+        let needle = self.notify_filter.to_lowercase();
+        self.notifications
+            .iter()
+            .rev()
+            .filter(|message| {
+                needle.is_empty()
+                    || message.channel.to_lowercase().contains(&needle)
+                    || message.payload.to_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
     /// History entries for the History page: newest first, filtered to the
     /// active connection unless "all connections" scope is on (or no DB is
     /// connected), then by `history_query` over SQL + connection.
     pub fn history_filtered(&self) -> Vec<&HistoryEntry> {
         let scoped = !self.history_scope_all && self.connected;
         let needle = self.history_query.to_lowercase();
-        self.history
+        let mut entries: Vec<&HistoryEntry> = self
+            .history
             .entries()
             .iter()
             .rev()
-            .filter(|entry| !scoped || entry.connection == self.connection_label)
+            .filter(|entry| !scoped || entry.connection == self.connection_identity)
             .filter(|entry| {
                 needle.is_empty()
                     || entry.sql.to_lowercase().contains(&needle)
                     || entry.connection.to_lowercase().contains(&needle)
             })
-            .collect()
+            .collect();
+        entries.sort_by_key(|entry| !entry.pinned);
+        entries
     }
 
     fn clamp_conn(&mut self) {
@@ -2368,9 +3288,52 @@ impl AppState {
                     if self.grid.zebra { "on" } else { "off" }
                 );
             }
+            6 => {
+                self.grid.show_rownums = !self.grid.show_rownums;
+                self.status_message = format!(
+                    "row numbers: {}",
+                    if self.grid.show_rownums { "on" } else { "off" }
+                );
+            }
+            7 => {
+                self.casual_editing = !self.casual_editing;
+                self.editor.set_mode(EditorMode::Normal);
+                self.status_message = format!(
+                    "casual editing: {}",
+                    if self.casual_editing { "on" } else { "off" }
+                );
+            }
             _ => {
                 self.status_message = "h/l to adjust".into();
             }
+        }
+        if matches!(self.settings_selected, 0 | 3 | 4 | 5 | 6 | 7) {
+            self.persist_settings();
+        }
+    }
+
+    fn settings_config(&self) -> Config {
+        Config {
+            theme: self.theme_name.clone(),
+            tree_width: self.layout.tree_width,
+            editor_width: self.layout.editor_width,
+            confirm_dangerous: self.confirm_dangerous,
+            read_only: self.read_only,
+            zebra: self.grid.zebra,
+            row_numbers: self.grid.show_rownums,
+            casual: self.casual_editing,
+            last_connection: self.last_connection.clone(),
+            column_widths: self.column_widths.clone(),
+            custom_theme: self.custom_theme.clone(),
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        if let Err(error) = self.settings_config().save_to_path(&path) {
+            self.status_message = format!("{} · config save failed: {error}", self.status_message);
         }
     }
 
@@ -2404,6 +3367,668 @@ impl AppState {
         command::apply(&mut self.editor, Command::InsertText(text.to_owned()));
     }
 
+    /// Queue clipboard text, update status, and surface a central toast.
+    fn copy_out(&mut self, text: String, message: &str) {
+        self.pending_clipboard = Some(text);
+        self.status_message = message.to_owned();
+        self.toasts.show(message, 15);
+    }
+
+    fn submit_snippet_prompt(&mut self) {
+        let value = std::mem::take(&mut self.command);
+        let Some(prompt) = self.snippet_prompt.as_mut() else {
+            return;
+        };
+        let name = prompt.current_name().to_owned();
+        prompt.values.push((name, value));
+        prompt.index += 1;
+        if prompt.index < prompt.names.len() {
+            let next = prompt.current_name().to_owned();
+            self.status_message = format!("fill {{{next}}}");
+            return;
+        }
+        if let Some(prompt) = self.snippet_prompt.take() {
+            let mut body = prompt.template;
+            for (name, value) in prompt.values {
+                body = body.replace(&format!("{{{name}}}"), &value);
+            }
+            self.mode = Mode::Normal;
+            self.insert_text(&body);
+            self.status_message = "snippet inserted".into();
+        }
+    }
+
+    fn refresh_editor_search_status(&mut self) {
+        if self.editor_search.is_empty() {
+            self.status_message = format!(
+                "{} · {}",
+                if self.editor_search_replacing {
+                    "replace"
+                } else {
+                    "search"
+                },
+                if self.editor_search_regex {
+                    "regex on"
+                } else {
+                    "literal"
+                }
+            );
+            return;
+        }
+        match self
+            .editor
+            .search_count(&self.editor_search, self.editor_search_regex)
+        {
+            Ok(count) => {
+                self.status_message = format!(
+                    "{count} matches · {} · {}",
+                    if self.editor_search_replacing {
+                        "replace"
+                    } else {
+                        "find"
+                    },
+                    if self.editor_search_regex {
+                        "regex"
+                    } else {
+                        "literal"
+                    }
+                );
+            }
+            Err(error) => self.status_message = format!("bad regex: {error}"),
+        }
+    }
+
+    /// Load persisted widths for the active result query, if any.
+    fn apply_saved_widths(&mut self) {
+        let Some(sql) = self.result_sql.clone() else {
+            return;
+        };
+        let key = column_width_key(&sql);
+        if let Some(saved) = self.column_widths.get(&key).cloned() {
+            let columns = self.first_set().map_or(0, |set| set.columns.len());
+            self.grid.widths = saved;
+            self.grid.ensure_widths(columns);
+        }
+    }
+
+    fn remember_grid_widths(&mut self) {
+        let Some(sql) = self.result_sql.clone() else {
+            return;
+        };
+        if self.grid.widths.is_empty() {
+            return;
+        }
+        let key = column_width_key(&sql);
+        self.column_widths.insert(key, self.grid.widths.clone());
+        while self.column_widths.len() > 200 {
+            if let Some(first) = self.column_widths.keys().next().cloned() {
+                self.column_widths.remove(&first);
+            } else {
+                break;
+            }
+        }
+        self.persist_settings();
+    }
+
+    fn open_column_picker(&mut self) {
+        let Some(set) = self.first_set() else {
+            self.status_message = "no results yet — run a query first".into();
+            return;
+        };
+        let columns: Vec<String> = set.columns.clone();
+        let items: Vec<PickerItem> = columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| PickerItem {
+                label: format!(
+                    "{} {column}",
+                    if self.grid.hidden_columns.contains(&index) {
+                        "[ ]"
+                    } else {
+                        "[x]"
+                    }
+                ),
+                value: index.to_string(),
+                preview: format!("toggle column {column} visibility"),
+                hint: "Space".into(),
+            })
+            .collect();
+        self.picker.set_items(items, "columns");
+        if let Some(position) = self
+            .picker
+            .items
+            .iter()
+            .position(|item| item.value == self.grid.col.to_string())
+        {
+            self.picker.selected = position;
+        }
+        self.picker.open = true;
+        self.picker_mode = PickerMode::Columns;
+        self.dirty = true;
+    }
+
+    fn open_plans_picker(&mut self) {
+        if self.saved_plans.is_empty() {
+            self.status_message = "no saved plans — run EXPLAIN (ANALYZE) first".into();
+            self.dirty = true;
+            return;
+        }
+        let items: Vec<PickerItem> = self
+            .saved_plans
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, plan)| PickerItem {
+                label: format!(
+                    "plan {} · {}",
+                    index + 1,
+                    plan.sql.chars().take(50).collect::<String>()
+                ),
+                value: index.to_string(),
+                preview: format!(
+                    "{} · {} lines · {}",
+                    plan.sql.chars().take(80).collect::<String>(),
+                    plan.text.lines().count(),
+                    plan.at
+                ),
+                hint: "Enter".into(),
+            })
+            .collect();
+        self.picker.set_items(items, "query plans");
+        self.picker.open = true;
+        self.picker_mode = PickerMode::Plans;
+        self.dirty = true;
+    }
+
+    fn open_plan(&mut self, plan: &SavedPlan) {
+        if plan.text.contains("cost=") {
+            let mut set = ResultSet::new("EXPLAIN".into(), std::time::Duration::ZERO);
+            set.columns = vec!["QUERY PLAN".into()];
+            set.rows = plan
+                .text
+                .lines()
+                .map(|line| vec![Some(line.to_owned())])
+                .collect();
+            self.results = vec![set];
+            self.result_index = 0;
+            self.result_sql = Some(plan.sql.clone());
+            self.grid.row = 0;
+            self.grid.col = 0;
+            self.grid.top = 0;
+            self.grid.inspecting = true;
+            self.grid.detail_mode = false;
+            self.grid.expanded = false;
+            self.page = Page::Sql;
+            self.status_message = "plan loaded — j/k scroll · Esc close".into();
+        } else {
+            self.pager.open(&plan.text);
+            self.status_message = "plan loaded".into();
+        }
+        self.dirty = true;
+    }
+
+    fn open_pinned_picker(&mut self) {
+        if self.pinned_results.is_empty() {
+            self.status_message = "no pinned results — press p in results to pin".into();
+            self.dirty = true;
+            return;
+        }
+        let items: Vec<PickerItem> = self
+            .pinned_results
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, pinned)| PickerItem {
+                label: pinned.name.clone(),
+                value: index.to_string(),
+                preview: pinned
+                    .result_sql
+                    .clone()
+                    .unwrap_or_else(|| "snapshot".into()),
+                hint: "Enter".into(),
+            })
+            .collect();
+        self.picker.set_items(items, "pinned results");
+        self.picker.open = true;
+        self.picker_mode = PickerMode::PinnedResults;
+        self.dirty = true;
+    }
+
+    fn open_themes_picker(&mut self) {
+        let mut names = vec![
+            "vscode",
+            "petrol",
+            "terminal",
+            "nord",
+            "tokyo",
+            "catppuccin",
+        ];
+        if self.custom_theme.is_some() {
+            names.push("custom");
+        }
+        let items: Vec<PickerItem> = names
+            .iter()
+            .map(|name| PickerItem {
+                label: (*name).to_owned(),
+                value: (*name).to_owned(),
+                preview: format!("live preview · Enter apply · Esc cancel ({name})"),
+                hint: "Enter".into(),
+            })
+            .collect();
+        self.theme_preview_original = Some(self.theme_name.clone());
+        self.picker.set_items(items, "themes");
+        if let Some(position) = self
+            .picker
+            .items
+            .iter()
+            .position(|item| item.value == self.theme_name)
+        {
+            self.picker.selected = position;
+        }
+        self.picker.open = true;
+        self.picker_mode = PickerMode::Themes;
+        self.dirty = true;
+    }
+
+    fn open_startup_picker(&mut self) {
+        if self.connections.is_empty() {
+            return;
+        }
+        let items: Vec<PickerItem> = self
+            .connections
+            .entries()
+            .iter()
+            .map(|entry| {
+                let last = self.last_connection.as_deref() == Some(entry.name.as_str());
+                PickerItem {
+                    label: if last {
+                        format!("{} ★", entry.name)
+                    } else {
+                        entry.name.clone()
+                    },
+                    value: entry.name.clone(),
+                    preview: format!(
+                        "{}@{}:{}/{} · {}",
+                        entry.user,
+                        entry.host,
+                        entry.port,
+                        entry.dbname,
+                        if last { "last used" } else { "saved" }
+                    ),
+                    hint: "Enter".into(),
+                }
+            })
+            .collect();
+        self.picker.set_items(items, "recent connections");
+        if let Some(last) = self.last_connection.as_deref()
+            && let Some(position) = self.picker.items.iter().position(|item| item.value == last)
+        {
+            self.picker.selected = position;
+        }
+        self.picker.open = true;
+        self.picker_mode = PickerMode::Connections;
+        self.status_message = "choose a connection".into();
+        self.dirty = true;
+    }
+
+    fn pin_current_result(&mut self) {
+        if self.results.is_empty() {
+            self.status_message = "no results to pin".into();
+            self.dirty = true;
+            return;
+        }
+        let index = self.pinned_results.len() + 1;
+        let name = match self.result_sql.as_deref() {
+            Some(sql) => {
+                let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short: String = one_line.chars().take(32).collect();
+                if short.is_empty() {
+                    format!("result {index}")
+                } else {
+                    short
+                }
+            }
+            None => format!("result {index}"),
+        };
+        self.pinned_results.push(PinnedResult {
+            name: name.clone(),
+            sets: self.results.clone(),
+            result_sql: self.result_sql.clone(),
+        });
+        self.status_message = format!("pinned {name} ({} pinned)", self.pinned_results.len());
+        self.toasts.show("result pinned", 15);
+        self.dirty = true;
+    }
+
+    fn begin_data_edit(&mut self) {
+        if self.read_only {
+            self.status_message = "read-only: inline editing disabled".into();
+            self.dirty = true;
+            return;
+        }
+        let Some(set) = self.first_set() else {
+            self.status_message = "no results to edit".into();
+            self.dirty = true;
+            return;
+        };
+        let Some(row) = set.rows.get(self.grid.row) else {
+            self.status_message = "no row selected".into();
+            self.dirty = true;
+            return;
+        };
+        let Some(column) = set.columns.get(self.grid.col).cloned() else {
+            self.status_message = "no column selected".into();
+            self.dirty = true;
+            return;
+        };
+        let table = self.clipboard_table_name();
+        if table == "result" {
+            self.status_message = "cannot infer table — run SELECT ... FROM table".into();
+            self.dirty = true;
+            return;
+        }
+        let key_column = set
+            .columns
+            .first()
+            .cloned()
+            .unwrap_or_else(|| column.clone());
+        let key_value = row.first().cloned().flatten();
+        self.data_edit_prompt = Some(DataEditPrompt {
+            row: self.grid.row,
+            col: self.grid.col,
+            table,
+            column: column.clone(),
+            key_column,
+            key_value,
+        });
+        self.command.clear();
+        self.mode = Mode::Command;
+        self.status_message = format!("edit {column}: ");
+        self.dirty = true;
+    }
+
+    fn submit_data_edit_prompt(&mut self) {
+        let raw = std::mem::take(&mut self.command);
+        let Some(prompt) = self.data_edit_prompt.take() else {
+            return;
+        };
+        let new_value = if raw.is_empty() { None } else { Some(raw) };
+        let set_expr = match &new_value {
+            Some(value) => format!(
+                "{} = {}",
+                quote_identifier(&prompt.column),
+                sql_literal(value)
+            ),
+            None => format!("{} = NULL", quote_identifier(&prompt.column)),
+        };
+        let where_expr = match &prompt.key_value {
+            Some(value) => format!(
+                "{} = {}",
+                quote_identifier(&prompt.key_column),
+                sql_literal(value)
+            ),
+            None => format!("{} IS NULL", quote_identifier(&prompt.key_column)),
+        };
+        let sql = format!(
+            "UPDATE {} SET {set_expr} WHERE {where_expr}",
+            quote_table_ref(&prompt.table)
+        );
+        let old = self
+            .results
+            .get(self.result_index)
+            .and_then(|set| set.rows.get(prompt.row))
+            .and_then(|row| row.get(prompt.col))
+            .cloned()
+            .flatten();
+        if let Some(set) = self.results.get_mut(self.result_index)
+            && let Some(row) = set.rows.get_mut(prompt.row)
+            && let Some(cell) = row.get_mut(prompt.col)
+        {
+            *cell = new_value.clone();
+        }
+        self.data_edits.push(DataEdit {
+            sql,
+            row: prompt.row,
+            col: prompt.col,
+            old,
+            new: new_value,
+            removed_row: None,
+        });
+        self.mode = Mode::Normal;
+        self.status_message = format!(
+            "staged edit {} — :commit-edits applies · :edits preview · :rollback-edits cancels",
+            self.data_edits.len()
+        );
+    }
+
+    fn delete_selected_row(&mut self) {
+        if self.read_only {
+            self.status_message = "read-only: inline editing disabled".into();
+            self.dirty = true;
+            return;
+        }
+        let table = self.clipboard_table_name();
+        if table == "result" {
+            self.status_message = "cannot infer table — run SELECT ... FROM table".into();
+            self.dirty = true;
+            return;
+        }
+        let Some(set) = self.first_set() else {
+            return;
+        };
+        let Some(row) = set.rows.get(self.grid.row) else {
+            return;
+        };
+        let Some(key_column) = set.columns.first().cloned() else {
+            return;
+        };
+        let key_value = row.first().cloned().flatten();
+        let where_expr = match &key_value {
+            Some(value) => format!("{} = {}", quote_identifier(&key_column), sql_literal(value)),
+            None => format!("{} IS NULL", quote_identifier(&key_column)),
+        };
+        let sql = format!("DELETE FROM {} WHERE {where_expr}", quote_table_ref(&table));
+        let removed = if let Some(set) = self.results.get_mut(self.result_index) {
+            if self.grid.row < set.rows.len() {
+                Some(set.rows.remove(self.grid.row))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if removed.is_none() {
+            return;
+        }
+        self.data_edits.push(DataEdit {
+            sql,
+            row: self.grid.row,
+            col: 0,
+            old: None,
+            new: None,
+            removed_row: removed,
+        });
+        self.clamp_grid();
+        self.status_message = format!(
+            "staged row delete {} — :commit-edits applies · :rollback-edits cancels",
+            self.data_edits.len()
+        );
+        self.dirty = true;
+    }
+
+    fn rollback_data_edits(&mut self) {
+        let edits: Vec<DataEdit> = std::mem::take(&mut self.data_edits);
+        if edits.is_empty() {
+            self.status_message = "no staged edits".into();
+            self.dirty = true;
+            return;
+        }
+        if let Some(set) = self.results.get_mut(self.result_index) {
+            for edit in edits.into_iter().rev() {
+                if let Some(row_data) = edit.removed_row {
+                    let index = edit.row.min(set.rows.len());
+                    set.rows.insert(index, row_data);
+                } else if let Some(row) = set.rows.get_mut(edit.row)
+                    && let Some(cell) = row.get_mut(edit.col)
+                {
+                    *cell = edit.old;
+                }
+            }
+        }
+        self.clamp_grid();
+        self.status_message = "rolled back staged edits".into();
+        self.dirty = true;
+    }
+
+    fn commit_data_edits(&mut self) {
+        if self.data_edits.is_empty() {
+            self.status_message = "no staged edits".into();
+            self.dirty = true;
+            return;
+        }
+        if self.read_only {
+            self.status_message = "read-only: inline editing disabled".into();
+            self.dirty = true;
+            return;
+        }
+        if self.running {
+            self.status_message = "query already running — Ctrl-c cancels".into();
+            self.dirty = true;
+            return;
+        }
+        let mut sql = String::from("BEGIN;\n");
+        for edit in &self.data_edits {
+            sql.push_str(&edit.sql);
+            sql.push_str(";\n");
+        }
+        sql.push_str("COMMIT;");
+        let request = RunRequest { sql, start: 0 };
+        self.pending_history = Some(request.clone());
+        self.pending_run = Some(request);
+        self.running = true;
+        self.data_edit_commit_running = true;
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.status_message = format!("committing {} staged edits", self.data_edits.len());
+        self.dirty = true;
+    }
+
+    fn compare_plans(&mut self) {
+        if self.saved_plans.len() < 2 {
+            self.status_message =
+                "need at least two saved plans (run EXPLAIN ANALYZE twice)".into();
+            self.dirty = true;
+            return;
+        }
+        let before = &self.saved_plans[self.saved_plans.len() - 2];
+        let after = &self.saved_plans[self.saved_plans.len() - 1];
+        let text = compare_plan_text(before, after);
+        self.pager.open(&text);
+        self.status_message = "plan comparison".into();
+        self.dirty = true;
+    }
+
+    fn compare_results(&mut self) {
+        let Some(pinned) = self.pinned_results.last().cloned() else {
+            self.status_message = "pin a result first (press p in results)".into();
+            self.dirty = true;
+            return;
+        };
+        let Some(current) = self.first_set() else {
+            self.status_message = "no current results".into();
+            self.dirty = true;
+            return;
+        };
+        let Some(previous) = pinned.sets.first() else {
+            self.status_message = "pinned result is empty".into();
+            self.dirty = true;
+            return;
+        };
+        let mut text = format!(
+            "current: {} rows × {} cols\npinned:  {} rows × {} cols ({})\n\n",
+            current.rows.len(),
+            current.columns.len(),
+            previous.rows.len(),
+            previous.columns.len(),
+            pinned.name
+        );
+        if current.columns != previous.columns {
+            text.push_str("columns differ:\n");
+            text.push_str(&format!("  current: {}\n", current.columns.join(", ")));
+            text.push_str(&format!("  pinned:  {}\n", previous.columns.join(", ")));
+        }
+        let common_rows = current.rows.len().min(previous.rows.len());
+        let mut diffs = 0usize;
+        for row in 0..common_rows {
+            if current.rows[row] != previous.rows[row] {
+                diffs += 1;
+                if diffs <= 20 {
+                    text.push_str(&format!("row {row}:\n"));
+                    text.push_str(&format!("  - {}\n", format_row(&previous.rows[row])));
+                    text.push_str(&format!("  + {}\n", format_row(&current.rows[row])));
+                }
+            }
+        }
+        if current.rows.len() != previous.rows.len() {
+            text.push_str(&format!(
+                "row count differs by {}\n",
+                current.rows.len() as i64 - previous.rows.len() as i64
+            ));
+        }
+        if diffs == 0
+            && current.columns == previous.columns
+            && current.rows.len() == previous.rows.len()
+        {
+            text.push_str("results are identical\n");
+        } else {
+            text.push_str(&format!("{diffs} differing rows (first 20 shown)\n"));
+        }
+        self.pager.open(&text);
+        self.status_message = "result comparison".into();
+        self.dirty = true;
+    }
+
+    fn show_lineage(&mut self) {
+        let sql = self
+            .result_sql
+            .clone()
+            .or_else(|| self.last_sql.clone())
+            .unwrap_or_else(|| self.editor.buffer.text());
+        if sql.trim().is_empty() {
+            self.status_message = "no statement for lineage".into();
+            self.dirty = true;
+            return;
+        }
+        let (tables, columns) = lineage_of(&sql);
+        let mut text = format!("statement: {}\n\n", sql.trim());
+        text.push_str("tables:\n");
+        if tables.is_empty() {
+            text.push_str("  (none)\n");
+        } else {
+            for table in &tables {
+                text.push_str(&format!("  • {table}\n"));
+            }
+        }
+        text.push_str("\ncolumns:\n");
+        if columns.is_empty() {
+            text.push_str("  (none)\n");
+        } else {
+            for column in &columns {
+                text.push_str(&format!("  • {column}\n"));
+            }
+        }
+        self.pager.open(&text);
+        self.status_message = "lineage".into();
+        self.dirty = true;
+    }
+
+    fn theme_by_name(&self, name: &str) -> pgx_ui::theme::Theme {
+        if name.eq_ignore_ascii_case("custom") {
+            self.custom_theme.clone().unwrap_or_default()
+        } else {
+            pgx_ui::theme::Theme::builtin(name)
+        }
+    }
+
     /// Save the live editor into the active tab.
     fn sync_active_tab(&mut self) {
         let text = self.editor.buffer.text();
@@ -2411,21 +4036,222 @@ impl AppState {
         self.tabs.sync_active(&text, cursor);
     }
 
+    /// Finalize a staged-edit commit after the DB reports success/failure.
+    fn finish_data_edit_commit(&mut self, success: bool) -> Option<String> {
+        if !self.data_edit_commit_running {
+            return None;
+        }
+        self.data_edit_commit_running = false;
+        if success {
+            let count = self.data_edits.len();
+            self.data_edits.clear();
+            self.toasts.show("edits committed", 15);
+            Some(format!("{count} edits committed"))
+        } else {
+            Some("edit commit failed — staged edits kept".into())
+        }
+    }
+
+    /// Persist an EXPLAIN result's text as a saved plan.
+    fn maybe_save_plan(&mut self) {
+        let Some(sql) = self.result_sql.clone() else {
+            return;
+        };
+        if !sql.trim_start().to_ascii_lowercase().starts_with("explain") {
+            return;
+        }
+        let Some(set) = self.results.first() else {
+            return;
+        };
+        let text = set
+            .rows
+            .iter()
+            .filter_map(|row| row.first().cloned().flatten())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            return;
+        }
+        self.saved_plans.push(SavedPlan {
+            sql,
+            at: now_secs(),
+            text,
+        });
+        if self.saved_plans.len() > 50 {
+            let drop = self.saved_plans.len() - 50;
+            self.saved_plans.drain(0..drop);
+        }
+    }
+
+    fn open_file(&mut self, path: &str) -> bool {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let show_whitespace = self.editor.show_whitespace;
+                let wrap = self.editor.wrap;
+                self.sync_active_tab();
+                self.editor = EditorState::new(&text);
+                self.editor.show_whitespace = show_whitespace;
+                self.editor.wrap = wrap;
+                self.editor.set_mode(EditorMode::Normal);
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path)
+                    .to_owned();
+                if let Some(tab) = self.tabs.tabs.get_mut(self.tabs.active) {
+                    tab.name = name;
+                    tab.path = Some(path.to_owned());
+                    tab.text = text;
+                    tab.cursor = 0;
+                }
+                self.status_message = format!("opened {path}");
+                self.dirty = true;
+                true
+            }
+            Err(error) => {
+                self.status_message = format!("open failed: {error}");
+                self.dirty = true;
+                false
+            }
+        }
+    }
+
+    fn write_file(&mut self, path: Option<&str>) {
+        let target = path
+            .map(str::to_owned)
+            .or_else(|| self.tabs.active_tab().and_then(|tab| tab.path.clone()));
+        let Some(target) = target else {
+            self.status_message = "no file path — use :write <path>".into();
+            self.dirty = true;
+            return;
+        };
+        let text = self.editor.buffer.text();
+        match std::fs::write(&target, text) {
+            Ok(()) => {
+                let name = std::path::Path::new(&target)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&target)
+                    .to_owned();
+                self.sync_active_tab();
+                if let Some(tab) = self.tabs.tabs.get_mut(self.tabs.active) {
+                    tab.name = name;
+                    tab.path = Some(target.clone());
+                }
+                self.status_message = format!("wrote {target}");
+            }
+            Err(error) => self.status_message = format!("write failed: {error}"),
+        }
+        self.dirty = true;
+    }
+
+    fn run_file(&mut self, path: &str) {
+        if self.open_file(path) {
+            let confirm = self.pending_confirm.is_some();
+            self.start_run(true, confirm);
+        }
+    }
+
+    fn rename_tab(&mut self, name: &str) {
+        if name.is_empty() {
+            self.status_message = "usage: :rename <name>".into();
+            self.dirty = true;
+            return;
+        }
+        if let Some(tab) = self.tabs.tabs.get_mut(self.tabs.active) {
+            tab.name = name.to_owned();
+            self.status_message = format!("tab renamed: {name}");
+        }
+        self.dirty = true;
+    }
+
+    fn format_sql_buffer(&mut self) {
+        let current = self.editor.buffer.text();
+        let formatted = pgx_edit::format::format_sql(&current);
+        if formatted == current {
+            self.status_message = "already formatted".into();
+            self.dirty = true;
+            return;
+        }
+        self.editor.set_text(&formatted);
+        self.sync_active_tab();
+        self.status_message = "formatted SQL".into();
+        self.dirty = true;
+    }
+
+    fn insert_row_command(&mut self, rest: &str) {
+        if self.read_only {
+            self.status_message = "read-only: inline editing disabled".into();
+            self.dirty = true;
+            return;
+        }
+        let table = self.clipboard_table_name();
+        if table == "result" {
+            self.status_message = "cannot infer table — run SELECT ... FROM table".into();
+            self.dirty = true;
+            return;
+        }
+        let mut columns = Vec::new();
+        let mut values = Vec::new();
+        for pair in rest.split_whitespace() {
+            let Some((column, value)) = pair.split_once('=') else {
+                continue;
+            };
+            if column.is_empty() {
+                continue;
+            }
+            columns.push(quote_identifier(column));
+            values.push(sql_literal(value));
+        }
+        let sql = if columns.is_empty() {
+            format!("INSERT INTO {} DEFAULT VALUES", quote_table_ref(&table))
+        } else {
+            format!(
+                "INSERT INTO {} ({}) VALUES ({})",
+                quote_table_ref(&table),
+                columns.join(", "),
+                values.join(", ")
+            )
+        };
+        self.data_edits.push(DataEdit {
+            sql,
+            row: usize::MAX,
+            col: 0,
+            old: None,
+            new: None,
+            removed_row: None,
+        });
+        self.status_message = format!(
+            "staged insert {} — :commit-edits applies · :rollback-edits cancels",
+            self.data_edits.len()
+        );
+        self.dirty = true;
+    }
+
     /// Record the last run into history (masked) and append to disk.
-    fn record_history(&mut self, elapsed: std::time::Duration, success: bool) {
+    fn record_history(
+        &mut self,
+        elapsed: std::time::Duration,
+        success: bool,
+        error: Option<String>,
+        rows: Option<usize>,
+    ) {
         let Some(request) = self.pending_history.take() else {
             return;
         };
         let sql = mask_secrets(&request.sql);
         let entry = HistoryEntry {
             sql,
-            connection: self.connection_label.clone(),
+            connection: self.connection_identity.clone(),
             at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             duration_ms: elapsed.as_millis() as u64,
             success,
+            error: error.map(|message| mask_secrets(&message)),
+            rows,
+            pinned: false,
         };
         self.history.record(entry.clone());
         if let Some(path) = &self.history_path {
@@ -2526,11 +4352,23 @@ impl AppState {
     /// One-line hotkey hints for the active mode, overlay, pane, or page.
     /// Rendered in the footer above the status bar.
     pub fn context_hints(&self) -> &'static str {
+        if self.data_edit_prompt.is_some() {
+            return "type value (empty = NULL) · Enter stage edit · Esc cancel";
+        }
+        if self.snippet_prompt.is_some() {
+            return "type value · Enter next · Esc cancel";
+        }
+        if self.editor_searching {
+            return "Enter search/replace · Tab replace field · Ctrl-r regex · Esc cancel";
+        }
         if self.mode == Mode::Command {
             return "Enter submit · Esc cancel · Backspace edit";
         }
         if self.grid_searching {
             return "type to search · Enter jump · Esc cancel";
+        }
+        if self.notifications_filtering {
+            return "type to filter notifications · Enter apply · Esc cancel";
         }
         if self.tree_filtering || self.history_filtering {
             return "type to filter · Enter apply · Esc cancel";
@@ -2548,7 +4386,9 @@ impl AppState {
             return "choose pane: h tree · j results · k/l editor";
         }
         match self.page {
-            Page::History => "j/k move · Enter open · y copy · a scope · / filter · Esc back",
+            Page::History => {
+                "j/k move · Enter open · y copy · p pin · a scope · / filter · Esc back"
+            }
             Page::Connections => {
                 if let Some(form) = &self.conn_form {
                     if form.typing {
@@ -2565,28 +4405,39 @@ impl AppState {
                 if self.schema_map.filtering {
                     "type to filter · Enter apply · Esc cancel"
                 } else {
-                    "Tab select · hjkl pan · f fit · +/- zoom · 0 reset · / filter · Enter query · r refresh · Esc back"
+                    "Tab select · hjkl pan · f fit · c scope · e labels · v layout · t tree · +/- zoom · 0 reset · / filter · Enter query · r refresh · Esc back"
                 }
             }
-            Page::Sql => match self.focus {
-                Pane::Tree => {
-                    "j/k move · l/h expand · Enter detail · / filter · s select · r refresh"
+            Page::Sql => {
+                if self.focus == Pane::Results && self.panel_tab == PanelTab::Output {
+                    return "/ filter · c clear · Esc results";
                 }
-                Pane::Results => {
-                    if self.grid.inspecting {
-                        "Esc close inspector"
-                    } else {
-                        "hjkl move · Enter inspect · s sort · x expand · f freeze · y/Y copy · / search · [ ] switch"
+                match self.focus {
+                    Pane::Tree => {
+                        "j/k move · l/h expand · ←/→ scroll · Enter detail · / filter · s select · r refresh"
+                    }
+                    Pane::Results => {
+                        if self.grid.inspecting {
+                            "Esc close inspector"
+                        } else {
+                            "hjkl/←→ move · Enter inspect · s sort · x expand · f freeze · F filter · r rows · y/Y copy · / search · [ ] switch"
+                        }
+                    }
+                    Pane::Editor => {
+                        if self.casual_editing {
+                            if self.editor.mode == EditorMode::Insert {
+                                "type to edit · Esc done · Ctrl-Space menu · Ctrl-x complete · Shift←→ scroll · Alt-Enter run"
+                            } else {
+                                "i / Enter edit · arrows/hjkl move · Shift←→ scroll · Space menu · Alt-Enter run"
+                            }
+                        } else if self.editor.mode == EditorMode::Insert {
+                            "Esc normal · Tab/Ctrl-x complete · Shift←→ scroll · Enter newline"
+                        } else {
+                            "i insert · Alt-Enter run · Space menu · : command · / search · Shift←→ scroll · Ctrl-w pane"
+                        }
                     }
                 }
-                Pane::Editor => {
-                    if self.editor.mode == EditorMode::Insert {
-                        "Esc normal · Tab/Ctrl-x complete · Enter newline"
-                    } else {
-                        "i insert · Alt-Enter run · Space menu · : command · / search · ? help · Ctrl-w pane"
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -2601,9 +4452,32 @@ impl AppState {
         }
     }
 
+    /// Guess the table name from the query that produced the active result set.
+    fn clipboard_table_name(&self) -> String {
+        let Some(sql) = self.result_sql.as_deref() else {
+            return "result".into();
+        };
+        let lower = sql.to_lowercase();
+        let Some(index) = lower.rfind(" from ") else {
+            return "result".into();
+        };
+        let rest = &sql[index + 6..];
+        let name = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("result")
+            .trim_matches(|ch: char| ch == ';' || ch == ',' || ch == '(');
+        if name.is_empty() {
+            "result".into()
+        } else {
+            name.to_owned()
+        }
+    }
+
     fn clamp_grid(&mut self) {
         let rows = self.first_set().map_or(0, |set| set.rows.len());
         let columns = self.first_set().map_or(0, |set| set.columns.len());
+        self.grid.row_digits = pgx_ui::results::row_digits(rows);
         if self.grid.detail_mode {
             self.grid.ensure_widths(columns);
             self.grid.row = self.grid.row.min(rows.saturating_sub(1));
@@ -2612,6 +4486,18 @@ impl AppState {
             return;
         }
         self.grid.clamp(rows, columns, self.grid_clamp_height());
+        if self.grid.filter_only
+            && !self.grid.query.trim().is_empty()
+            && let Some(set) = self.first_set()
+        {
+            let indices = pgx_ui::results::visible_row_indices(set, &self.grid);
+            if let Some(&first) = indices.first()
+                && !indices.contains(&self.grid.row)
+            {
+                self.grid.row = first;
+                self.grid.clamp(rows, columns, self.grid_clamp_height());
+            }
+        }
     }
 
     /// Guard-check a run: dangerous SQL prompts first (R10).
@@ -2668,6 +4554,84 @@ impl AppState {
         let verb = parts.next().unwrap_or("");
         match verb {
             "q" | "quit" => self.request_quit(),
+            "open" | "edit" => {
+                let path = command.strip_prefix(verb).unwrap_or("").trim();
+                if path.is_empty() {
+                    self.status_message = "usage: :open <path>".into();
+                    self.dirty = true;
+                } else {
+                    self.open_file(path);
+                }
+            }
+            "write" | "w" => {
+                let path = command.strip_prefix(verb).unwrap_or("").trim();
+                self.write_file((!path.is_empty()).then_some(path));
+            }
+            "runfile" | "source" => {
+                let path = command.strip_prefix(verb).unwrap_or("").trim();
+                if path.is_empty() {
+                    self.status_message = "usage: :runfile <path>".into();
+                    self.dirty = true;
+                } else {
+                    self.run_file(path);
+                }
+            }
+            "rename" => {
+                let name = command.strip_prefix("rename").unwrap_or("").trim();
+                self.rename_tab(name);
+            }
+            "format" => self.format_sql_buffer(),
+            "replace" => {
+                let rest = command.strip_prefix("replace").unwrap_or("").trim();
+                let mut pieces = rest.splitn(2, char::is_whitespace);
+                let pattern = pieces.next().unwrap_or("");
+                let replacement = pieces.next().unwrap_or("");
+                if pattern.is_empty() {
+                    self.status_message = "usage: :replace <pattern> <replacement>".into();
+                } else {
+                    match self
+                        .editor
+                        .replace_all(pattern, replacement, self.editor_search_regex)
+                    {
+                        Ok(count) if count > 0 => {
+                            self.sync_active_tab();
+                            self.status_message = format!("replaced {count} matches");
+                        }
+                        Ok(_) => self.status_message = "no matches".into(),
+                        Err(error) => self.status_message = format!("bad regex: {error}"),
+                    }
+                }
+                self.dirty = true;
+            }
+            "edits" => {
+                if self.data_edits.is_empty() {
+                    self.status_message = "no staged edits".into();
+                    self.dirty = true;
+                } else {
+                    let mut text = format!("{} staged edit(s)\n\n", self.data_edits.len());
+                    for (index, edit) in self.data_edits.iter().enumerate() {
+                        text.push_str(&format!("{}. {}\n", index + 1, edit.sql));
+                    }
+                    self.pager.open(&text);
+                    self.status_message = "staged edits".into();
+                    self.dirty = true;
+                }
+            }
+            "commit-edits" | "commit" => self.reduce(Action::DataEditCommit),
+            "rollback-edits" | "rollback" => self.reduce(Action::DataEditRollback),
+            "delete-row" => self.reduce(Action::DataDeleteRow),
+            "insert-row" => {
+                let rest = command.strip_prefix("insert-row").unwrap_or("").trim();
+                self.insert_row_command(rest);
+            }
+            "pin" => self.reduce(Action::GridPinResult),
+            "pinned" => self.reduce(Action::PickerOpenPinned),
+            "columns" => self.reduce(Action::PickerOpenColumns),
+            "plans" => self.reduce(Action::PickerOpenPlans),
+            "compare-plans" | "plan-diff" => self.reduce(Action::ComparePlans),
+            "compare" | "compare-results" => self.compare_results(),
+            "lineage" => self.reduce(Action::ShowLineage),
+            "themes" | "theme-gallery" => self.reduce(Action::PickerOpenThemes),
             "run" => {
                 let whole = matches!(parts.next(), Some("all") | Some("buffer"));
                 let confirm = self.pending_confirm.is_some();
@@ -2716,14 +4680,59 @@ impl AppState {
                 }
             }
             "theme" => {
-                let name = parts.next().unwrap_or("").to_owned();
-                if name.is_empty() {
-                    self.status_message = format!(
-                        "theme: {} (built-in: vscode, petrol, terminal)",
-                        self.theme_name
-                    );
-                } else {
-                    self.reduce(Action::SetTheme(name));
+                let rest = command.strip_prefix("theme").unwrap_or("").trim();
+                let mut theme_parts = rest.split_whitespace();
+                let first = theme_parts.next().unwrap_or("");
+                match first {
+                    "" => {
+                        self.status_message = format!(
+                            "theme: {} (built-in: vscode, petrol, terminal, nord, tokyo, catppuccin; :themes for gallery)",
+                            self.theme_name
+                        );
+                    }
+                    "import" => {
+                        let path = theme_parts.next().unwrap_or("");
+                        if path.is_empty() {
+                            self.status_message = "usage: :theme import <theme.toml>".into();
+                        } else {
+                            match std::fs::read_to_string(path)
+                                .map_err(|error| error.to_string())
+                                .and_then(|text| {
+                                    toml::from_str::<pgx_ui::theme::Theme>(&text)
+                                        .map_err(|error| error.to_string())
+                                }) {
+                                Ok(theme) => {
+                                    self.theme = theme.clone();
+                                    self.custom_theme = Some(theme);
+                                    self.theme_name = "custom".into();
+                                    self.status_message = format!("theme imported: {path}");
+                                    self.persist_settings();
+                                }
+                                Err(error) => {
+                                    self.status_message = format!("theme import failed: {error}")
+                                }
+                            }
+                        }
+                    }
+                    "edit" | "set" => {
+                        let key = theme_parts.next().unwrap_or("");
+                        let value = theme_parts.next().unwrap_or("");
+                        if key.is_empty() || value.is_empty() {
+                            self.status_message = "usage: :theme edit <component> <value>".into();
+                        } else {
+                            let mut theme = self.theme.clone();
+                            if theme.set_component(key, value) {
+                                self.theme = theme.clone();
+                                self.custom_theme = Some(theme);
+                                self.theme_name = "custom".into();
+                                self.status_message = format!("palette updated: {key} = {value}");
+                                self.persist_settings();
+                            } else {
+                                self.status_message = format!("unknown theme component: {key}");
+                            }
+                        }
+                    }
+                    name => self.reduce(Action::SetTheme(name.to_owned())),
                 }
             }
             "set" => {
@@ -2734,11 +4743,13 @@ impl AppState {
                         self.read_only = true;
                         self.pending_read_only = Some(true);
                         self.status_message = "read-only: on".into();
+                        self.persist_settings();
                     }
                     ("read-only" | "readonly", "off" | "false" | "0") => {
                         self.read_only = false;
                         self.pending_read_only = Some(false);
                         self.status_message = "read-only: off".into();
+                        self.persist_settings();
                     }
                     ("expand" | "expanded", "on" | "true" | "1") => {
                         self.grid.expanded = true;
@@ -2749,16 +4760,74 @@ impl AppState {
                         self.status_message = "expanded: off".into();
                     }
                     ("wrap", value) if !value.is_empty() => {
-                        self.pager.wrap = matches!(value, "on" | "true" | "1");
-                        self.status_message = format!("wrap: {value}");
+                        let on = matches!(value, "on" | "true" | "1");
+                        self.pager.wrap = on;
+                        self.editor.wrap = on;
+                        self.status_message = format!("wrap: {}", if on { "on" } else { "off" });
+                    }
+                    ("ws" | "whitespace", value) if !value.is_empty() => {
+                        let on = matches!(value, "on" | "true" | "1");
+                        self.editor.show_whitespace = on;
+                        self.status_message =
+                            format!("whitespace: {}", if on { "on" } else { "off" });
+                    }
+                    ("regex", value) if !value.is_empty() => {
+                        let on = matches!(value, "on" | "true" | "1");
+                        self.editor_search_regex = on;
+                        self.status_message =
+                            format!("regex search: {}", if on { "on" } else { "off" });
                     }
                     ("confirm-dangerous" | "confirm_dangerous", "on" | "true" | "1") => {
                         self.confirm_dangerous = true;
                         self.status_message = "confirm dangerous: on".into();
+                        self.persist_settings();
                     }
                     ("confirm-dangerous" | "confirm_dangerous", "off" | "false" | "0") => {
                         self.confirm_dangerous = false;
                         self.status_message = "confirm dangerous: off".into();
+                        self.persist_settings();
+                    }
+                    ("zebra", "on" | "true" | "1") => {
+                        self.grid.zebra = true;
+                        self.status_message = "zebra stripes: on".into();
+                        self.persist_settings();
+                    }
+                    ("zebra", "off" | "false" | "0") => {
+                        self.grid.zebra = false;
+                        self.status_message = "zebra stripes: off".into();
+                        self.persist_settings();
+                    }
+                    ("rownum" | "rownums" | "row-numbers", "on" | "true" | "1") => {
+                        self.grid.show_rownums = true;
+                        self.status_message = "row numbers: on".into();
+                        self.persist_settings();
+                    }
+                    ("rownum" | "rownums" | "row-numbers", "off" | "false" | "0") => {
+                        self.grid.show_rownums = false;
+                        self.status_message = "row numbers: off".into();
+                        self.persist_settings();
+                    }
+                    ("filter-only" | "filter_only", "on" | "true" | "1") => {
+                        self.grid.filter_only = true;
+                        self.status_message = "row filter: on".into();
+                        self.clamp_grid();
+                    }
+                    ("filter-only" | "filter_only", "off" | "false" | "0") => {
+                        self.grid.filter_only = false;
+                        self.status_message = "row filter: off".into();
+                        self.clamp_grid();
+                    }
+                    ("casual" | "casual-editing", "on" | "true" | "1") => {
+                        self.casual_editing = true;
+                        self.editor.set_mode(EditorMode::Normal);
+                        self.status_message = "casual editing: on".into();
+                        self.persist_settings();
+                    }
+                    ("casual" | "casual-editing", "off" | "false" | "0") => {
+                        self.casual_editing = false;
+                        self.editor.set_mode(EditorMode::Normal);
+                        self.status_message = "casual editing: off".into();
+                        self.persist_settings();
                     }
                     ("", _) => self.status_message = "usage: :set <key> <value>".into(),
                     (key, "") => self.status_message = format!("usage: :set {key} <value>"),
@@ -2767,8 +4836,81 @@ impl AppState {
                     }
                 }
             }
-            "help" => self.help_open = true,
+            "help" => {
+                let rest = command.strip_prefix("help").unwrap_or("").trim();
+                if let Some(arg) = rest
+                    .strip_prefix("export")
+                    .or_else(|| rest.strip_prefix("md"))
+                {
+                    let path = match arg.trim() {
+                        "" => "pgx-help.md",
+                        value => value,
+                    };
+                    let text = pgx_ui::help::markdown_all(&self.keymap);
+                    match std::fs::write(path, text) {
+                        Ok(()) => self.status_message = format!("help exported to {path}"),
+                        Err(error) => self.status_message = format!("help export failed: {error}"),
+                    }
+                } else {
+                    self.help_tab = match rest.to_ascii_lowercase().as_str() {
+                        "commands" => pgx_ui::help::HelpTab::Commands,
+                        "schema" => pgx_ui::help::HelpTab::Schema,
+                        "cheat" | "shortcuts" => pgx_ui::help::HelpTab::Cheat,
+                        "keys" => pgx_ui::help::HelpTab::Keys,
+                        _ => self.help_tab,
+                    };
+                    self.help_open = true;
+                }
+            }
             "schema" | "map" | "graph" => self.reduce(Action::SchemaMapOpen),
+            "snippet" | "snippets" => {
+                let rest = command.strip_prefix(verb).unwrap_or("").trim();
+                let mut sub = rest.splitn(2, char::is_whitespace);
+                let action = sub.next().unwrap_or("");
+                let tail = sub.next().unwrap_or("").trim();
+                match action {
+                    "" | "list" => self.reduce(Action::PickerOpenSnippets),
+                    "add" | "set" => {
+                        let mut pieces = tail.splitn(2, char::is_whitespace);
+                        let name = pieces.next().unwrap_or("");
+                        let body = pieces.next().unwrap_or("").trim();
+                        match self.snippets.upsert(name, body, "") {
+                            Ok(()) => {
+                                let saved = if let Some(path) = &self.snippets_path {
+                                    self.snippets
+                                        .save_to_path(path)
+                                        .map(|_| true)
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                                self.status_message = if saved {
+                                    format!("snippet saved: {name}")
+                                } else {
+                                    format!("snippet added: {name} (not persisted)")
+                                };
+                            }
+                            Err(error) => self.status_message = error,
+                        }
+                    }
+                    "del" | "delete" | "remove" => {
+                        let name = tail.split_whitespace().next().unwrap_or("");
+                        if self.snippets.remove(name) {
+                            let _ = self
+                                .snippets_path
+                                .as_ref()
+                                .map(|path| self.snippets.save_to_path(path));
+                            self.status_message = format!("snippet removed: {name}");
+                        } else {
+                            self.status_message = format!("no such snippet: {name}");
+                        }
+                    }
+                    _ => {
+                        self.status_message =
+                            "usage: :snippet [list | add <name> <sql> | del <name>]".into();
+                    }
+                }
+            }
             "history" => self.reduce(Action::PickerOpenHistory),
             "sql" | "editor" => self.reduce(Action::PageSwitch(Page::Sql)),
             "connections" => self.reduce(Action::PageSwitch(Page::Connections)),
@@ -2935,12 +5077,16 @@ impl AppState {
 
     fn apply_db_event(&mut self, event: DbEvent) {
         match event {
-            DbEvent::Connected(label) => {
-                let previous_label = self.connection_label.clone();
-                let same_target = previous_label != "not connected" && previous_label == label;
+            DbEvent::Connected { label, identity } => {
+                let same_target = self.connection_identity != "not connected"
+                    && self.connection_identity == identity;
                 self.connected = true;
                 self.connection_lost = false;
+                self.reconnect_remaining = 0;
+                self.pending_reconnect = false;
+                self.last_connected_at = Some(now_secs());
                 self.connection_label = label;
+                self.connection_identity = identity;
                 self.txn = "idle".into();
                 self.status_message = "connected".into();
                 self.running = false;
@@ -2949,7 +5095,12 @@ impl AppState {
                 self.pending_tree_detail = None;
                 self.pending_tree_children = None;
                 self.pending_graph_refresh = false;
+                self.pending_catalog_refresh = false;
+                self.snippet_prompt = None;
                 self.pending_listen = None;
+                self.notifications.clear();
+                self.notify_filter.clear();
+                self.notifications_filtering = false;
                 self.pending_history = None;
                 self.pending_confirm = None;
                 self.pending_run = None;
@@ -3004,11 +5155,14 @@ impl AppState {
                 txn,
                 sql,
             } => {
-                self.record_history(elapsed, true);
+                let ddl = sql.as_deref().is_some_and(crate::guard::is_schema_ddl);
+                let rows: usize = sets.iter().map(|set| set.rows.len()).sum();
+                self.record_history(elapsed, true, None, Some(rows));
                 self.results = sets;
                 self.result_index = 0;
                 self.grid.sort = None;
                 self.grid.detail_mode = false;
+                self.grid.hidden_columns.clear();
                 self.grid.row = 0;
                 self.grid.col = 0;
                 self.grid.top = 0;
@@ -3019,13 +5173,21 @@ impl AppState {
                     self.result_sql = None;
                 }
                 if let Some(set) = self.results.first() {
-                    self.grid.ensure_widths(set.columns.len());
-                    self.clamp_grid();
+                    self.grid.fit_widths(set);
                 }
+                self.apply_saved_widths();
+                self.clamp_grid();
+                self.maybe_save_plan();
                 self.error_caret = None;
                 self.txn = txn_label(&txn);
-                self.status_message = self.run_status(elapsed);
+                let commit_status = self.finish_data_edit_commit(true);
+                self.status_message = commit_status.unwrap_or_else(|| self.run_status(elapsed));
                 self.running = false;
+                if ddl {
+                    self.catalog = CatalogSnapshot::default();
+                    self.completion.close();
+                    self.pending_catalog_refresh = true;
+                }
             }
             DbEvent::Error {
                 message,
@@ -3033,20 +5195,45 @@ impl AppState {
                 buffer_start,
                 txn,
             } => {
-                self.record_history(std::time::Duration::ZERO, false);
+                self.record_history(
+                    std::time::Duration::ZERO,
+                    false,
+                    Some(message.clone()),
+                    None,
+                );
+                self.finish_data_edit_commit(false);
+                self.results = vec![error_result_set(&message, std::time::Duration::ZERO)];
+                self.result_index = 0;
+                self.result_sql = None;
+                self.grid.sort = None;
+                self.grid.detail_mode = false;
+                self.grid.expanded = false;
+                self.grid.inspecting = false;
+                self.grid.hidden_columns.clear();
+                self.grid.row = 0;
+                self.grid.col = 1;
+                self.grid.top = 0;
+                self.grid.widths = vec![6, 60];
+                self.clamp_grid();
                 self.error_caret = position.map(|offset| buffer_start + offset);
-                self.status_message = format!("query failed: {message}");
+                let hint = pgx_db::error::suggestion(&message)
+                    .map(|hint| format!(" · hint: {hint}"))
+                    .unwrap_or_default();
+                self.status_message = format!("query failed: {message}{hint}");
                 self.txn = txn_label(&txn);
                 self.running = false;
             }
             DbEvent::Cancelled => {
+                self.finish_data_edit_commit(false);
                 self.status_message = "cancelled".into();
                 self.running = false;
             }
             DbEvent::Disconnected => {
                 self.connected = false;
                 self.connection_lost = true;
-                self.status_message = "connection lost — Enter to reconnect".into();
+                self.reconnect_remaining = 5;
+                self.status_message =
+                    "connection lost — retry in 5s · Enter to reconnect now".into();
                 self.running = false;
                 self.history_selected = 0;
                 self.history_top = 0;
@@ -3064,6 +5251,7 @@ impl AppState {
                 }
                 self.rebuild_tree_from_catalog();
                 self.rebuild_completion_snapshot();
+                self.pending_catalog_refresh = false;
             }
             DbEvent::CatalogChildren { parent_id, nodes } => {
                 self.apply_tree_children(&parent_id, nodes);
@@ -3107,7 +5295,15 @@ impl AppState {
                 cancelled,
                 output_file,
             } => {
-                self.record_history(elapsed, error.is_none() && !cancelled);
+                let rows = if sets.is_empty() {
+                    None
+                } else {
+                    Some(sets.iter().map(|set| set.rows.len()).sum())
+                };
+                let ddl = error.is_none()
+                    && !cancelled
+                    && last_sql.as_deref().is_some_and(crate::guard::is_schema_ddl);
+                self.record_history(elapsed, error.is_none() && !cancelled, error.clone(), rows);
                 self.vars = *vars;
                 self.output_file = output_file;
                 self.grid.null_text = self.vars.pset_null().to_owned();
@@ -3119,33 +5315,70 @@ impl AppState {
                         self.result_sql = Some(sql);
                     }
                 }
+                let mut sets = sets;
+                let error_last = error.is_some();
+                if let Some(message) = error.as_deref() {
+                    sets.push(error_result_set(message, elapsed));
+                }
                 if !sets.is_empty() {
                     self.results = sets;
-                    self.result_index = 0;
+                    self.result_index = if error_last {
+                        self.results.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
                     self.grid.sort = None;
                     self.grid.detail_mode = false;
+                    self.grid.inspecting = false;
+                    self.grid.hidden_columns.clear();
                     self.grid.row = 0;
-                    self.grid.col = 0;
+                    self.grid.col = if error_last { 1 } else { 0 };
                     self.grid.top = 0;
                     if !had_sql {
                         self.result_sql = None;
                     }
-                    if let Some(set) = self.results.first() {
-                        self.grid.ensure_widths(set.columns.len());
-                        self.clamp_grid();
+                    let columns = self
+                        .results
+                        .get(self.result_index)
+                        .map_or(0, |set| set.columns.len());
+                    self.grid.ensure_widths(columns);
+                    if error_last && columns >= 2 {
+                        self.grid.widths[0] = 6;
+                        self.grid.widths[1] = 60;
+                        self.grid.col = 1;
+                    } else {
+                        if let Some(set) = self.results.get(self.result_index) {
+                            self.grid.fit_widths(set);
+                        }
+                        self.apply_saved_widths();
                     }
+                    self.clamp_grid();
                 }
+                self.maybe_save_plan();
                 self.error_caret = None;
                 self.txn = txn_label(&txn);
                 self.running = false;
-                self.status_message = if cancelled {
+                let commit_status = self.finish_data_edit_commit(error.is_none() && !cancelled);
+                self.status_message = if let Some(status) = commit_status {
+                    status
+                } else if cancelled {
                     "cancelled".into()
                 } else {
                     match error {
-                        Some(message) => format!("query failed: {message}"),
+                        Some(message) => {
+                            let hint = pgx_db::error::suggestion(&message)
+                                .map(|hint| format!(" · hint: {hint}"))
+                                .unwrap_or_default();
+                            format!("query failed: {message}{hint}")
+                        }
                         None => self.run_status(elapsed),
                     }
                 };
+                if ddl {
+                    self.catalog = CatalogSnapshot::default();
+                    self.completion.close();
+                    self.pending_catalog_refresh = true;
+                }
             }
             DbEvent::WatchUpdate { sets, elapsed, txn } => {
                 self.results = sets;
@@ -3153,7 +5386,7 @@ impl AppState {
                 self.result_sql = None;
                 self.grid.detail_mode = false;
                 if let Some(set) = self.results.first() {
-                    self.grid.ensure_widths(set.columns.len());
+                    self.grid.fit_widths(set);
                     self.clamp_grid();
                 }
                 self.txn = txn_label(&txn);
@@ -3195,6 +5428,11 @@ impl AppState {
             }
             DbEvent::Notify { channel, payload } => {
                 self.toasts.show(&format!("{channel}: {payload}"), 15);
+                self.notifications.push(NotifyMessage { channel, payload });
+                if self.notifications.len() > 200 {
+                    let drop = self.notifications.len() - 200;
+                    self.notifications.drain(0..drop);
+                }
             }
         }
         self.dirty = true;
@@ -3322,33 +5560,84 @@ impl AppState {
     }
 
     fn editor_key(&mut self, key: Key) {
-        // Editor search prompt (started by / in normal mode).
+        // Editor search/replace prompt (started by / in normal mode).
         if self.editor_searching {
             match key {
+                Key::Ctrl('r') => {
+                    self.editor_search_regex = !self.editor_search_regex;
+                    self.refresh_editor_search_status();
+                }
+                Key::Tab => {
+                    self.editor_search_replacing = !self.editor_search_replacing;
+                    if self.editor_search_replacing {
+                        self.status_message = format!(
+                            "replace with: {}",
+                            if self.editor_search_replacement.is_empty() {
+                                "(empty)"
+                            } else {
+                                &self.editor_search_replacement
+                            }
+                        );
+                    } else {
+                        self.refresh_editor_search_status();
+                    }
+                }
                 Key::Char(ch) => {
-                    self.editor_search.push(ch);
-                    self.dirty = true;
+                    if self.editor_search_replacing {
+                        self.editor_search_replacement.push(ch);
+                    } else {
+                        self.editor_search.push(ch);
+                    }
+                    self.refresh_editor_search_status();
                 }
                 Key::Backspace => {
-                    self.editor_search.pop();
-                    self.dirty = true;
+                    if self.editor_search_replacing {
+                        self.editor_search_replacement.pop();
+                    } else {
+                        self.editor_search.pop();
+                    }
+                    self.refresh_editor_search_status();
                 }
                 Key::Enter => {
-                    if self.editor.search(&self.editor_search, true) {
-                        self.status_message = format!("found: {}", self.editor_search);
+                    if self.editor_search_replacing {
+                        match self.editor.replace_all(
+                            &self.editor_search,
+                            &self.editor_search_replacement,
+                            self.editor_search_regex,
+                        ) {
+                            Ok(count) if count > 0 => {
+                                self.status_message = format!("replaced {count} matches");
+                            }
+                            Ok(_) => self.status_message = "no matches".into(),
+                            Err(error) => self.status_message = format!("bad regex: {error}"),
+                        }
                     } else {
-                        self.status_message = format!("not found: {}", self.editor_search);
+                        match self.editor.search_with(
+                            &self.editor_search,
+                            true,
+                            self.editor_search_regex,
+                        ) {
+                            Ok(count) if count > 0 => {
+                                self.status_message =
+                                    format!("{count} matches · found: {}", self.editor_search);
+                            }
+                            Ok(_) => self.status_message = "no matches".into(),
+                            Err(error) => self.status_message = format!("bad regex: {error}"),
+                        }
                     }
                     self.editor_searching = false;
-                    self.dirty = true;
+                    self.editor_search_replacing = false;
                 }
                 Key::Esc => {
                     self.editor_searching = false;
+                    self.editor_search_replacing = false;
+                    self.editor_search_regex = false;
                     self.editor_search.clear();
-                    self.dirty = true;
+                    self.editor_search_replacement.clear();
                 }
                 _ => {}
             }
+            self.dirty = true;
             return;
         }
 
@@ -3369,9 +5658,35 @@ impl AppState {
                 Key::Delete => {
                     command::apply(&mut self.editor, Command::DeleteForward);
                 }
-                Key::Esc => self.editor.set_mode(EditorMode::Normal),
+                Key::Left => command::apply(&mut self.editor, Command::Motion(Motion::Left)),
+                Key::Right => command::apply(&mut self.editor, Command::Motion(Motion::Right)),
+                Key::Up => command::apply(&mut self.editor, Command::Motion(Motion::Up)),
+                Key::Down => command::apply(&mut self.editor, Command::Motion(Motion::Down)),
+                Key::Home => command::apply(&mut self.editor, Command::Motion(Motion::LineStart)),
+                Key::End => command::apply(&mut self.editor, Command::Motion(Motion::LineEnd)),
+                Key::Ctrl('a') => {
+                    command::apply(&mut self.editor, Command::Motion(Motion::LineStart));
+                }
+                Key::Ctrl('e') => {
+                    command::apply(&mut self.editor, Command::Motion(Motion::LineEnd));
+                }
+                Key::Esc => {
+                    if self.casual_editing {
+                        let head = self.editor.selection.head();
+                        self.editor
+                            .set_selection(pgx_edit::selection::Selection::point(head));
+                    }
+                    self.editor.set_mode(EditorMode::Normal);
+                }
                 _ => {}
             }
+            self.dirty = true;
+            return;
+        }
+
+        // Casual idle mode: Enter is the edit hotkey beside `i`/`a`/`o`.
+        if self.casual_editing && matches!(key, Key::Enter) {
+            command::apply(&mut self.editor, Command::InsertBefore);
             self.dirty = true;
             return;
         }
@@ -3406,6 +5721,9 @@ impl AppState {
             } else if matches!(command, Command::SearchStart) {
                 self.editor_searching = true;
                 self.editor_search.clear();
+                self.editor_search_regex = false;
+                self.editor_search_replacing = false;
+                self.editor_search_replacement.clear();
                 self.dirty = true;
             } else {
                 command::apply(&mut self.editor, command);
@@ -3415,6 +5733,29 @@ impl AppState {
         }
         self.dirty = true;
     }
+}
+
+/// Unique `{name}` placeholders in a snippet body, in first-seen order.
+fn snippet_placeholders(template: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let name = &after[..end];
+        if !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && !names.iter().any(|existing| existing == name)
+        {
+            names.push(name.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    names
 }
 
 /// The word being completed at the end of `text`: identifier characters
@@ -3430,8 +5771,227 @@ fn trailing_prefix(text: &str) -> String {
         .collect()
 }
 
+/// Result set that renders an error message in the last (`error`) column so
+/// it can be selected and copied like any other grid cell.
+fn error_result_set(message: &str, elapsed: std::time::Duration) -> ResultSet {
+    let mut set = ResultSet::new("error".into(), elapsed);
+    set.columns = vec!["kind".into(), "error".into()];
+    let lines: Vec<&str> = if message.is_empty() {
+        vec!["(empty error)"]
+    } else {
+        message.lines().collect()
+    };
+    for line in lines {
+        set.rows
+            .push(vec![Some("ERROR".into()), Some(line.to_owned())]);
+    }
+    if let Some(hint) = pgx_db::error::suggestion(message) {
+        set.rows.push(vec![Some("HINT".into()), Some(hint)]);
+    }
+    set
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn quote_table_ref(table: &str) -> String {
+    table
+        .split('.')
+        .map(|part| quote_identifier(part.trim().trim_matches('"')))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn format_row(row: &[Option<String>]) -> String {
+    row.iter()
+        .map(|cell| cell.clone().unwrap_or_else(|| "NULL".into()))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Stable FNV-1a hash of normalized SQL for persisted column widths.
+fn column_width_key(sql: &str) -> String {
+    let normalized = sql
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in normalized.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn compare_plan_text(before: &SavedPlan, after: &SavedPlan) -> String {
+    let before_lines: Vec<&str> = before.text.lines().collect();
+    let after_lines: Vec<&str> = after.text.lines().collect();
+    let mut remaining: HashMap<&str, usize> = HashMap::new();
+    for line in &after_lines {
+        *remaining.entry(line).or_insert(0) += 1;
+    }
+    let mut removed = Vec::new();
+    for line in &before_lines {
+        if let Some(count) = remaining.get_mut(line)
+            && *count > 0
+        {
+            *count -= 1;
+        } else {
+            removed.push(*line);
+        }
+    }
+    let mut added_remaining: HashMap<&str, usize> = HashMap::new();
+    for line in &before_lines {
+        *added_remaining.entry(line).or_insert(0) += 1;
+    }
+    let mut added = Vec::new();
+    for line in &after_lines {
+        if let Some(count) = added_remaining.get_mut(line)
+            && *count > 0
+        {
+            *count -= 1;
+        } else {
+            added.push(*line);
+        }
+    }
+    let mut out = format!(
+        "EXPLAIN comparison\nbefore: {} ({} lines)\nafter:  {} ({} lines)\n\n",
+        before.sql.chars().take(70).collect::<String>(),
+        before_lines.len(),
+        after.sql.chars().take(70).collect::<String>(),
+        after_lines.len()
+    );
+    out.push_str(&format!(
+        "removed {} lines, added {} lines\n\n",
+        removed.len(),
+        added.len()
+    ));
+    for line in removed.iter().take(40) {
+        out.push_str(&format!("- {line}\n"));
+    }
+    for line in added.iter().take(40) {
+        out.push_str(&format!("+ {line}\n"));
+    }
+    out
+}
+
+fn lineage_of(sql: &str) -> (Vec<String>, Vec<String>) {
+    const KEYWORDS: &[&str] = &[
+        "select",
+        "distinct",
+        "from",
+        "where",
+        "join",
+        "left",
+        "right",
+        "inner",
+        "outer",
+        "on",
+        "group",
+        "by",
+        "order",
+        "having",
+        "limit",
+        "offset",
+        "as",
+        "and",
+        "or",
+        "not",
+        "null",
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+        "with",
+        "insert",
+        "into",
+        "values",
+        "update",
+        "set",
+        "delete",
+        "returning",
+        "union",
+        "all",
+        "only",
+    ];
+    let mut tables: Vec<String> = Vec::new();
+    let mut columns: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, value: String| {
+        if !value.is_empty() && !list.contains(&value) {
+            list.push(value);
+        }
+    };
+    for statement in splitter::split(sql) {
+        let tokens: Vec<String> = statement
+            .sql
+            .split(|ch: char| {
+                ch.is_whitespace() || matches!(ch, ',' | ';' | '(' | ')' | '=' | '<' | '>')
+            })
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let lowers: Vec<String> = tokens.iter().map(|token| token.to_lowercase()).collect();
+        for (index, lower) in lowers.iter().enumerate() {
+            if matches!(lower.as_str(), "from" | "join" | "update" | "into")
+                && let Some(next) = tokens.get(index + 1)
+            {
+                let mut candidate = next.trim_matches(|ch: char| {
+                    matches!(ch, '"' | '\'' | ';' | ',' | ':' | '[' | ']')
+                });
+                if candidate.eq_ignore_ascii_case("only")
+                    && let Some(after) = tokens.get(index + 2)
+                {
+                    candidate = after.trim_matches(|ch: char| {
+                        matches!(ch, '"' | '\'' | ';' | ',' | ':' | '[' | ']')
+                    });
+                }
+                if !candidate.is_empty() && !KEYWORDS.contains(&candidate.to_lowercase().as_str()) {
+                    push_unique(&mut tables, candidate.to_owned());
+                }
+            }
+        }
+        if let Some(select_pos) = lowers.iter().position(|token| token == "select")
+            && let Some(from_pos) = lowers
+                .iter()
+                .enumerate()
+                .skip(select_pos + 1)
+                .find(|(_, t)| t.as_str() == "from")
+                .map(|(i, _)| i)
+        {
+            for token in tokens.iter().take(from_pos).skip(select_pos + 1) {
+                let lower = token.to_lowercase();
+                if KEYWORDS.contains(&lower.as_str()) {
+                    continue;
+                }
+                let cleaned =
+                    token.trim_matches(|ch: char| matches!(ch, '"' | '\'' | ';' | ',' | ':'));
+                if (cleaned.contains('.')
+                    || cleaned
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_alphabetic() || ch == '_'))
+                    && !cleaned.chars().all(|ch| ch.is_ascii_digit())
+                {
+                    push_unique(&mut columns, cleaned.to_owned());
+                }
+            }
+        }
+    }
+    (tables, columns)
 }
 
 /// `users` or `public.users` → `public.users` (best-effort: prepend the
@@ -3461,7 +6021,7 @@ fn to_candidate(item: pgx_db::completion::CompletionItem) -> pgx_ui::completion:
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, AppState, Mode};
+    use super::{Action, AppState, Mode, PickerMode};
     use pgx_db::config::SslMode;
     use pgx_db::exec::DbEvent;
     use pgx_ui::layout::Pane;
@@ -3561,6 +6121,9 @@ mod tests {
             at: 1_700_000_000,
             duration_ms: 3,
             success: true,
+            error: None,
+            rows: None,
+            pinned: false,
         });
         state.reduce(Action::HistoryOpen);
         assert_eq!(state.page, Page::Sql);
@@ -3609,6 +6172,46 @@ mod tests {
         assert!(state.grid.zebra);
         state.reduce(Action::SettingsToggle);
         assert!(!state.grid.zebra);
+    }
+
+    #[test]
+    fn settings_changes_persist_to_config_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgx-settings-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let path = dir.join("pgx").join("config.toml");
+        let mut state = AppState {
+            config_path: Some(path.clone()),
+            ..AppState::default()
+        };
+        state.settings_selected = 0;
+        state.reduce(Action::SettingsToggle);
+        state.settings_selected = 1;
+        state.reduce(Action::SettingsAdjust(2));
+        state.settings_selected = 3;
+        state.reduce(Action::SettingsToggle);
+        state.settings_selected = 4;
+        state.reduce(Action::SettingsToggle);
+        state.settings_selected = 5;
+        state.reduce(Action::SettingsToggle);
+        state.settings_selected = 6;
+        state.reduce(Action::SettingsToggle);
+        state.settings_selected = 7;
+        state.reduce(Action::SettingsToggle);
+        state.reduce(Action::SetTheme("nord".into()));
+
+        let saved = crate::config::Config::load_from_path(&path);
+        assert_eq!(saved.theme, "nord");
+        assert_eq!(saved.tree_width, state.layout.tree_width);
+        assert_eq!(saved.editor_width, state.layout.editor_width);
+        assert_eq!(saved.confirm_dangerous, state.confirm_dangerous);
+        assert_eq!(saved.read_only, state.read_only);
+        assert_eq!(saved.zebra, state.grid.zebra);
+        assert_eq!(saved.row_numbers, state.grid.show_rownums);
+        assert_eq!(saved.casual, state.casual_editing);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3940,6 +6543,190 @@ mod tests {
     }
 
     #[test]
+    fn snippet_placeholders_prompt_and_substitute() {
+        let mut state = AppState {
+            editor: pgx_edit::editor::EditorState::new(""),
+            ..AppState::default()
+        };
+        let mut snippets = pgx_db::snippets::Snippets::default();
+        snippets.snippets.insert(
+            "lookup".into(),
+            pgx_db::snippets::Snippet {
+                body: "select * from {schema}.{table} where id = {table}.id".into(),
+                description: "lookup".into(),
+            },
+        );
+        state.snippets = snippets;
+        state.reduce(Action::PickerOpenSnippets);
+        state.reduce(Action::PickerAccept);
+        assert_eq!(state.mode, Mode::Command);
+        assert_eq!(state.editor.buffer.text(), "");
+        assert_eq!(
+            state.snippet_prompt.as_ref().map(|p| p.current_name()),
+            Some("schema")
+        );
+        assert!(state.status_message.contains("{schema}"));
+        assert!(state.context_hints().contains("Enter next"));
+
+        for ch in "public".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert_eq!(state.mode, Mode::Command);
+        assert_eq!(state.command, "");
+        assert_eq!(
+            state.snippet_prompt.as_ref().map(|p| p.current_name()),
+            Some("table")
+        );
+        assert!(state.status_message.contains("{table}"));
+
+        for ch in "users".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert_eq!(state.mode, Mode::Normal);
+        assert!(state.snippet_prompt.is_none());
+        assert_eq!(
+            state.editor.buffer.text(),
+            "select * from public.users where id = users.id"
+        );
+    }
+
+    #[test]
+    fn snippet_placeholder_prompt_cancels_without_inserting() {
+        let mut state = AppState {
+            editor: pgx_edit::editor::EditorState::new(""),
+            ..AppState::default()
+        };
+        let mut snippets = pgx_db::snippets::Snippets::default();
+        snippets.snippets.insert(
+            "count".into(),
+            pgx_db::snippets::Snippet {
+                body: "select count(*) from {table}".into(),
+                description: "row count".into(),
+            },
+        );
+        state.snippets = snippets;
+        state.reduce(Action::PickerOpenSnippets);
+        state.reduce(Action::PickerAccept);
+        assert_eq!(state.mode, Mode::Command);
+        state.reduce(Action::CommandInsert('x'));
+        state.reduce(Action::SetMode(Mode::Normal));
+        assert_eq!(state.mode, Mode::Normal);
+        assert!(state.snippet_prompt.is_none());
+        assert!(state.command.is_empty());
+        assert_eq!(state.editor.buffer.text(), "");
+    }
+
+    #[test]
+    fn copy_actions_emit_toasts_and_update_clipboard() {
+        let mut state = AppState::default();
+        let mut set = pgx_db::result::ResultSet::new("select".into(), std::time::Duration::ZERO);
+        set.columns = vec!["a".into(), "b".into()];
+        set.rows = vec![vec![Some("1".into()), Some("x".into())]];
+        state.results = vec![set];
+        state.reduce(Action::GridCopyCell);
+        assert_eq!(state.status_message, "cell copied");
+        assert_eq!(state.pending_clipboard.as_deref(), Some("1"));
+        assert_eq!(state.toasts.text(), Some("cell copied"));
+        state.pending_clipboard = None;
+        state.reduce(Action::GridCopyRow);
+        assert_eq!(state.pending_clipboard.as_deref(), Some("1,x"));
+        assert_eq!(state.toasts.text(), Some("row copied"));
+        state.pending_clipboard = None;
+        state.reduce(Action::GridCopyFormat(pgx_db::export::Format::Csv));
+        assert!(
+            state
+                .toasts
+                .text()
+                .is_some_and(|text| text.starts_with("copied as"))
+        );
+        state.pending_clipboard = None;
+        state.history.record(pgx_db::history::HistoryEntry {
+            sql: "select 1".into(),
+            connection: "dev".into(),
+            at: 1,
+            duration_ms: 1,
+            success: true,
+            error: None,
+            rows: None,
+            pinned: false,
+        });
+        state.reduce(Action::HistoryCopy);
+        assert_eq!(state.pending_clipboard.as_deref(), Some("select 1"));
+        assert_eq!(state.toasts.text(), Some("copied SQL"));
+    }
+
+    #[test]
+    fn schema_ddl_invalidates_catalog_and_requests_refresh() {
+        let mut state = completion_state("select * from ", vec![table("public", "users")]);
+        state.completion.open = true;
+        assert!(!state.catalog.is_empty());
+        state.reduce(Action::DbEvent(DbEvent::Results {
+            sets: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+            txn: "Idle".into(),
+            sql: Some("drop table public.users;".into()),
+        }));
+        assert!(state.pending_catalog_refresh);
+        assert!(state.catalog.is_empty());
+        assert!(!state.completion.open);
+
+        let mut state = completion_state("select * from ", vec![table("public", "users")]);
+        state.reduce(Action::DbEvent(DbEvent::Results {
+            sets: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+            txn: "Idle".into(),
+            sql: Some("select * from public.users".into()),
+        }));
+        assert!(!state.pending_catalog_refresh);
+        assert!(!state.catalog.is_empty());
+
+        let mut state = completion_state("", vec![table("public", "users")]);
+        state.reduce(Action::DbEvent(DbEvent::BatchDone {
+            sets: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+            txn: "Idle".into(),
+            vars: Box::new(pgx_db::meta::Vars::default()),
+            error: None,
+            last_sql: Some("alter table public.users add column x int".into()),
+            cancelled: false,
+            output_file: None,
+        }));
+        assert!(state.pending_catalog_refresh);
+
+        let mut state = completion_state("", vec![table("public", "users")]);
+        state.reduce(Action::DbEvent(DbEvent::BatchDone {
+            sets: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+            txn: "Idle".into(),
+            vars: Box::new(pgx_db::meta::Vars::default()),
+            error: Some("boom".into()),
+            last_sql: Some("drop table public.users".into()),
+            cancelled: false,
+            output_file: None,
+        }));
+        assert!(!state.pending_catalog_refresh);
+    }
+
+    #[test]
+    fn history_uses_connection_identity_tag() {
+        let mut state = AppState {
+            connection_label: "postgres://ada:***@db:5432/app".into(),
+            connection_identity: "ada@db:5432/app?sslmode=require".into(),
+            ..AppState::default()
+        };
+        state.pending_history = Some(super::RunRequest {
+            sql: "select 1".into(),
+            start: 0,
+        });
+        state.record_history(std::time::Duration::from_millis(2), true, None, Some(1));
+        let entry = state.history.entries().last().expect("history entry");
+        assert_eq!(entry.connection, "ada@db:5432/app?sslmode=require");
+        assert_ne!(entry.connection, state.connection_label);
+    }
+
+    #[test]
     fn tree_expand_requests_children_and_shows_them() {
         let mut state = AppState {
             connected: true,
@@ -4060,6 +6847,43 @@ mod tests {
             state.editor.buffer.text(),
             "select 1;\nSELECT * FROM \"public\".\"users\" LIMIT 100;\n"
         );
+    }
+
+    #[test]
+    fn editor_horizontal_scroll_action_clamps() {
+        let mut state = AppState {
+            term_size: (40, 12),
+            editor: pgx_edit::editor::EditorState::new(&"x".repeat(200)),
+            ..AppState::default()
+        };
+        state
+            .editor
+            .set_selection(pgx_edit::selection::Selection::point(0));
+        state.reduce(Action::EditorScrollHorizontal(8));
+        assert_eq!(state.editor.left_col, 8);
+        state.reduce(Action::EditorScrollHorizontal(-100));
+        assert_eq!(state.editor.left_col, 0);
+        state.reduce(Action::EditorScrollHorizontal(1000));
+        assert!(state.editor.left_col > 100);
+    }
+
+    #[test]
+    fn tree_horizontal_scroll_action_clamps() {
+        let mut state = AppState {
+            term_size: (80, 24),
+            ..AppState::default()
+        };
+        state.tree.set_roots(vec![pgx_ui::tree::TreeNode {
+            id: "public.very_long_table_name".into(),
+            label: "very_long_table_name".into(),
+            leaf: true,
+            expanded: false,
+            children: Vec::new(),
+        }]);
+        state.reduce(Action::TreeScrollHorizontal(4));
+        assert_eq!(state.tree.left, 4);
+        state.reduce(Action::TreeScrollHorizontal(-100));
+        assert_eq!(state.tree.left, 0);
     }
 
     #[test]
@@ -4705,5 +7529,501 @@ mod tests {
     fn scenario_30_empty_buffer_is_general() {
         let state = completion_state("", vec![table("public", "users")]);
         assert!(labels(&state).contains(&"SELECT".to_owned()));
+    }
+
+    fn run_command(state: &mut AppState, command: &str) {
+        state.reduce(Action::SetMode(Mode::Command));
+        for ch in command.chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+    }
+
+    #[test]
+    fn startup_picker_selects_last_and_queues_saved_connection() {
+        use pgx_db::connections::SavedConnection;
+        let mut state = AppState::default();
+        state.connections.upsert(
+            SavedConnection::new(
+                "dev",
+                "localhost",
+                5432,
+                "dev",
+                None,
+                "devdb",
+                SslMode::Prefer,
+            )
+            .unwrap(),
+        );
+        state.connections.upsert(
+            SavedConnection::new(
+                "prod",
+                "db.internal",
+                5432,
+                "app",
+                None,
+                "prod",
+                SslMode::Require,
+            )
+            .unwrap(),
+        );
+        state.last_connection = Some("dev".into());
+        state.reduce(Action::PickerOpenStartup);
+        assert!(state.picker.open);
+        assert_eq!(state.picker_mode, PickerMode::Connections);
+        let selected = state.picker.selected_item().expect("selection");
+        assert_eq!(selected.value, "dev");
+        assert!(selected.label.contains('★'));
+        state.reduce(Action::PickerAccept);
+        assert!(!state.picker.open);
+        assert_eq!(
+            state
+                .pending_connect_saved
+                .as_ref()
+                .map(|e| e.name.as_str()),
+            Some("dev")
+        );
+        assert_eq!(state.last_connection.as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn editor_search_regex_count_replace_and_toggles() {
+        use pgx_edit::keymap::Key;
+        let mut state = AppState {
+            editor: pgx_edit::editor::EditorState::new("foo bar FOO baz"),
+            ..AppState::default()
+        };
+        state.editor.set_mode(pgx_edit::mode::Mode::Normal);
+        state.reduce(Action::EditorKey(Key::Char('/')));
+        assert!(state.editor_searching);
+        state.reduce(Action::EditorKey(Key::Ctrl('r')));
+        assert!(state.editor_search_regex);
+        for ch in "f.o".chars() {
+            state.reduce(Action::EditorKey(Key::Char(ch)));
+        }
+        assert!(
+            state.status_message.contains("2 matches"),
+            "{}",
+            state.status_message
+        );
+        assert!(state.status_message.contains("regex"));
+        // Search finds the first match.
+        state.reduce(Action::EditorKey(Key::Enter));
+        assert!(!state.editor_searching);
+        assert_eq!(state.editor.selection.range(), (0, 3));
+        // Replace prompt: pattern then Tab replacement, Enter apply.
+        state.reduce(Action::EditorKey(Key::Char('/')));
+        state.reduce(Action::EditorKey(Key::Ctrl('r')));
+        for ch in "f.o".chars() {
+            state.reduce(Action::EditorKey(Key::Char(ch)));
+        }
+        state.reduce(Action::EditorKey(Key::Tab));
+        assert!(state.editor_search_replacing);
+        state.reduce(Action::EditorKey(Key::Char('X')));
+        state.reduce(Action::EditorKey(Key::Enter));
+        assert_eq!(state.editor.buffer.text(), "X bar X baz");
+        assert!(state.status_message.contains("replaced 2 matches"));
+        // Command API honors regex toggle and can format.
+        state.editor.set_mode(pgx_edit::mode::Mode::Normal);
+        run_command(&mut state, "replace X Y");
+        assert_eq!(state.editor.buffer.text(), "Y bar Y baz");
+        run_command(&mut state, "set regex off");
+        run_command(&mut state, "replace Y Z");
+        assert_eq!(state.editor.buffer.text(), "Z bar Z baz");
+    }
+
+    #[test]
+    fn editor_format_whitespace_wrap_and_file_commands() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgx-editor-files-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = dir.join("init.sql");
+        std::fs::write(&init, "select id, name from users where active = true;\n").unwrap();
+        let mut state = AppState {
+            connected: true,
+            editor: pgx_edit::editor::EditorState::new(""),
+            ..AppState::default()
+        };
+        run_command(&mut state, &format!("open {}", init.display()));
+        assert_eq!(
+            state.editor.buffer.text(),
+            "select id, name from users where active = true;\n"
+        );
+        assert_eq!(
+            state.tabs.active_tab().map(|t| t.name.as_str()),
+            Some("init.sql")
+        );
+        run_command(&mut state, "rename init");
+        assert_eq!(
+            state.tabs.active_tab().map(|t| t.name.as_str()),
+            Some("init")
+        );
+        run_command(&mut state, "format");
+        assert_eq!(
+            state.editor.buffer.text(),
+            "SELECT id, name\nFROM users\nWHERE active = true;\n"
+        );
+        let out = dir.join("out.sql");
+        run_command(&mut state, &format!("write {}", out.display()));
+        assert!(out.exists());
+        run_command(&mut state, "set ws on");
+        assert!(state.editor.show_whitespace);
+        run_command(&mut state, "set wrap on");
+        assert!(state.editor.wrap);
+        // runfile opens and queues the whole buffer for execution.
+        let run = dir.join("runme.sql");
+        std::fs::write(&run, "select 42;\n").unwrap();
+        run_command(&mut state, &format!("runfile {}", run.display()));
+        assert_eq!(state.editor.buffer.text(), "select 42;\n");
+        assert_eq!(
+            state.pending_run.as_ref().map(|r| r.sql.as_str()),
+            Some("select 42;\n")
+        );
+        assert!(state.running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grid_column_picker_hides_and_widths_persist() {
+        let mut state = AppState {
+            results: vec![{
+                let mut set =
+                    pgx_db::result::ResultSet::new("SELECT 1".into(), std::time::Duration::ZERO);
+                set.columns = vec!["id".into(), "name".into(), "spare".into()];
+                set.rows = vec![vec![Some("1".into()), Some("Ada".into()), None]];
+                set
+            }],
+            result_sql: Some("select id, name, spare from public.users".into()),
+            ..AppState::default()
+        };
+        state.grid.ensure_widths(3);
+        state.reduce(Action::PickerOpenColumns);
+        assert_eq!(state.picker_mode, PickerMode::Columns);
+        assert!(state.picker.items[0].label.starts_with("[x]"));
+        state.picker.selected = 1;
+        state.reduce(Action::PickerAccept);
+        assert!(state.grid.hidden_columns.contains(&1));
+        assert_eq!(state.picker_mode, PickerMode::Columns, "picker stays open");
+        state.reduce(Action::PickerCancel);
+        assert!(!state.picker.open);
+
+        state.reduce(Action::GridResize { col: 0, delta: 4 });
+        let key = super::column_width_key("select id, name, spare from public.users");
+        let saved = state.column_widths.get(&key).cloned().unwrap();
+        assert_eq!(saved[0], state.grid.widths[0]);
+        // New results for the same query restore saved widths.
+        let widths = state.grid.widths.clone();
+        state.grid.widths.clear();
+        state.reduce(Action::DbEvent(DbEvent::Results {
+            sets: vec![{
+                let mut set =
+                    pgx_db::result::ResultSet::new("SELECT 1".into(), std::time::Duration::ZERO);
+                set.columns = vec!["id".into(), "name".into(), "spare".into()];
+                set.rows = Vec::new();
+                set
+            }],
+            elapsed: std::time::Duration::ZERO,
+            txn: "Idle".into(),
+            sql: Some("select id, name, spare from public.users".into()),
+        }));
+        assert_eq!(state.grid.widths, widths);
+    }
+
+    #[test]
+    fn help_tabs_export_and_theme_gallery_preview() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgx-help-export-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::default();
+        state.reduce(Action::HelpOpen);
+        state.reduce(Action::HelpTab(pgx_ui::help::HelpTab::Commands));
+        assert_eq!(state.help_tab, pgx_ui::help::HelpTab::Commands);
+        state.reduce(Action::HelpNextTab(false));
+        assert_eq!(state.help_tab, pgx_ui::help::HelpTab::Schema);
+        state.reduce(Action::HelpNextTab(true));
+        assert_eq!(state.help_tab, pgx_ui::help::HelpTab::Commands);
+        let path = dir.join("help.md");
+        run_command(&mut state, &format!("help export {}", path.display()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("## Keys"), "{text}");
+        assert!(text.contains("## Commands"), "{text}");
+        assert!(text.contains(":runfile"), "{text}:runfile");
+        // Theme gallery previews on move and restores on Esc.
+        state.reduce(Action::PickerOpenThemes);
+        assert_eq!(state.theme_name, "vscode");
+        state.reduce(Action::PickerMove(true));
+        assert_eq!(state.theme_name, "petrol");
+        state.reduce(Action::PickerCancel);
+        assert_eq!(state.theme_name, "vscode");
+        state.reduce(Action::PickerOpenThemes);
+        state.reduce(Action::PickerMove(true));
+        state.reduce(Action::PickerAccept);
+        assert_eq!(state.theme_name, "petrol");
+        assert!(state.theme_preview_original.is_none());
+        // Palette editor and theme import persist a custom theme.
+        run_command(&mut state, "theme edit accent #123456");
+        assert_eq!(state.theme_name, "custom");
+        assert_eq!(state.theme.accent, "#123456");
+        assert!(state.custom_theme.is_some());
+        state.reduce(Action::PickerOpenThemes);
+        assert!(state.picker.items.iter().any(|item| item.value == "custom"));
+        state.reduce(Action::PickerCancel);
+        let theme_path = dir.join("custom-theme.toml");
+        std::fs::write(&theme_path, "accent = \"#abcdef\"\n").unwrap();
+        run_command(
+            &mut state,
+            &format!("theme import {}", theme_path.display()),
+        );
+        assert_eq!(state.theme_name, "custom");
+        assert_eq!(state.theme.accent, "#abcdef");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plans_history_compare_and_lineage() {
+        let mut state = AppState {
+            connected: true,
+            ..AppState::default()
+        };
+        let plan_result = |text: &str| {
+            let mut set =
+                pgx_db::result::ResultSet::new("EXPLAIN".into(), std::time::Duration::ZERO);
+            set.columns = vec!["QUERY PLAN".into()];
+            set.rows = text
+                .lines()
+                .map(|line| vec![Some(line.to_owned())])
+                .collect();
+            vec![set]
+        };
+        state.reduce(Action::DbEvent(DbEvent::Results {
+            sets: plan_result(
+                "Seq Scan on users  (cost=0.00..1.00 rows=1 width=4) (actual time=0.01..0.02 rows=1 loops=1)\nPlanning Time: 0.1 ms",
+            ),
+            elapsed: std::time::Duration::from_millis(1),
+            txn: "Idle".into(),
+            sql: Some("EXPLAIN (ANALYZE) SELECT * FROM users".into()),
+        }));
+        state.reduce(Action::DbEvent(DbEvent::Results {
+            sets: plan_result(
+                "Index Scan using users_pkey on users  (cost=0.15..8.17 rows=1 width=4) (actual time=0.02..0.03 rows=1 loops=1)\nPlanning Time: 0.2 ms",
+            ),
+            elapsed: std::time::Duration::from_millis(1),
+            txn: "Idle".into(),
+            sql: Some("EXPLAIN (ANALYZE) SELECT * FROM users WHERE id = 1".into()),
+        }));
+        assert_eq!(state.saved_plans.len(), 2);
+        state.reduce(Action::ComparePlans);
+        assert!(state.pager.open);
+        let text = state.pager.text.clone();
+        assert!(text.contains("EXPLAIN comparison"), "{text}");
+        assert!(text.contains("+ "), "{text}");
+        assert!(text.contains("- "), "{text}");
+        state.reduce(Action::PagerClose);
+        state.reduce(Action::PickerOpenPlans);
+        assert_eq!(state.picker_mode, PickerMode::Plans);
+        assert_eq!(state.picker.items.len(), 2);
+        state.reduce(Action::PickerAccept);
+        assert!(state.results[0].columns[0] == "QUERY PLAN");
+        state.reduce(Action::DbEvent(DbEvent::Results {
+            sets: plan_result("Seq Scan on users"),
+            elapsed: std::time::Duration::ZERO,
+            txn: "Idle".into(),
+            sql: Some("EXPLAIN SELECT * FROM users WHERE name = 'Ada'".into()),
+        }));
+        state.reduce(Action::ShowLineage);
+        assert!(state.pager.open);
+        let lineage = state.pager.text.clone();
+        assert!(lineage.contains("users"), "{lineage}");
+        assert!(lineage.contains("name"), "{lineage}");
+    }
+
+    #[test]
+    fn pinned_results_browse_and_compare() {
+        let mut state = AppState {
+            results: vec![{
+                let mut set =
+                    pgx_db::result::ResultSet::new("SELECT 2".into(), std::time::Duration::ZERO);
+                set.columns = vec!["id".into(), "name".into()];
+                set.rows = vec![
+                    vec![Some("1".into()), Some("Ada".into())],
+                    vec![Some("2".into()), Some("Grace".into())],
+                ];
+                set
+            }],
+            result_sql: Some("select id, name from users".into()),
+            ..AppState::default()
+        };
+        state.reduce(Action::GridPinResult);
+        assert_eq!(state.pinned_results.len(), 1);
+        assert_eq!(state.toasts.text(), Some("result pinned"));
+        state.results[0].rows.pop();
+        state.results[0].rows[0][1] = Some("Changed".into());
+        run_command(&mut state, "compare");
+        assert!(state.pager.open);
+        let text = state.pager.text.clone();
+        assert!(text.contains("pinned:"), "{text}");
+        assert!(text.contains("Ada"), "{text}");
+        assert!(text.contains("Changed"), "{text}");
+        state.reduce(Action::PagerClose);
+        state.reduce(Action::PickerOpenPinned);
+        assert_eq!(state.picker_mode, PickerMode::PinnedResults);
+        state.reduce(Action::PickerAccept);
+        assert_eq!(state.results[0].rows.len(), 2);
+        assert_eq!(state.results[0].rows[0][1].as_deref(), Some("Ada"));
+    }
+
+    #[test]
+    fn inline_edit_stage_rollback_delete_insert_and_commit() {
+        let mut state = AppState {
+            connected: true,
+            results: vec![{
+                let mut set =
+                    pgx_db::result::ResultSet::new("SELECT 2".into(), std::time::Duration::ZERO);
+                set.columns = vec!["id".into(), "name".into()];
+                set.rows = vec![
+                    vec![Some("1".into()), Some("Ada".into())],
+                    vec![Some("2".into()), Some("Grace".into())],
+                ];
+                set
+            }],
+            result_sql: Some("select id, name from public.users".into()),
+            ..AppState::default()
+        };
+        state.grid.ensure_widths(2);
+        state.grid.col = 1;
+        state.reduce(Action::DataEditCell);
+        assert_eq!(state.mode, Mode::Command);
+        assert!(state.data_edit_prompt.is_some());
+        for ch in "Ada2".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert_eq!(state.mode, Mode::Normal);
+        assert_eq!(state.data_edits.len(), 1);
+        assert_eq!(
+            state.data_edits[0].sql,
+            "UPDATE \"public\".\"users\" SET \"name\" = 'Ada2' WHERE \"id\" = '1'"
+        );
+        assert_eq!(state.results[0].rows[0][1].as_deref(), Some("Ada2"));
+        // Empty input stages NULL.
+        state.reduce(Action::DataEditCell);
+        state.reduce(Action::CommandSubmit);
+        assert_eq!(state.results[0].rows[0][1], None);
+        assert!(state.data_edits[1].sql.contains("SET \"name\" = NULL"));
+        // Rollback restores both edits.
+        state.reduce(Action::DataEditRollback);
+        assert!(state.data_edits.is_empty());
+        assert_eq!(state.results[0].rows[0][1].as_deref(), Some("Ada"));
+
+        // Delete row and rollback restores it.
+        state.grid.row = 1;
+        state.reduce(Action::DataDeleteRow);
+        assert_eq!(state.results[0].rows.len(), 1);
+        assert!(
+            state.data_edits[0]
+                .sql
+                .starts_with("DELETE FROM \"public\".\"users\"")
+        );
+        state.reduce(Action::DataEditRollback);
+        assert_eq!(state.results[0].rows.len(), 2);
+
+        // Insert row command stages SQL; commit queues a transaction.
+        run_command(&mut state, "insert-row id=3 name=Linus");
+        assert_eq!(state.data_edits.len(), 1);
+        assert!(
+            state.data_edits[0]
+                .sql
+                .contains("INSERT INTO \"public\".\"users\"")
+        );
+        state.grid.row = 0;
+        state.grid.col = 1;
+        state.reduce(Action::DataEditCell);
+        for ch in "Ada3".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        state.reduce(Action::DataEditCommit);
+        let run = state.pending_run.as_ref().expect("commit queued");
+        assert!(run.sql.starts_with("BEGIN;\n"), "{}", run.sql);
+        assert!(run.sql.contains("INSERT INTO"), "{}", run.sql);
+        assert!(run.sql.ends_with("COMMIT;"), "{}", run.sql);
+        assert!(state.data_edit_commit_running);
+        state.reduce(Action::DbEvent(DbEvent::Results {
+            sets: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+            txn: "Idle".into(),
+            sql: None,
+        }));
+        assert!(state.data_edits.is_empty());
+        assert!(!state.data_edit_commit_running);
+        assert!(state.status_message.contains("edits committed"));
+
+        // Read-only refuses edits.
+        state.read_only = true;
+        state.reduce(Action::DataEditCell);
+        assert!(state.data_edit_prompt.is_none());
+        assert!(state.status_message.contains("read-only"));
+    }
+
+    #[test]
+    fn reconnect_countdown_error_assistant_and_palette_hints() {
+        let mut state = AppState::default();
+        state.reduce(Action::DbEvent(DbEvent::Connected {
+            label: "postgres://u:***@h/db".into(),
+            identity: "u@h:5432/db?sslmode=prefer".into(),
+        }));
+        assert!(state.last_connected_at.is_some());
+        state.reduce(Action::DbEvent(DbEvent::Disconnected));
+        assert!(state.connection_lost);
+        assert_eq!(state.reconnect_remaining, 5);
+        for _ in 0..4 {
+            state.reduce(Action::ReconnectTick);
+        }
+        assert_eq!(state.reconnect_remaining, 1);
+        assert!(state.connection_lost);
+        state.reduce(Action::ReconnectTick);
+        assert!(!state.connection_lost);
+        assert!(state.pending_reconnect);
+        // Error assistant adds a copyable HINT row and status hint.
+        state.reduce(Action::DbEvent(DbEvent::Error {
+            message: "password authentication failed for user \"pgx\"".into(),
+            position: None,
+            buffer_start: 0,
+            txn: "Idle".into(),
+        }));
+        assert_eq!(state.results[0].columns, vec!["kind", "error"]);
+        assert!(
+            state.results[0]
+                .rows
+                .iter()
+                .any(|row| row[0].as_deref() == Some("HINT"))
+        );
+        assert!(
+            state.status_message.contains("hint:"),
+            "{}",
+            state.status_message
+        );
+        // Palette has key hints and context-aware result commands first.
+        state.focus = Pane::Results;
+        state.reduce(Action::PickerOpenCommands);
+        assert!(state.picker.items.iter().any(|item| item.hint == "Space r"));
+        let first = &state.picker.items[0].value;
+        assert!(
+            first.starts_with("copy_")
+                || first.starts_with("export_")
+                || matches!(
+                    first.as_str(),
+                    "columns" | "pin_result" | "compare_plans" | "lineage"
+                ),
+            "unexpected first palette item: {first}"
+        );
     }
 }

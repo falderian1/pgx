@@ -21,6 +21,8 @@ pub struct PickerItem {
     pub value: String,
     /// Preview/detail shown under the list (right column or second line).
     pub preview: String,
+    /// Optional key hint shown on the right of the row.
+    pub hint: String,
 }
 
 /// Picker state: query, ranked items, selection.
@@ -144,7 +146,7 @@ impl PickerState {
 
 /// Render the picker popup.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PickerState, theme: &Theme) {
-    let visible = area.height.saturating_sub(3) as usize;
+    let visible = area.height.saturating_sub(4) as usize;
     let mut lines = Vec::new();
     let start = state.selected.saturating_sub(visible.saturating_sub(1));
     for (position, index) in state.matches.iter().enumerate().skip(start).take(visible) {
@@ -155,10 +157,20 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PickerState, theme: &Th
         } else {
             Style::new().fg(theme.foreground())
         };
-        lines.push(Line::from(Span::styled(
-            format!(" {} ", pad_right(&truncate(&item.label, 30), 30)),
-            style,
-        )));
+        let label = format!(" {}", pad_right(&truncate(&item.label, 30), 30));
+        let available = usize::from(area.width.saturating_sub(2));
+        let line = if item.hint.is_empty() || available < 36 {
+            format!("{label} ")
+        } else {
+            let hint_w = UnicodeWidthStr::width(item.hint.as_str()).min(available);
+            let left_w = available.saturating_sub(hint_w + 2).min(label.len());
+            format!(
+                "{} {} ",
+                truncate(&label, left_w),
+                truncate(&item.hint, hint_w)
+            )
+        };
+        lines.push(Line::from(Span::styled(line, style)));
     }
     if let Some(item) = state.selected_item() {
         lines.push(Line::from(Span::styled(
@@ -169,6 +181,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PickerState, theme: &Th
             Style::new().fg(theme.muted()),
         )));
     }
+    lines.push(Line::from(Span::styled(
+        " ↑/↓ move · Enter accept · Esc cancel",
+        Style::new().fg(theme.muted()),
+    )));
 
     let widget = Paragraph::new(lines).block(
         Block::default()
@@ -225,11 +241,35 @@ mod tests {
                     label: (*label).to_owned(),
                     value: (*label).to_owned(),
                     preview: format!("preview of {label}"),
+                    hint: String::new(),
                 })
                 .collect(),
             "history",
         );
         state
+    }
+
+    #[test]
+    fn hint_renders_on_the_right_of_a_row() {
+        let mut state = super::PickerState::default();
+        state.set_items(
+            vec![super::PickerItem {
+                label: "run buffer".into(),
+                value: "run_buffer".into(),
+                preview: "Space R · run whole buffer".into(),
+                hint: "Space R".into(),
+            }],
+            "commands",
+        );
+        let rendered = crate::testing::render_to_string(40, 8, |frame| {
+            super::render(frame, frame.area(), &state, &crate::theme::Theme::default());
+        });
+        let row = rendered
+            .lines()
+            .find(|line| line.contains("run buffer"))
+            .unwrap_or("");
+        assert!(row.contains("run buffer"), "{rendered}");
+        assert!(row.contains("Space R"), "{rendered}");
     }
 
     #[test]
@@ -333,6 +373,7 @@ mod tests {
                 label: format!("select * from table_{i} where id = {i}"),
                 value: format!("select * from table_{i} where id = {i}"),
                 preview: format!("entry {i}"),
+                hint: String::new(),
             })
             .collect();
         let mut state = PickerState::default();

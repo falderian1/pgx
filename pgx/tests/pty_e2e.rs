@@ -225,28 +225,40 @@ impl Drop for Session {
 fn pty_drives_help_paste_resize_tiny_and_clean_quit() {
     let mut s = Session::spawn("smoke", 100, 30);
     s.wait_for("No results", Duration::from_secs(5));
-    assert!(s.screen().contains("NORMAL"), "{}", s.screen());
+    assert!(s.screen().contains("CASUAL"), "{}", s.screen());
     assert!(s.screen().contains("not connected"), "{}", s.screen());
     let raw = String::from_utf8_lossy(&s.raw);
     assert!(raw.contains("\x1b[?1049h"), "entered alternate screen");
     assert!(raw.contains("\x1b[?2004h"), "enabled bracketed paste");
 
-    s.send("?");
+    // Ctrl-p opens the command palette; help is reachable without modal keys.
+    s.send("\x10");
+    s.wait_for("commands:", Duration::from_secs(2));
+    s.send("help");
+    s.send("\r");
     assert!(s.screen().contains("pgx help"), "{}", s.screen());
     s.send("\x1b");
     assert!(s.screen().contains("No results"), "{}", s.screen());
 
-    s.send(":");
-    assert!(s.screen().contains("COMMAND"), "{}", s.screen());
-    s.send("theme\r");
-    s.wait_for("theme: vscode", Duration::from_secs(2));
+    // Theme entries are available from the palette too.
+    s.send("\x10");
+    s.send("theme: petrol");
+    s.send("\r");
+    s.wait_for("theme: petrol", Duration::from_secs(2));
 
-    s.send("i");
-    assert!(s.screen().contains("INSERT"), "{}", s.screen());
+    // Idle Space opens the which-key menu directly.
+    s.send(" ");
+    s.wait_for("Ctrl-Space while typing", Duration::from_secs(2));
+    s.send(" ");
+    s.wait_for("CASUAL", Duration::from_secs(2));
+
+    // Enter starts casual editing; Esc returns to idle where Space works.
+    s.send("\r");
+    s.wait_for("EDIT", Duration::from_secs(2));
     s.send("\x1b[200~select 42;\x1b[201~");
     assert!(s.screen().contains("select 42"), "{}", s.screen());
     s.send("\x1b");
-    assert!(s.screen().contains("NORMAL"), "{}", s.screen());
+    s.wait_for("CASUAL", Duration::from_secs(2));
 
     s.resize(60, 20);
     s.wait_for("No results", Duration::from_secs(2));
@@ -257,7 +269,8 @@ fn pty_drives_help_paste_resize_tiny_and_clean_quit() {
     s.resize(100, 30);
     s.wait_for("No results", Duration::from_secs(2));
 
-    s.send("q");
+    // Ctrl-c quits when idle even while casual text editing is active.
+    s.send("\x03");
     let status = s.wait_exit(Duration::from_secs(3));
     assert!(status.success(), "exit status {status:?}");
     let raw = String::from_utf8_lossy(&s.raw);

@@ -2,7 +2,7 @@
 source: pgx-ui/src/results.rs
 expression: rendered
 ---
-┌id────────────────────────────────────┐
+┌inspect · id · Esc close──────────────┐
 │1042                                  │
 │                                      │
 │                                      │

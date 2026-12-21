@@ -13,19 +13,6 @@ use std::{
 };
 use tokio_postgres::{CopyInSink, CopyOutStream};
 
-/// Stream `COPY (query) TO STDOUT` with CSV options into `path`.
-///
-/// Returns the number of chunks written. The query runs server-side; only
-/// one chunk is buffered at a time, so memory stays constant regardless
-/// of row count.
-pub async fn copy_query_to_csv(
-    connection: &DbConnection,
-    query: &str,
-    path: &Path,
-) -> Result<u64, DbError> {
-    copy_query_to_file(connection, query, path, crate::export::Format::Csv).await
-}
-
 /// Stream `COPY (query) TO STDOUT` in CSV or TSV with a header row.
 pub async fn copy_query_to_file(
     connection: &DbConnection,

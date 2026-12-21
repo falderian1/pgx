@@ -3,8 +3,8 @@ source: pgx-ui/src/pages.rs
 expression: rendered
 ---
 ┌connections─────────────────┐
-│ ● dev              ada@loca│
-│ ○ prod             bob@db.i│
+│ ● dev              ada@loc…│
+│ ○ prod             bob@db.…│
 │                            │
 │ n new · e edit · d delete  │
 └────────────────────────────┘

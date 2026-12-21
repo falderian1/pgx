@@ -5,10 +5,10 @@ expression: self.screen()
  pgx  Query  History  Connections  Settings  Schema      space menu · : commands
                      ─────────────                                              
 ┌connections───┐┌connections───────────────────────────────────────────────────┐
-│no saved conne││● current: postgres://pgx:***@localhost:55432/pgx_test        │
-│ press n to cr││  transaction: idle · read-only: no                           │
-│              ││                                                              │
-│              ││  (no saved connections — press n to create one)              │
+│no saved      ││● current: postgres://pgx:***@localhost:55432/pgx_test        │
+│connections   ││  transaction: idle · read-only: no                           │
+│press n to    ││                                                              │
+│create one    ││  (no saved connections — press n to create one)              │
 │              ││                                                              │
 │              ││  :conn add <url> · :connect <url> · :conn remove <name>      │
 │              ││                                                              │
@@ -24,5 +24,5 @@ expression: self.screen()
 │              ││                                                              │
 └──────────────┘└──────────────────────────────────────────────────────────────┘
  j/k move · Enter connect · n new · e edit · d delete · r reconnect             
- NORMAL  sidebar  idle  postgres://pgx:***@localhost:55432/p  3 rows            
+ NORMAL sidebar idle pgx@localhost:55432/pgx_test 3 rows                        
 :

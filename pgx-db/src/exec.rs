@@ -10,7 +10,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_postgres::{CancelToken, NoTls, SimpleQueryMessage, error::ErrorPosition};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -35,7 +34,12 @@ impl TlsConnector {
 
 #[derive(Debug, Clone)]
 pub enum DbEvent {
-    Connected(String),
+    Connected {
+        /// Masked connection string for display.
+        label: String,
+        /// Stable host/user/port/db/sslmode identity for history scoping.
+        identity: String,
+    },
     Results {
         sets: Vec<ResultSet>,
         elapsed: std::time::Duration,
@@ -106,9 +110,6 @@ pub enum DbEvent {
     /// Schema map tables/columns/foreign-key graph loaded in background.
     SchemaGraph(Box<crate::schema_graph::SchemaGraph>),
 }
-
-pub type DbEventSender = UnboundedSender<DbEvent>;
-pub type DbEventReceiver = UnboundedReceiver<DbEvent>;
 
 #[derive(Clone)]
 pub struct DbConnection {

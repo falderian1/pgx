@@ -41,6 +41,24 @@ impl Format {
             Self::Sql => "sql",
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+            Self::Json => "JSON",
+            Self::Ndjson => "NDJSON",
+            Self::Markdown => "Markdown",
+            Self::Sql => "SQL",
+        }
+    }
+}
+
+/// Render one result set to a clipboard/string buffer.
+pub fn format_set(set: &ResultSet, format: Format) -> String {
+    let mut out = Vec::new();
+    let _ = write_set(&mut out, set, format);
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Escape one value for a quoted text format (CSV/TSV).
@@ -245,33 +263,32 @@ fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Parse one RFC 4180 CSV line (used by the round-trip test).
-pub fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if in_quotes && chars.peek() == Some(&'"') => {
-                current.push('"');
-                chars.next();
-            }
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                fields.push(std::mem::take(&mut current));
-            }
-            _ => current.push(ch),
-        }
-    }
-    fields.push(current);
-    fields
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn parse_csv_line(line: &str) -> Vec<String> {
+        let mut fields = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' if in_quotes && chars.peek() == Some(&'"') => {
+                    current.push('"');
+                    chars.next();
+                }
+                '"' => in_quotes = !in_quotes,
+                ',' if !in_quotes => {
+                    fields.push(std::mem::take(&mut current));
+                }
+                _ => current.push(ch),
+            }
+        }
+        fields.push(current);
+        fields
+    }
 
     fn set() -> ResultSet {
         let mut set = ResultSet::new("SELECT 3".into(), Duration::from_millis(1));

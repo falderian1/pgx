@@ -17,6 +17,8 @@ pub struct BufferTab {
     pub text: String,
     /// Cursor character index, saved per buffer.
     pub cursor: usize,
+    /// File-backed buffer path, when opened/saved from disk.
+    pub path: Option<String>,
 }
 
 /// Tab bar state: ordered buffers plus the active index.
@@ -39,10 +41,6 @@ impl TabsState {
         self.tabs.get(self.active)
     }
 
-    pub fn active_text(&self) -> Option<&str> {
-        self.active_tab().map(|tab| tab.text.as_str())
-    }
-
     /// Create a new unnamed tab and switch to it.
     pub fn create(&mut self) -> usize {
         let index = self.tabs.len();
@@ -50,6 +48,7 @@ impl TabsState {
             name: format!("buffer {}", index + 1),
             text: String::new(),
             cursor: 0,
+            path: None,
         });
         self.active = index;
         index
@@ -70,6 +69,7 @@ impl TabsState {
                 tab.text.clear();
                 tab.cursor = 0;
                 tab.name = "buffer 1".into();
+                tab.path = None;
             }
             return 0;
         }
@@ -85,12 +85,6 @@ impl TabsState {
             tab.cursor = cursor;
         }
     }
-}
-
-/// Render the tab bar as a single line of `name` spans; the active tab is
-/// highlighted. Returns the rendered line content for tests.
-pub fn bar_labels(state: &TabsState) -> Vec<String> {
-    state.tabs.iter().map(|tab| tab.name.clone()).collect()
 }
 
 fn tab_width(tab: &BufferTab) -> u16 {
@@ -178,11 +172,11 @@ fn tab_spans(
             " ●",
             if active {
                 Style::new()
-                    .fg(theme.accent())
+                    .fg(theme.accent_text())
                     .bg(theme.background())
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::new().fg(theme.accent()).bg(theme.sidebar())
+                Style::new().fg(theme.accent_text()).bg(theme.sidebar())
             },
         ));
     }
@@ -292,7 +286,7 @@ pub fn tab_at(state: &TabsState, area: Rect, x: u16, y: u16) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TabsState, bar_labels};
+    use super::TabsState;
 
     #[test]
     fn create_switches_to_new_tab() {
@@ -335,7 +329,7 @@ mod tests {
         tabs.sync_active("select 1", 3);
         tabs.close_active();
         assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs.active_text(), Some(""));
+        assert_eq!(tabs.active_tab().map(|t| t.text.as_str()), Some(""));
     }
 
     #[test]
@@ -346,7 +340,7 @@ mod tests {
         tabs.create();
         tabs.sync_active("select 2", 2);
         tabs.switch(0);
-        assert_eq!(tabs.active_text(), Some("select 1"));
+        assert_eq!(tabs.active_tab().map(|t| t.text.as_str()), Some("select 1"));
         assert_eq!(tabs.active_tab().map(|t| t.cursor), Some(5));
     }
 
@@ -355,7 +349,8 @@ mod tests {
         let mut tabs = TabsState::default();
         tabs.create();
         tabs.create();
-        assert_eq!(bar_labels(&tabs), vec!["buffer 1", "buffer 2"]);
+        let names: Vec<&str> = tabs.tabs.iter().map(|tab| tab.name.as_str()).collect();
+        assert_eq!(names, vec!["buffer 1", "buffer 2"]);
     }
 
     #[test]

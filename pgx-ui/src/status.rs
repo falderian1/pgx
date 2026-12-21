@@ -19,16 +19,15 @@ pub fn render(
     details: &[&str],
     right: &str,
 ) {
-    let bar = Style::new()
-        .bg(theme.status())
-        .fg(ratatui::style::Color::White);
+    let bar = Style::new().bg(theme.status()).fg(theme.on_status());
     let chip = format!(" {} ", mode.to_uppercase());
-    let mut left = format!(" {focus} ");
+    let mut left = focus.to_owned();
     for detail in details {
         if detail.is_empty() {
             continue;
         }
-        left.push_str(&format!(" {detail} "));
+        left.push(' ');
+        left.push_str(detail);
     }
     let right_width = if right.is_empty() {
         0

@@ -20,6 +20,10 @@ pub struct EditorState {
     pub pending_operator: Option<Operator>,
     pub scroll: usize,
     pub left_col: usize,
+    /// Render spaces/tabs with visible glyphs.
+    pub show_whitespace: bool,
+    /// Soft-wrap long lines instead of clipping at the pane edge.
+    pub wrap: bool,
     undo: UndoStack<Snapshot>,
 }
 
@@ -34,6 +38,8 @@ impl EditorState {
             pending_operator: None,
             scroll: 0,
             left_col: 0,
+            show_whitespace: false,
+            wrap: false,
             undo: UndoStack::default(),
         }
     }
@@ -106,58 +112,123 @@ impl EditorState {
         }
     }
 
-    pub fn undo_len(&self) -> usize {
-        self.undo.len()
+    /// Replace the buffer text as one undoable edit.
+    pub fn set_text(&mut self, text: &str) {
+        self.begin_change();
+        let len = text.chars().count();
+        self.buffer = Buffer::new(text);
+        self.selection = Selection::point(len);
+    }
+
+    fn regex_matches(&self, pattern: &str, use_regex: bool) -> Result<Vec<(usize, usize)>, String> {
+        if pattern.is_empty() {
+            return Ok(Vec::new());
+        }
+        let source = if use_regex {
+            pattern.to_owned()
+        } else {
+            regex::escape(pattern)
+        };
+        let re = regex::RegexBuilder::new(&source)
+            .case_insensitive(true)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let text = self.buffer.text();
+        let mut matches = Vec::new();
+        for found in re.find_iter(&text) {
+            if found.start() == found.end() {
+                continue;
+            }
+            let start = text[..found.start()].chars().count();
+            let end = start + text[found.start()..found.end()].chars().count();
+            matches.push((start, end));
+        }
+        Ok(matches)
+    }
+
+    /// Number of matches for the pattern (literal or regex, case-insensitive).
+    pub fn search_count(&self, pattern: &str, use_regex: bool) -> Result<usize, String> {
+        Ok(self.regex_matches(pattern, use_regex)?.len())
+    }
+
+    /// Find the next/previous match, select it, and return total match count.
+    pub fn search_with(
+        &mut self,
+        pattern: &str,
+        forward: bool,
+        use_regex: bool,
+    ) -> Result<usize, String> {
+        let matches = self.regex_matches(pattern, use_regex)?;
+        let count = matches.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let (anchor, head) = self.selection.range();
+        let cursor = if anchor != head {
+            if forward { head } else { anchor }
+        } else {
+            head
+        };
+        let chosen = if forward {
+            matches
+                .iter()
+                .find(|(start, _)| *start >= cursor)
+                .or_else(|| matches.first())
+        } else {
+            matches
+                .iter()
+                .rev()
+                .find(|(_, end)| *end <= cursor)
+                .or_else(|| matches.last())
+        };
+        if let Some(&(start, end)) = chosen {
+            self.set_selection(Selection {
+                anchor: start,
+                head: end,
+            });
+        }
+        Ok(count)
+    }
+
+    /// Replace all matches; returns the number of replacements. Regex
+    /// replacements support `$1` capture references, literals are verbatim.
+    pub fn replace_all(
+        &mut self,
+        pattern: &str,
+        replacement: &str,
+        use_regex: bool,
+    ) -> Result<usize, String> {
+        let count = self.search_count(pattern, use_regex)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        let source = if use_regex {
+            pattern.to_owned()
+        } else {
+            regex::escape(pattern)
+        };
+        let re = regex::RegexBuilder::new(&source)
+            .case_insensitive(true)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let text = self.buffer.text();
+        let replaced = if use_regex {
+            re.replace_all(&text, replacement).into_owned()
+        } else {
+            re.replace_all(&text, regex::NoExpand(replacement))
+                .into_owned()
+        };
+        self.begin_change();
+        self.buffer = Buffer::new(&replaced);
+        self.selection = Selection::point(0);
+        Ok(count)
     }
 
     /// Find the next (`forward`) or previous literal occurrence of `needle`,
     /// wrapping around, and select it. Matching is case-insensitive.
     pub fn search(&mut self, needle: &str, forward: bool) -> bool {
-        if needle.is_empty() {
-            return false;
-        }
-        let text = self.buffer.text();
-        let mut hay = Vec::new();
-        let mut offsets = Vec::new();
-        for (char_index, ch) in text.chars().enumerate() {
-            for lower in ch.to_lowercase() {
-                hay.push(lower);
-                offsets.push(char_index);
-            }
-        }
-        let pat: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-        if pat.is_empty() || pat.len() > hay.len() {
-            return false;
-        }
-        let count = hay.len() - pat.len() + 1;
-        let (anchor, head) = self.selection.range();
-        // Clamp base to valid range
-        let start = if anchor != head {
-            if forward { head } else { anchor }
-        } else {
-            head
-        }
-        .min(count);
-        for step in 0..count {
-            let index = if forward {
-                (start + step) % count
-            } else {
-                (start + count - 1 - step) % count
-            };
-            if hay[index..index + pat.len()] == pat[..] {
-                let start_char = offsets[index];
-                let end_char = offsets
-                    .get(index + pat.len())
-                    .copied()
-                    .unwrap_or_else(|| text.chars().count());
-                self.set_selection(Selection {
-                    anchor: start_char,
-                    head: end_char.max(start_char),
-                });
-                return true;
-            }
-        }
-        false
+        self.search_with(needle, forward, false)
+            .is_ok_and(|count| count > 0)
     }
 }
 

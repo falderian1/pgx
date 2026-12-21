@@ -233,6 +233,9 @@ async fn run_sql_block(
             .unwrap_or(0),
         duration_ms: started.elapsed().as_millis() as u64,
         success: !failed,
+        error: None,
+        rows: None,
+        pinned: false,
     };
     sink.history.record(entry.clone());
     if let Some(path) = &sink.path {

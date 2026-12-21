@@ -16,6 +16,41 @@ pub enum DbError {
     Message(String),
 }
 
+/// Suggest a likely fix for a common PostgreSQL error message.
+pub fn suggestion(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    let hint = if lower.contains("password authentication failed")
+        || lower.contains("fe_sendauth")
+        || lower.contains("no password supplied")
+    {
+        "check the password, ~/.pgpass, PGPASSWORD, or the saved connection entry"
+    } else if lower.contains("no pg_hba.conf entry")
+        || lower.contains("ssl")
+        || lower.contains("server does not support ssl")
+    {
+        "check sslmode (disable/prefer/require/verify-full) and server SSL settings"
+    } else if lower.contains("does not exist") && lower.contains("database") {
+        "check the database name or create it first (CREATE DATABASE ...)"
+    } else if lower.contains("does not exist")
+        && (lower.contains("relation") || lower.contains("table"))
+    {
+        "check schema/search_path, table name quoting, or refresh the schema (r)"
+    } else if lower.contains("does not exist") && lower.contains("column") {
+        "check the column name/alias and refresh the schema (r)"
+    } else if lower.contains("syntax error") {
+        "check SQL around the caret: quotes, commas, and missing keywords"
+    } else if lower.contains("connection refused") || lower.contains("could not connect") {
+        "verify host/port and that PostgreSQL is running"
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        "server may be slow or unreachable; cancel with Ctrl-c or check network"
+    } else if lower.contains("duplicate key") || lower.contains("unique constraint") {
+        "a row with that key already exists; use ON CONFLICT or another key"
+    } else {
+        return None;
+    };
+    Some(hint.to_owned())
+}
+
 impl DbError {
     /// Build a plain-text error.
     pub fn msg(message: impl Into<String>) -> Self {
@@ -44,5 +79,21 @@ impl DbError {
             DbError::Message(message) => message.clone(),
             other => other.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suggestion;
+
+    #[test]
+    fn suggestions_cover_common_errors() {
+        assert!(suggestion("password authentication failed for user \"x\"").is_some());
+        assert!(suggestion("database \"app\" does not exist").is_some());
+        assert!(suggestion("relation \"users\" does not exist").is_some());
+        assert!(suggestion("syntax error at or near \"FROM\"").is_some());
+        assert!(suggestion("could not connect to server: Connection refused").is_some());
+        assert!(suggestion("no pg_hba.conf entry for host").is_some());
+        assert!(suggestion("weird internal error").is_none());
     }
 }

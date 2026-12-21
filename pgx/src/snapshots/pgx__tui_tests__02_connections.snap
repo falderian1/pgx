@@ -5,10 +5,10 @@ expression: self.screen()
  pgx  Query  History  Connections  Settings  Schema                          space menu · : commands
                      ─────────────                                                                  
 ┌connections───────┐┌connections───────────────────────────────────────────────────────────────────┐
-│no saved connectio││○ current: not connected                                                      │
-│ press n to create││  transaction: idle · read-only: no                                           │
-│                  ││                                                                              │
-│                  ││  (no saved connections — press n to create one)                              │
+│no saved          ││○ current: not connected                                                      │
+│connections       ││  transaction: idle · read-only: no                                           │
+│press n to create ││                                                                              │
+│one               ││  (no saved connections — press n to create one)                              │
 │                  ││                                                                              │
 │                  ││  :conn add <url> · :connect <url> · :conn remove <name>                      │
 │                  ││                                                                              │
@@ -30,5 +30,5 @@ expression: self.screen()
 │                  ││                                                                              │
 └──────────────────┘└──────────────────────────────────────────────────────────────────────────────┘
  j/k move · Enter connect · n new · e edit · d delete · r reconnect                                 
- NORMAL  sidebar  idle  not connected  ready                                                        
+ NORMAL sidebar idle not connected ready                                                            
 :

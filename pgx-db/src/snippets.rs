@@ -9,11 +9,11 @@
 //! description = "row count"
 //! ```
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, env, fs, path::PathBuf};
 
 /// One pinned snippet.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snippet {
     pub body: String,
     #[serde(default)]
@@ -21,7 +21,7 @@ pub struct Snippet {
 }
 
 /// Snippet set keyed by name.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snippets {
     #[serde(default)]
     pub snippets: HashMap<String, Snippet>,
@@ -47,6 +47,41 @@ impl Snippets {
 
     pub fn get(&self, name: &str) -> Option<&Snippet> {
         self.snippets.get(name)
+    }
+
+    pub fn upsert(&mut self, name: &str, body: &str, description: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        {
+            return Err("snippet name: letters, digits, - _ . only".into());
+        }
+        if body.trim().is_empty() {
+            return Err("snippet body is empty".into());
+        }
+        self.snippets.insert(
+            name.to_owned(),
+            Snippet {
+                body: body.trim().to_owned(),
+                description: description.trim().to_owned(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.snippets.remove(name).is_some()
+    }
+
+    pub fn save_to_path(&self, path: &PathBuf) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|error| error.to_string())?;
+        fs::write(path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
     }
 
     pub fn is_empty(&self) -> bool {

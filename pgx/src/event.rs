@@ -40,6 +40,12 @@ fn paste_actions(text: String, state: &AppState) -> Vec<Action> {
             .map(Action::GridSearchChar)
             .collect();
     }
+    if state.notifications_filtering {
+        return plain(&text)
+            .into_iter()
+            .map(Action::NotificationsFilterChar)
+            .collect();
+    }
     if state.tree_filtering {
         return plain(&text)
             .into_iter()
@@ -85,6 +91,7 @@ fn paste_actions(text: String, state: &AppState) -> Vec<Action> {
 fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     // Captured text inputs and modal overlays own their keys before any
     // pane/page shortcut (Ctrl-w, Alt-1..5, grid/tree/editor keymaps).
@@ -106,6 +113,17 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('c') if ctrl => vec![Action::GridCancel],
             KeyCode::Backspace => vec![Action::GridSearchBackspace],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::GridSearchChar(ch)],
+            _ => vec![Action::Tick],
+        };
+    }
+
+    if state.notifications_filtering {
+        return match key.code {
+            KeyCode::Enter => vec![Action::NotificationsFilterSubmit],
+            KeyCode::Esc => vec![Action::NotificationsFilterCancel],
+            KeyCode::Char('c') if ctrl => vec![Action::NotificationsFilterCancel],
+            KeyCode::Backspace => vec![Action::NotificationsFilterBackspace],
+            KeyCode::Char(ch) if !ctrl && !alt => vec![Action::NotificationsFilterChar(ch)],
             _ => vec![Action::Tick],
         };
     }
@@ -147,6 +165,8 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Enter => vec![Action::EditorKey(EditKey::Enter)],
             KeyCode::Esc => vec![Action::EditorKey(EditKey::Esc)],
             KeyCode::Char('c') if ctrl => vec![Action::EditorKey(EditKey::Esc)],
+            KeyCode::Char('r') if ctrl => vec![Action::EditorKey(EditKey::Ctrl('r'))],
+            KeyCode::Tab => vec![Action::EditorKey(EditKey::Tab)],
             KeyCode::Backspace => vec![Action::EditorKey(EditKey::Backspace)],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::EditorKey(EditKey::Char(ch))],
             _ => vec![],
@@ -202,6 +222,10 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             }
             KeyCode::Char('0') if !ctrl && !alt => Some(Action::SchemaMapReset),
             KeyCode::Char('f') if !ctrl && !alt => Some(Action::SchemaMapFit),
+            KeyCode::Char('c') if !ctrl && !alt => Some(Action::SchemaMapCycleFocus),
+            KeyCode::Char('e') if !ctrl && !alt => Some(Action::SchemaMapToggleEdgeLabels),
+            KeyCode::Char('v') if !ctrl && !alt => Some(Action::SchemaMapToggleLayout),
+            KeyCode::Char('t') if !ctrl && !alt => Some(Action::SchemaMapOpenInTree),
             KeyCode::Enter => Some(Action::SchemaMapQuery),
             KeyCode::Char('/') if !ctrl && !alt => Some(Action::SchemaMapFilterStart),
             KeyCode::Char('r') if !ctrl && !alt => Some(Action::TreeRefresh),
@@ -226,6 +250,12 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         }
         return match key.code {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => vec![Action::HelpClose],
+            KeyCode::Tab => vec![Action::HelpNextTab(false)],
+            KeyCode::BackTab => vec![Action::HelpNextTab(true)],
+            KeyCode::Char(ch @ '1'..='4') => {
+                let index = ch as usize - '1' as usize;
+                vec![Action::HelpTab(pgx_ui::help::HelpTab::ALL[index])]
+            }
             KeyCode::Char('/') => vec![Action::HelpSearchStart],
             KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
                 vec![Action::HelpScroll(1)]
@@ -324,6 +354,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('G') => Some(Action::HistorySelect(usize::MAX)),
             KeyCode::Enter => Some(Action::HistoryOpen),
             KeyCode::Char('y') => Some(Action::HistoryCopy),
+            KeyCode::Char('p') => Some(Action::HistoryTogglePin),
             KeyCode::Char('a') => Some(Action::HistoryToggleScope),
             KeyCode::Char('/') => Some(Action::HistoryFilterStart),
             KeyCode::Esc => Some(Action::PageSwitch(Page::Sql)),
@@ -401,7 +432,27 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         }
     }
 
-    if state.page == Page::Sql && state.focus == Pane::Results && !state.space_prefix {
+    if state.page == Page::Sql
+        && state.focus == Pane::Results
+        && state.panel_tab == pgx_ui::pages::PanelTab::Output
+        && !state.space_prefix
+    {
+        return match key.code {
+            KeyCode::Char('/') => vec![Action::NotificationsFilterStart],
+            KeyCode::Char('c') => vec![Action::NotificationsClear],
+            KeyCode::Esc => vec![Action::PanelSwitch(pgx_ui::pages::PanelTab::Results)],
+            KeyCode::Char('[') | KeyCode::Char(']') | KeyCode::Tab | KeyCode::BackTab => {
+                vec![Action::PanelSwitch(pgx_ui::pages::PanelTab::Results)]
+            }
+            _ => vec![],
+        };
+    }
+
+    if state.page == Page::Sql
+        && state.focus == Pane::Results
+        && state.panel_tab == pgx_ui::pages::PanelTab::Results
+        && !state.space_prefix
+    {
         if state.grid_prefix {
             return match key.code {
                 KeyCode::Char('g') => vec![Action::GridPrefix, Action::GridGoto(false)],
@@ -413,17 +464,25 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             KeyCode::Char('k') => Some(Action::GridMove { drow: -1, dcol: 0 }),
             KeyCode::Char('h') => Some(Action::GridMove { drow: 0, dcol: -1 }),
             KeyCode::Char('l') => Some(Action::GridMove { drow: 0, dcol: 1 }),
+            KeyCode::Left => Some(Action::GridMove { drow: 0, dcol: -1 }),
+            KeyCode::Right => Some(Action::GridMove { drow: 0, dcol: 1 }),
             KeyCode::Char('g') => Some(Action::GridPrefix),
             KeyCode::Char('G') => Some(Action::GridGoto(true)),
-            KeyCode::Char('0') => Some(Action::GridColumn(false)),
-            KeyCode::Char('$') => Some(Action::GridColumn(true)),
+            KeyCode::Char('0') | KeyCode::Char('H') => Some(Action::GridColumn(false)),
+            KeyCode::Char('$') | KeyCode::Char('L') => Some(Action::GridColumn(true)),
             KeyCode::Char('s') => Some(Action::GridSort),
             KeyCode::Char('n') => Some(Action::GridNextMatch(true)),
             KeyCode::Char('N') => Some(Action::GridNextMatch(false)),
             KeyCode::Char('x') => Some(Action::GridToggleExpanded),
             KeyCode::Char('f') => Some(Action::GridToggleFreeze),
+            KeyCode::Char('F') => Some(Action::GridToggleFilterOnly),
+            KeyCode::Char('r') => Some(Action::GridToggleRowNumbers),
             KeyCode::Char('y') => Some(Action::GridCopyCell),
             KeyCode::Char('Y') => Some(Action::GridCopyRow),
+            KeyCode::Char('e') => Some(Action::DataEditCell),
+            KeyCode::Char('D') => Some(Action::DataDeleteRow),
+            KeyCode::Char('c') => Some(Action::PickerOpenColumns),
+            KeyCode::Char('p') => Some(Action::GridPinResult),
             KeyCode::Char('E') => Some(Action::GridExport(pgx_db::export::Format::Csv)),
             KeyCode::Char('P') => Some(Action::PagerOpen),
             KeyCode::Char('[') => {
@@ -460,6 +519,8 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         let tree_action = match key.code {
             KeyCode::Char('j') => Some(Action::TreeMove { down: true }),
             KeyCode::Char('k') => Some(Action::TreeMove { down: false }),
+            KeyCode::Left => Some(Action::TreeScrollHorizontal(-4)),
+            KeyCode::Right => Some(Action::TreeScrollHorizontal(4)),
             KeyCode::Char('g') => Some(Action::TreePrefix),
             KeyCode::Char('G') => Some(Action::TreeGoto { end: true }),
             KeyCode::Char('l') | KeyCode::Char('h') | KeyCode::Char('x') => {
@@ -482,7 +543,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
     let editor_focused = state.page == Page::Sql && state.focus == Pane::Editor;
     let editing = editor_focused && state.editor.mode == pgx_edit::mode::Mode::Insert;
     let normal_mode = !editor_focused || state.editor.mode == pgx_edit::mode::Mode::Normal;
-    if key.code == KeyCode::Char(' ') && !editing {
+    if key.code == KeyCode::Char(' ') && (ctrl || !editing) {
         return vec![Action::SpacePrefix];
     }
     if state.space_prefix {
@@ -524,6 +585,13 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
     if !state.space_prefix && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !editing {
         let back = key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
         return vec![Action::FocusCycle(back)];
+    }
+
+    // Shift+Left/Right scrolls long editor lines horizontally without moving
+    // the cursor; plain arrows still move the caret.
+    if editor_focused && shift && matches!(key.code, KeyCode::Left | KeyCode::Right) {
+        let delta = if key.code == KeyCode::Left { -4 } else { 4 };
+        return vec![Action::EditorScrollHorizontal(delta)];
     }
 
     match key.code {
@@ -744,12 +812,9 @@ fn mouse_actions_inner(
         }
     }
     if state.page == Page::Settings && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-        if in_rect(rects.tree, mouse.column, mouse.row) {
-            let index = (mouse.row.saturating_sub(rects.tree.y + 1)) as usize;
-            return vec![Action::Focus(Pane::Tree), Action::SettingsSelect(index)];
-        }
-        if in_rect(rects.main, mouse.column, mouse.row) {
-            let index = (mouse.row.saturating_sub(rects.main.y + 1)) as usize / 2;
+        let area = pgx_ui::layout::content_area(rects);
+        if in_rect(area, mouse.column, mouse.row) {
+            let index = (mouse.row.saturating_sub(area.y + 1)) as usize / 2;
             return vec![Action::Focus(Pane::Results), Action::SettingsSelect(index)];
         }
     }
@@ -826,7 +891,12 @@ fn mouse_actions_inner(
                 match pgx_ui::tabs::tab_at(&state.tabs, rects.editor_tabs, mouse.column, mouse.row)
                 {
                     Some(index) if index < state.tabs.len() => {
-                        vec![Action::Focus(Pane::Editor), Action::TabSwitch(index)]
+                        let mut actions =
+                            vec![Action::Focus(Pane::Editor), Action::TabSwitch(index)];
+                        if double {
+                            actions.push(Action::TabRenameStart);
+                        }
+                        actions
                     }
                     Some(_) => vec![Action::Focus(Pane::Editor), Action::TabCreate],
                     None => vec![Action::Focus(Pane::Editor)],
@@ -892,6 +962,24 @@ fn mouse_actions_inner(
                         Action::Focus(Pane::Results),
                         Action::GridResize { col, delta: 1 },
                     ]
+                } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && mouse.column > rects.results.x
+                    && let Some(col) =
+                        state
+                            .grid
+                            .border_at_point(rects.results, mouse.column, mouse.row)
+                {
+                    let mut actions = vec![
+                        Action::Focus(Pane::Results),
+                        Action::GridPointer {
+                            row: state.grid.row,
+                            col,
+                        },
+                    ];
+                    if double {
+                        actions.push(Action::GridAutoFitColumn(col));
+                    }
+                    actions
                 } else if let Some((row, col)) =
                     state
                         .grid
@@ -952,7 +1040,40 @@ fn mouse_actions_inner(
         {
             vec![Action::TreeMove { down: true }]
         }
-        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => vec![Action::Redraw],
+        MouseEventKind::ScrollLeft
+            if state.page == Page::Sql && in_rect(rects.editor, mouse.column, mouse.row) =>
+        {
+            vec![Action::EditorScrollHorizontal(-4)]
+        }
+        MouseEventKind::ScrollRight
+            if state.page == Page::Sql && in_rect(rects.editor, mouse.column, mouse.row) =>
+        {
+            vec![Action::EditorScrollHorizontal(4)]
+        }
+        MouseEventKind::ScrollLeft
+            if state.page == Page::Sql && in_rect(rects.results, mouse.column, mouse.row) =>
+        {
+            vec![Action::GridMove { drow: 0, dcol: -1 }]
+        }
+        MouseEventKind::ScrollRight
+            if state.page == Page::Sql && in_rect(rects.results, mouse.column, mouse.row) =>
+        {
+            vec![Action::GridMove { drow: 0, dcol: 1 }]
+        }
+        MouseEventKind::ScrollLeft
+            if state.page == Page::Sql && in_rect(rects.tree, mouse.column, mouse.row) =>
+        {
+            vec![Action::TreeScrollHorizontal(-4)]
+        }
+        MouseEventKind::ScrollRight
+            if state.page == Page::Sql && in_rect(rects.tree, mouse.column, mouse.row) =>
+        {
+            vec![Action::TreeScrollHorizontal(4)]
+        }
+        MouseEventKind::ScrollDown
+        | MouseEventKind::ScrollUp
+        | MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight => vec![Action::Redraw],
         _ => vec![Action::Tick],
     }
 }

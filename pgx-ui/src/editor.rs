@@ -27,9 +27,20 @@ pub fn render(
     } else {
         theme.border()
     };
+    let mut title = if state.left_col > 0 && !state.wrap {
+        format!("editor · col {}", state.left_col + 1)
+    } else {
+        "editor".to_owned()
+    };
+    if state.wrap {
+        title.push_str(" · wrap");
+    }
+    if state.show_whitespace {
+        title.push_str(" · ws");
+    }
     let block = Block::default()
         .borders(Borders::ALL)
-        .title("editor")
+        .title(title)
         .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()).bg(theme.background()));
     frame.render_widget(block, area);
@@ -51,10 +62,131 @@ pub fn render(
     let head = state.selection.head();
     let head_line = state.buffer.line_of(head);
     let visible = inner.height as usize;
-    let left = state.left_col;
+    let left = if state.wrap { 0 } else { state.left_col };
     let gutter = gutter_width(state.buffer.line_count());
     let text_w = (inner.width as usize).saturating_sub(gutter).max(1);
+    let all_chars: Vec<char> = text.chars().collect();
+    let pair = pair_indices(&all_chars, head);
     let mut lines = Vec::with_capacity(visible);
+    let mut cursor_cell: Option<(usize, usize)> = None;
+
+    if state.wrap {
+        'lines_loop: for line in state.scroll..state.buffer.line_count() {
+            if lines.len() >= visible {
+                break;
+            }
+            let start = state.buffer.line_start(line);
+            let end = state.buffer.line_end(line);
+            let chars: Vec<char> = state.buffer.slice(start, end).chars().collect();
+            let line_style = if line == head_line {
+                Style::new().fg(theme.foreground())
+            } else {
+                Style::new().fg(theme.muted())
+            };
+            let mut spans = vec![Span::styled(
+                format!("{:>width$} ", line + 1, width = gutter - 1),
+                line_style,
+            )];
+            let mut visual = 0usize;
+            let mut row_visual = 0usize;
+            for (column, ch) in chars.iter().enumerate() {
+                let index = start + column;
+                let width = char_display_width(*ch, visual);
+                visual += width;
+                if row_visual > 0 && row_visual + width > text_w {
+                    lines.push(Line::from(std::mem::take(&mut spans)));
+                    if lines.len() >= visible {
+                        break 'lines_loop;
+                    }
+                    spans.push(Span::styled(
+                        format!("{:>width$} ", "↪", width = gutter - 1),
+                        line_style,
+                    ));
+                    row_visual = 0;
+                }
+                if focused && index == head && state.mode == Mode::Insert {
+                    cursor_cell = Some((lines.len(), gutter + row_visual));
+                }
+                let kind = tokens
+                    .iter()
+                    .find(|(from, to, _)| index >= *from && index < *to)
+                    .map(|(_, _, kind)| *kind)
+                    .unwrap_or(TokenKind::Identifier);
+                let mut style = token_style(kind, theme);
+                if pair.contains(&index) {
+                    style = style.fg(theme.highlight()).add_modifier(Modifier::BOLD);
+                }
+                if index >= sel_start && index < sel_end {
+                    style = style.bg(theme.accent()).fg(theme.on_accent());
+                }
+                if error_pos == Some(index) {
+                    style = style.fg(theme.error()).underlined();
+                }
+                if index == head && state.mode != Mode::Insert {
+                    style = style
+                        .bg(theme.accent())
+                        .fg(theme.on_accent())
+                        .add_modifier(Modifier::BOLD);
+                }
+                spans.push(Span::styled(
+                    display_glyph(*ch, width, state.show_whitespace),
+                    style,
+                ));
+                row_visual += width;
+            }
+            if head == end && line == head_line {
+                if state.mode == Mode::Insert {
+                    if row_visual >= text_w {
+                        lines.push(Line::from(std::mem::take(&mut spans)));
+                        if lines.len() >= visible {
+                            break 'lines_loop;
+                        }
+                        spans.push(Span::styled(
+                            format!("{:>width$} ", "↪", width = gutter - 1),
+                            line_style,
+                        ));
+                        row_visual = 0;
+                    }
+                    if focused {
+                        cursor_cell = Some((lines.len(), gutter + row_visual));
+                        spans.push(Span::styled(
+                            " ",
+                            Style::new()
+                                .fg(theme.accent())
+                                .add_modifier(Modifier::UNDERLINED),
+                        ));
+                    }
+                } else {
+                    if row_visual >= text_w {
+                        lines.push(Line::from(std::mem::take(&mut spans)));
+                        if lines.len() >= visible {
+                            break 'lines_loop;
+                        }
+                        spans.push(Span::styled(
+                            format!("{:>width$} ", "↪", width = gutter - 1),
+                            line_style,
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        " ",
+                        Style::new().bg(theme.accent()).fg(theme.on_accent()),
+                    ));
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+        if let Some((row, col)) = cursor_cell
+            && row < visible
+        {
+            let x = inner.x as usize + col;
+            let y = inner.y as usize + row;
+            if x < usize::from(inner.x + inner.width) && y < usize::from(inner.y + inner.height) {
+                frame.set_cursor_position((x as u16, y as u16));
+            }
+        }
+        return;
+    }
 
     for line in state.scroll..(state.scroll + visible).min(state.buffer.line_count()) {
         let start = state.buffer.line_start(line);
@@ -94,6 +226,9 @@ pub fn render(
                 .unwrap_or(TokenKind::Identifier);
 
             let mut style = token_style(kind, theme);
+            if pair.contains(&index) {
+                style = style.fg(theme.highlight()).add_modifier(Modifier::BOLD);
+            }
             if index >= sel_start && index < sel_end {
                 style = style.bg(theme.accent()).fg(theme.on_accent());
             }
@@ -106,12 +241,10 @@ pub fn render(
                     .fg(theme.on_accent())
                     .add_modifier(Modifier::BOLD);
             }
-            let glyph = if *ch == '\t' {
-                " ".repeat(width)
-            } else {
-                ch.to_string()
-            };
-            spans.push(Span::styled(glyph, style));
+            spans.push(Span::styled(
+                display_glyph(*ch, width, state.show_whitespace),
+                style,
+            ));
         }
 
         if head == end && line == head_line && visual >= left && visual < left + text_w {
@@ -136,13 +269,18 @@ pub fn render(
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
-    if focused && state.mode == Mode::Insert {
+    let content_w = (0..state.buffer.line_count())
+        .map(|line| state.buffer.line_visual_width(line))
+        .max()
+        .unwrap_or(0);
+    crate::scroll::render_horizontal(frame, area, left, text_w, content_w, theme);
+    if focused
+        && state.mode == Mode::Insert
+        && head_line >= state.scroll
+        && head_line < state.scroll + visible
+    {
         let head_visual = state.buffer.visual_column(head);
-        if head_line >= state.scroll
-            && head_line < state.scroll + visible
-            && head_visual >= left
-            && head_visual < left + text_w
-        {
+        if head_visual >= left && head_visual < left + text_w {
             let x = inner.x as usize + gutter + (head_visual - left);
             let y = inner.y as usize + (head_line - state.scroll);
             if x < usize::from(inner.x + inner.width) && y < usize::from(inner.y + inner.height) {
@@ -150,6 +288,96 @@ pub fn render(
             }
         }
     }
+}
+
+fn display_glyph(ch: char, width: usize, show_whitespace: bool) -> String {
+    match ch {
+        '\t' if show_whitespace => format!("→{}", " ".repeat(width.saturating_sub(1))),
+        '\t' => " ".repeat(width),
+        ' ' if show_whitespace => "·".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// Character indices of a bracket/quote pair touching the cursor.
+fn pair_indices(chars: &[char], head: usize) -> Vec<usize> {
+    for index in [head.saturating_sub(1), head] {
+        if index >= chars.len() {
+            continue;
+        }
+        if let Some(mate) = match_pair(chars, index) {
+            return vec![index, mate];
+        }
+    }
+    Vec::new()
+}
+
+fn match_pair(chars: &[char], index: usize) -> Option<usize> {
+    let ch = *chars.get(index)?;
+    let pairs = [('(', ')'), ('[', ']'), ('{', '}')];
+    for (open, close) in pairs {
+        if ch == open {
+            let mut depth = 0usize;
+            for (offset, &candidate) in chars.iter().enumerate().skip(index) {
+                if candidate == open {
+                    depth += 1;
+                } else if candidate == close {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(offset);
+                    }
+                }
+            }
+            return None;
+        }
+        if ch == close {
+            let mut depth = 0usize;
+            for offset in (0..=index).rev() {
+                let candidate = chars[offset];
+                if candidate == close {
+                    depth += 1;
+                } else if candidate == open {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(offset);
+                    }
+                }
+            }
+            return None;
+        }
+    }
+    if ch == '\'' || ch == '"' {
+        let quote = ch;
+        let mut i = index + 1;
+        while i < chars.len() {
+            if chars[i] == '\\' {
+                i += 2;
+                continue;
+            }
+            if chars[i] == quote {
+                if chars.get(i + 1) == Some(&quote) {
+                    i += 2;
+                    continue;
+                }
+                return Some(i);
+            }
+            i += 1;
+        }
+        let mut i = index;
+        while i > 0 {
+            i -= 1;
+            if chars[i] == '\\' {
+                if i > 0 {
+                    i = i.saturating_sub(1);
+                }
+                continue;
+            }
+            if chars[i] == quote {
+                return Some(i);
+            }
+        }
+    }
+    None
 }
 
 fn token_style(kind: TokenKind, theme: &Theme) -> Style {
@@ -186,14 +414,31 @@ pub fn gutter_width(line_count: usize) -> usize {
     line_count.max(1).to_string().len().max(3) + 1
 }
 
-/// Render the editor search prompt (/ pattern).
-pub fn render_search_prompt(frame: &mut Frame<'_>, area: Rect, pattern: &str, theme: &Theme) {
+#[allow(clippy::too_many_arguments)]
+pub fn render_search_prompt_state(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    pattern: &str,
+    replacement: &str,
+    replacing: bool,
+    regex: bool,
+    theme: &Theme,
+) {
+    let title = if replacing { "replace" } else { "search" };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title("search")
+        .title(if regex {
+            format!("{title} · regex")
+        } else {
+            title.to_owned()
+        })
         .border_style(Style::new().fg(theme.accent()))
         .style(Style::new().fg(theme.foreground()));
-    let text = format!("/{pattern}");
+    let text = if replacing {
+        format!("/{pattern}/→{replacement}▌")
+    } else {
+        format!("/{pattern}▌")
+    };
     frame.render_widget(Paragraph::new(text).block(block), area);
 }
 
@@ -287,6 +532,47 @@ mod tests {
         let normal_cell = &normal[(1 + 4 + 1, 1)];
         assert_eq!(normal_cell.symbol(), "b");
         assert_eq!(normal_cell.bg, Theme::default().accent());
+    }
+
+    #[test]
+    fn whitespace_wrap_and_pair_matching_render() {
+        let mut state = EditorState::new("select a, (b + c), d from t");
+        state.show_whitespace = true;
+        state.set_selection(Selection::point(10));
+        let rendered = render_to_string(50, 5, |frame| {
+            render(frame, frame.area(), &state, &Theme::default(), None, true);
+        });
+        assert!(rendered.contains("editor · ws"), "{rendered}");
+        assert!(rendered.contains('·'), "{rendered}");
+        let chars: Vec<char> = "select (a [b] {c}) 'x' \"y\"".chars().collect();
+        assert_eq!(super::pair_indices(&chars, 7), vec![7, 17]);
+        let quote = "select 'abc' from t".chars().collect::<Vec<_>>();
+        assert_eq!(super::pair_indices(&quote, 7), vec![7, 11]);
+
+        let mut wrapped = EditorState::new(&"select col, ".repeat(8));
+        wrapped.wrap = true;
+        let rendered = render_to_string(30, 8, |frame| {
+            render(frame, frame.area(), &wrapped, &Theme::default(), None, true);
+        });
+        assert!(rendered.contains("editor · wrap"), "{rendered}");
+        assert!(rendered.contains('↪'), "{rendered}");
+    }
+
+    #[test]
+    fn search_prompt_shows_replace_and_regex_mode() {
+        let rendered = render_to_string(40, 3, |frame| {
+            super::render_search_prompt_state(
+                frame,
+                frame.area(),
+                "f.o",
+                "bar",
+                true,
+                true,
+                &Theme::default(),
+            );
+        });
+        assert!(rendered.contains("replace · regex"), "{rendered}");
+        assert!(rendered.contains("/f.o/→bar"), "{rendered}");
     }
 
     #[test]

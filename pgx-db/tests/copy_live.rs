@@ -60,9 +60,14 @@ async fn five_million_rows_export_in_constant_memory() {
 
     let baseline = peak_rss_kb().unwrap_or(0);
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("big_export.csv");
-    let chunks = copy::copy_query_to_csv(&connection, "select id, payload from big_export", &out)
-        .await
-        .expect("copy out");
+    let chunks = copy::copy_query_to_file(
+        &connection,
+        "select id, payload from big_export",
+        &out,
+        pgx_db::export::Format::Csv,
+    )
+    .await
+    .expect("copy out");
 
     let peak = peak_rss_kb().unwrap_or(baseline);
     let growth_kb = peak.saturating_sub(baseline);

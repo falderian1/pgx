@@ -23,7 +23,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, prefix: &[Key], keymap: &Keymap
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" {:3} ", key_label(key)),
-                Style::new().fg(theme.accent()),
+                Style::new().fg(theme.accent_text()),
             ),
             Span::styled(label, Style::new().fg(theme.foreground())),
         ]));
@@ -71,7 +71,7 @@ pub fn render_space(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         .iter()
         .map(|(key, label)| {
             Line::from(vec![
-                Span::styled(format!(" {key:3} "), Style::new().fg(theme.accent())),
+                Span::styled(format!(" {key:3} "), Style::new().fg(theme.accent_text())),
                 Span::styled((*label).to_owned(), Style::new().fg(theme.foreground())),
             ])
         })
@@ -79,7 +79,7 @@ pub fn render_space(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("space")
+            .title("space · Ctrl-Space while typing")
             .style(Style::new().fg(theme.foreground()))
             .border_style(Style::new().fg(theme.accent())),
     );

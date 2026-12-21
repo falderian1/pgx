@@ -2,9 +2,9 @@
 source: pgx-ui/src/pages.rs
 expression: rendered
 ---
-┌settings────────────────────────────────────────────────────────────┐
+┌settings · saved to config.toml─────────────────────────────────────┐
 │  Theme                   vscode                                    │
-│    built-in: vscode, petrol, terminal, nord, tokyo, catppuccin (:th│
+│    built-in themes · :themes gallery · :theme edit|import          │
 │  Sidebar width           20%                                       │
 │    schema panel share of width (h/l adjust, drag border)           │
 │  Editor / results split  editor 50%                                │

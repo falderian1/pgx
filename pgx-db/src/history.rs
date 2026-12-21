@@ -14,6 +14,9 @@ use std::{
 /// Cap on in-memory entries; older lines are dropped on load.
 pub const MAX_ENTRIES: usize = 100_000;
 
+/// Cap on lines kept in the JSONL file; compaction rewrites older entries.
+pub const MAX_FILE_LINES: usize = 10_000;
+
 /// One recorded statement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -27,6 +30,15 @@ pub struct HistoryEntry {
     pub duration_ms: u64,
     /// Whether the statement succeeded.
     pub success: bool,
+    /// Error message when `success` is false.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Rows returned/affected when available.
+    #[serde(default)]
+    pub rows: Option<usize>,
+    /// Pinned/favorite entry for this connection.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// In-memory history: dedupe by (sql, connection), keep newest order.
@@ -85,6 +97,46 @@ impl History {
         }
     }
 
+    /// Toggle the pinned flag for `(sql, connection)`; returns the new state.
+    pub fn toggle_pin(&mut self, sql: &str, connection: &str) -> Option<bool> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.sql == sql && entry.connection == connection)?;
+        entry.pinned = !entry.pinned;
+        Some(entry.pinned)
+    }
+
+    /// Rewrite the whole history file (used when pin state changes).
+    pub fn rewrite(&self, path: &PathBuf) -> Result<(), String> {
+        let Some(parent) = path.parent() else {
+            return Err("no history directory".into());
+        };
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(path)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        for entry in &self.entries {
+            let line = serde_json::to_string(entry).map_err(|error| error.to_string())?;
+            writeln!(file, "{line}")
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        }
+        Ok(())
+    }
+
     /// Load a history file, skipping malformed lines.
     pub fn load(path: &PathBuf) -> Self {
         let mut history = Self::default();
@@ -104,8 +156,13 @@ impl History {
     }
 
     /// Append one entry to the file (create if missing). Failures are
-    /// silent: history must never break a query.
+    /// silent: history must never break a query. Compacts when the file
+    /// exceeds [`MAX_FILE_LINES`], deduping and trimming oldest entries.
     pub fn append(path: &PathBuf, entry: &HistoryEntry) {
+        Self::append_with_limit(path, entry, MAX_FILE_LINES);
+    }
+
+    fn append_with_limit(path: &PathBuf, entry: &HistoryEntry, max_lines: usize) {
         let Some(parent) = path.parent() else { return };
         let _ = fs::create_dir_all(parent);
         let mut options = OpenOptions::new();
@@ -126,6 +183,30 @@ impl History {
         if let Ok(line) = serde_json::to_string(entry) {
             let _ = writeln!(file, "{line}");
         }
+        drop(file);
+        Self::compact_if_needed(path, max_lines);
+    }
+
+    fn compact_if_needed(path: &PathBuf, max_lines: usize) {
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        let lines = text.lines().filter(|line| !line.trim().is_empty()).count();
+        if lines <= max_lines {
+            return;
+        }
+        let mut history = Self::load(path);
+        if history.entries.len() > max_lines {
+            let drop = history.entries.len() - max_lines;
+            history.entries.drain(0..drop);
+            history.seen.clear();
+            for (index, item) in history.entries.iter().enumerate() {
+                history
+                    .seen
+                    .insert((item.sql.clone(), item.connection.clone()), index);
+            }
+        }
+        let _ = history.rewrite(path);
     }
 
     /// Default history path.
@@ -352,6 +433,9 @@ mod tests {
             at: 1_700_000_000,
             duration_ms: 5,
             success: true,
+            error: None,
+            rows: None,
+            pinned: false,
         }
     }
 
@@ -411,6 +495,42 @@ mod tests {
         let loaded = History::load(&path);
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded.entries()[1].sql, "select 2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_compacts_when_file_exceeds_line_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgx_history_compaction-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("history.jsonl");
+        for i in 0..4 {
+            History::append_with_limit(&path, &entry(&format!("select {i}"), "c"), 3);
+        }
+        let lines = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        assert_eq!(lines, 3);
+        let loaded = History::load(&path);
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.entries()[0].sql, "select 1");
+        assert_eq!(loaded.entries()[2].sql, "select 3");
+
+        // Duplicate lines compact even when unique count stays small.
+        for _ in 0..3 {
+            History::append_with_limit(&path, &entry("select 1", "c"), 2);
+        }
+        let lines = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        assert!(lines <= 2, "lines: {lines}");
         let _ = fs::remove_dir_all(&dir);
     }
 

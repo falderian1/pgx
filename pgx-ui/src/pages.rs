@@ -11,7 +11,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -95,7 +95,7 @@ pub fn render_tabs(frame: &mut Frame<'_>, area: Rect, active: Page, theme: &Them
     let mut spans = vec![Span::styled(
         BRAND.to_owned(),
         Style::new()
-            .fg(theme.accent())
+            .fg(theme.accent_text())
             .bg(theme.sidebar())
             .add_modifier(Modifier::BOLD),
     )];
@@ -270,7 +270,7 @@ pub fn render_panel_tabs(
         if tab == active {
             spans.push(Span::styled(
                 "▌",
-                Style::new().fg(theme.accent()).bg(theme.sidebar()),
+                Style::new().fg(theme.accent_text()).bg(theme.sidebar()),
             ));
             spans.push(Span::styled(
                 format!("{label} "),
@@ -319,8 +319,22 @@ pub fn panel_tab_at(area: Rect, x: u16, y: u16) -> Option<PanelTab> {
 
 // ---------------------------------------------------------------- settings
 
-pub const SETTING_COUNT: usize = 6;
+pub const SETTING_COUNT: usize = 8;
 
+pub fn setting_names() -> [&'static str; SETTING_COUNT] {
+    [
+        "Theme",
+        "Sidebar width",
+        "Editor / results split",
+        "Read-only",
+        "Confirm dangerous",
+        "Zebra stripes",
+        "Row numbers",
+        "Casual editing",
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn settings_rows(
     theme_name: &str,
     tree_width: f32,
@@ -328,12 +342,14 @@ fn settings_rows(
     read_only: bool,
     confirm_dangerous: bool,
     zebra: bool,
+    row_numbers: bool,
+    casual: bool,
 ) -> Vec<(&'static str, String, &'static str)> {
     vec![
         (
             "Theme",
             theme_name.to_owned(),
-            "built-in: vscode, petrol, terminal, nord, tokyo, catppuccin (:theme <name>)",
+            "built-in themes · :themes gallery · :theme edit|import",
         ),
         (
             "Sidebar width",
@@ -365,42 +381,17 @@ fn settings_rows(
             if zebra { "[x] on" } else { "[ ] off" }.into(),
             "alternate row background in the results grid",
         ),
+        (
+            "Row numbers",
+            if row_numbers { "[x] on" } else { "[ ] off" }.into(),
+            "sticky row-number gutter in the results grid",
+        ),
+        (
+            "Casual editing",
+            if casual { "[x] on" } else { "[ ] off" }.into(),
+            "type directly in the editor; off = Helix modal keymap",
+        ),
     ]
-}
-
-/// Settings sidebar: the row names, selection mirrors the main list.
-pub fn render_settings_sidebar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    selected: usize,
-    focused: bool,
-    theme: &Theme,
-) {
-    let names = [
-        "Theme",
-        "Sidebar width",
-        "Editor / results split",
-        "Read-only",
-        "Confirm dangerous",
-        "Zebra stripes",
-    ];
-    let inner = render_sidebar_block(frame, area, "settings", focused, theme);
-    let lines: Vec<Line<'static>> = names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| {
-            let style = if index == selected {
-                Style::new()
-                    .bg(theme.accent())
-                    .fg(theme.on_accent())
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::new().fg(theme.foreground()).bg(theme.sidebar())
-            };
-            Line::from(Span::styled(format!(" {name}"), style))
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Values shown on the Settings page.
@@ -412,6 +403,8 @@ pub struct SettingsView<'a> {
     pub read_only: bool,
     pub confirm_dangerous: bool,
     pub zebra: bool,
+    pub row_numbers: bool,
+    pub casual: bool,
     pub selected: usize,
 }
 
@@ -430,17 +423,19 @@ pub fn render_settings(
         view.read_only,
         view.confirm_dangerous,
         view.zebra,
+        view.row_numbers,
+        view.casual,
     );
     let selected = view.selected;
-    let title = "settings";
+    let title = "settings · saved to config.toml";
     let inner = render_block(frame, area, title, focused, theme);
     let mut lines = Vec::new();
     for (index, (name, value, desc)) in rows.iter().enumerate() {
         let marker = if index == selected { "▸ " } else { "  " };
         let mut spans = vec![
-            Span::styled(marker.to_owned(), Style::new().fg(theme.accent())),
+            Span::styled(marker.to_owned(), Style::new().fg(theme.accent_text())),
             Span::styled(pad_right(name, 24), Style::new().fg(theme.foreground())),
-            Span::styled(value.clone(), Style::new().fg(theme.accent())),
+            Span::styled(value.clone(), Style::new().fg(theme.accent_text())),
         ];
         if index == selected {
             for span in &mut spans {
@@ -449,7 +444,10 @@ pub fn render_settings(
         }
         lines.push(Line::from(spans));
         lines.push(Line::from(Span::styled(
-            format!("    {desc}"),
+            format!(
+                "    {}",
+                truncate(desc, usize::from(inner.width).saturating_sub(4))
+            ),
             Style::new().fg(theme.muted()),
         )));
     }
@@ -668,11 +666,14 @@ pub fn render_connections_sidebar(
     let inner = render_sidebar_block(frame, area, "connections", focused, theme);
     if entries.is_empty() {
         frame.render_widget(
-            Paragraph::new("no saved connections\n press n to create one"),
+            Paragraph::new("no saved connections\npress n to create one")
+                .style(Style::new().fg(theme.muted()).bg(theme.sidebar()))
+                .wrap(Wrap { trim: true }),
             inner,
         );
         return;
     }
+    let row_width = usize::from(inner.width).saturating_sub(1);
     let mut lines: Vec<Line<'static>> = entries
         .iter()
         .enumerate()
@@ -688,18 +689,24 @@ pub fn render_connections_sidebar(
                 Style::new().fg(theme.foreground()).bg(theme.sidebar())
             };
             Line::from(Span::styled(
-                format!(" {}", entry_line(entry, current_handle, connected)),
+                format!(
+                    " {}",
+                    truncate(&entry_line(entry, current_handle, connected), row_width)
+                ),
                 style,
             ))
         })
         .collect();
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        if editing {
-            " form open · Esc cancels"
-        } else {
-            " n new · e edit · d delete"
-        },
+        truncate(
+            if editing {
+                " form open · Esc cancels"
+            } else {
+                " n new · e edit · d delete"
+            },
+            usize::from(inner.width),
+        ),
         Style::new().fg(theme.muted()),
     )));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -774,7 +781,9 @@ pub fn render_connections(
             Span::styled("  selected  ", label),
             Span::styled(
                 entry.name.clone(),
-                Style::new().fg(theme.accent()).add_modifier(Modifier::BOLD),
+                Style::new()
+                    .fg(theme.accent_text())
+                    .add_modifier(Modifier::BOLD),
             ),
         ];
         if live {
@@ -812,7 +821,7 @@ pub fn render_connections(
         "  :conn add <url> · :connect <url> · :conn remove <name>",
         Style::new().fg(theme.muted()),
     )));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 /// Connection create/edit form (replaces the Connections main area).
@@ -880,7 +889,7 @@ pub fn render_connection_form(
         "  connections.toml is 0600 · empty password falls back to .pgpass",
         Style::new().fg(theme.muted()),
     )));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 // ------------------------------------------------------------------ history
@@ -941,7 +950,9 @@ pub fn render_history_sidebar(
     let inner = render_sidebar_block(frame, area, title, focused, theme);
     if entries.is_empty() {
         frame.render_widget(
-            Paragraph::new("no history yet — run a statement with Alt-Enter"),
+            Paragraph::new("no history yet\nrun Alt-Enter to execute")
+                .style(Style::new().fg(theme.muted()).bg(theme.sidebar()))
+                .wrap(Wrap { trim: true }),
             inner,
         );
         return;
@@ -964,8 +975,9 @@ pub fn render_history_sidebar(
             } else {
                 Style::new().fg(theme.foreground()).bg(theme.sidebar())
             };
+            let marker = if entry.pinned { "★ " } else { " " };
             Line::from(Span::styled(
-                format!(" {}", truncate(&entry.sql, width.saturating_sub(1))),
+                format!("{marker}{}", truncate(&entry.sql, width.saturating_sub(2))),
                 style,
             ))
         })
@@ -986,7 +998,9 @@ pub fn render_history_page(
     let inner = render_block(frame, area, title, false, theme);
     if entries.is_empty() {
         frame.render_widget(
-            Paragraph::new("no history yet — run a statement with Alt-Enter"),
+            Paragraph::new("no history yet — run a statement with Alt-Enter")
+                .style(Style::new().fg(theme.muted()))
+                .wrap(Wrap { trim: true }),
             inner,
         );
         return;
@@ -1000,23 +1014,38 @@ pub fn render_history_page(
     } else {
         ("✗ failed", theme.error())
     };
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!(" {badge}"),
-                Style::new().fg(badge_color).add_modifier(Modifier::BOLD),
+    let pinned = if entry.pinned { "  ·  ★ pinned" } else { "" };
+    let mut header_spans = vec![
+        Span::styled(
+            format!(" {badge}"),
+            Style::new().fg(badge_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "  ·  {} ms  ·  {}{pinned}",
+                entry.duration_ms,
+                time_of_day(entry.at)
             ),
-            Span::styled(
-                format!(
-                    "  ·  {} ms  ·  {}",
-                    entry.duration_ms,
-                    time_of_day(entry.at)
-                ),
-                Style::new().fg(theme.muted()),
-            ),
-        ]),
-        Line::from(""),
+            Style::new().fg(theme.muted()),
+        ),
     ];
+    if let Some(rows) = entry.rows {
+        header_spans.push(Span::styled(
+            format!("  ·  {rows} rows"),
+            Style::new().fg(theme.muted()),
+        ));
+    }
+    let mut lines = vec![Line::from(header_spans)];
+    if let Some(error) = entry.error.as_deref() {
+        let wrap = (inner.width as usize).saturating_sub(4).max(8);
+        for line in wrap_sql(error, wrap) {
+            lines.push(Line::from(vec![
+                Span::styled("  error  ", Style::new().fg(theme.error())),
+                Span::styled(line, Style::new().fg(theme.error())),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
     let wrap_width = (inner.width as usize).saturating_sub(4).max(8);
     for sql_line in wrap_sql(&entry.sql, wrap_width) {
         let mut spans = vec![Span::styled("  ", Style::new())];
@@ -1201,6 +1230,8 @@ mod tests {
                     read_only: false,
                     confirm_dangerous: true,
                     zebra: false,
+                    row_numbers: false,
+                    casual: false,
                     selected: 3,
                 },
                 false,
@@ -1339,6 +1370,9 @@ mod tests {
                 at: 1_700_000_000,
                 duration_ms: 18,
                 success: true,
+                error: None,
+                rows: None,
+                pinned: false,
             },
             HistoryEntry {
                 sql: "update orders set total = 0".into(),
@@ -1346,6 +1380,9 @@ mod tests {
                 at: 1_699_999_000,
                 duration_ms: 2,
                 success: false,
+                error: None,
+                rows: None,
+                pinned: false,
             },
         ];
         let refs: Vec<&HistoryEntry> = entries.iter().collect();

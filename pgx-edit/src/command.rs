@@ -156,15 +156,17 @@ fn apply_motion(state: &mut EditorState, motion: Motion) {
     let before = state.selection.head();
     let moved = motion::apply(&state.buffer, state.selection, state.mode, motion);
 
-    let target_selection =
-        if matches!(motion, Motion::SelectAll | Motion::SelectLine) || state.mode == Mode::Select {
-            moved
-        } else {
-            Selection {
-                anchor: before,
-                head: moved.head(),
-            }
-        };
+    let target_selection = if state.mode == Mode::Insert {
+        Selection::point(moved.head())
+    } else if matches!(motion, Motion::SelectAll | Motion::SelectLine) || state.mode == Mode::Select
+    {
+        moved
+    } else {
+        Selection {
+            anchor: before,
+            head: moved.head(),
+        }
+    };
     state.set_selection(target_selection);
 
     if let Some(operator) = pending {

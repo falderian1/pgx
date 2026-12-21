@@ -11,7 +11,7 @@ expression: self.screen()
 │                  ││  3                                   ││connect  :connect <url>               │
 │                  ││                                      ││run      Alt-Enter / Space r          │
 │                  ││                                      ││schema   Alt-5 / :schema              │
-│                  ││                                    ┌space───────────────────────────────────┐│
+│                  ││                                    ┌space · Ctrl-Space while typing─────────┐│
 │                  ││                                    │ r   run selection                      ││
 │                  ││                                    │ R   run buffer                         ││
 │                  ││                                    │ t   tables / tree                      ││
@@ -30,5 +30,5 @@ expression: self.screen()
 │                  ││                                    │ ?   help                               ││
 └──────────────────┘└────────────────────────────────────└────────────────────────────────────────┘┘
  r run · R all · t tree · d map · h history · c connections · s snippets · ? help                   
- NORMAL  editor  idle  not connected  ready                                       Ln 3, Col 1 · SQL 
+ NORMAL editor idle not connected ready                                           Ln 3, Col 1 · SQL 
 :

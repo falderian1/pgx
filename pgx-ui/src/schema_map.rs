@@ -56,6 +56,10 @@ pub struct SchemaMapState {
     /// Signed zoom level: 0 = standard, positive grows cards/spacing and
     /// detail without a cap, negative compacts toward keys-only cards.
     pub zoom: i32,
+    /// 0 = all tables, 1 = selected + directly connected, 2 = selected schema.
+    pub focus_mode: u8,
+    pub show_edge_labels: bool,
+    pub compact_layout: bool,
 }
 
 impl SchemaMapState {
@@ -67,17 +71,70 @@ impl SchemaMapState {
         }
     }
 
+    pub fn focus_mode_label(&self) -> &'static str {
+        match self.focus_mode {
+            1 => "connected",
+            2 => "schema",
+            _ => "all",
+        }
+    }
+
+    pub fn cycle_focus_mode(&mut self) {
+        self.focus_mode = (self.focus_mode + 1) % 3;
+    }
+
     pub fn filtered_indices(&self, graph: &SchemaGraph) -> Vec<usize> {
+        let mut indices: Vec<usize> = match self.focus_mode {
+            1 => {
+                let Some(selected) = graph.tables.get(self.selected) else {
+                    return Vec::new();
+                };
+                let mut included = HashSet::new();
+                included.insert(self.selected);
+                for edge in &graph.edges {
+                    if edge.from_schema == selected.schema
+                        && edge.from_table == selected.name
+                        && let Some(index) = graph
+                            .tables
+                            .iter()
+                            .position(|t| t.schema == edge.to_schema && t.name == edge.to_table)
+                    {
+                        included.insert(index);
+                    }
+                    if edge.to_schema == selected.schema
+                        && edge.to_table == selected.name
+                        && let Some(index) = graph
+                            .tables
+                            .iter()
+                            .position(|t| t.schema == edge.from_schema && t.name == edge.from_table)
+                    {
+                        included.insert(index);
+                    }
+                }
+                included.into_iter().collect()
+            }
+            2 => {
+                let Some(selected) = graph.tables.get(self.selected) else {
+                    return Vec::new();
+                };
+                graph
+                    .tables
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, table)| table.schema == selected.schema)
+                    .map(|(index, _)| index)
+                    .collect()
+            }
+            _ => (0..graph.tables.len()).collect(),
+        };
+        indices.sort_unstable();
         let needle = self.filter.trim().to_lowercase();
         if needle.is_empty() {
-            return (0..graph.tables.len()).collect();
+            return indices;
         }
-        graph
-            .tables
-            .iter()
-            .enumerate()
-            .filter(|(_, table)| table_matches(table, &needle))
-            .map(|(index, _)| index)
+        indices
+            .into_iter()
+            .filter(|&index| table_matches(&graph.tables[index], &needle))
             .collect()
     }
 
@@ -417,7 +474,11 @@ fn compute_layout(state: &SchemaMapState, graph: &SchemaGraph) -> GraphLayout {
         ));
     }
     let metrics = LayoutMetrics::for_zoom(state.zoom);
-    let (bounds_w, bounds_h) = pack_layout(&mut cards, &edges, &metrics);
+    let (bounds_w, bounds_h) = if state.compact_layout {
+        pack_compact(&mut cards, &metrics)
+    } else {
+        pack_layout(&mut cards, &edges, &metrics)
+    };
     GraphLayout {
         cards,
         slot_of_table,
@@ -425,6 +486,22 @@ fn compute_layout(state: &SchemaMapState, graph: &SchemaGraph) -> GraphLayout {
         bounds_w,
         bounds_h,
     }
+}
+
+fn pack_compact(cards: &mut [CardModel], metrics: &LayoutMetrics) -> (i32, i32) {
+    if cards.is_empty() {
+        return (0, 0);
+    }
+    let slots: Vec<usize> = (0..cards.len()).collect();
+    let block = layout_isolated_grid(&slots, cards, metrics);
+    for (slot, x, y) in block.placements {
+        cards[slot].x = MARGIN + x;
+        cards[slot].y = MARGIN + y;
+    }
+    (
+        MARGIN + block.width + MARGIN,
+        MARGIN + block.height + MARGIN,
+    )
 }
 
 fn pack_layout(cards: &mut [CardModel], edges: &[DrawEdge], metrics: &LayoutMetrics) -> (i32, i32) {
@@ -907,7 +984,9 @@ pub fn render(
     let title = Line::from(vec![
         Span::styled(
             " ◆ ",
-            Style::new().fg(theme.accent()).add_modifier(Modifier::BOLD),
+            Style::new()
+                .fg(theme.accent_text())
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             "schema graph",
@@ -947,6 +1026,99 @@ pub fn render(
         theme,
     );
     render_cards(buf, canvas, &layout, state, origin_x, origin_y, theme);
+    render_minimap(buf, canvas, &layout, state, theme);
+}
+
+/// Overview minimap drawn bottom-right when graph bounds exceed the viewport.
+fn render_minimap(
+    buf: &mut Buffer,
+    canvas: Rect,
+    layout: &GraphLayout,
+    state: &SchemaMapState,
+    theme: &Theme,
+) {
+    let canvas_w = canvas.width as i32;
+    let canvas_h = canvas.height as i32;
+    if layout.bounds_w <= canvas_w && layout.bounds_h <= canvas_h {
+        return;
+    }
+    let map_w = usize::from(canvas.width / 4)
+        .clamp(12, 28)
+        .min(usize::from(canvas.width)) as i32;
+    let map_h = usize::from(canvas.height / 3)
+        .clamp(4, 8)
+        .min(usize::from(canvas.height)) as i32;
+    if map_w < 10 || map_h < 4 {
+        return;
+    }
+    let x = canvas.right() as i32 - map_w - 1;
+    let y = canvas.bottom() as i32 - map_h - 1;
+    let bg = Style::new().fg(theme.foreground()).bg(theme.sidebar());
+    let border = Style::new().fg(theme.muted()).bg(theme.sidebar());
+    fill_cells(buf, canvas, x, y, map_w, map_h, bg);
+    for xx in (x + 1)..(x + map_w - 1) {
+        put_char(buf, canvas, xx, y, '─', border);
+        put_char(buf, canvas, xx, y + map_h - 1, '─', border);
+    }
+    for yy in (y + 1)..(y + map_h - 1) {
+        put_char(buf, canvas, x, yy, '│', border);
+        put_char(buf, canvas, x + map_w - 1, yy, '│', border);
+    }
+    put_char(buf, canvas, x, y, '┌', border);
+    put_char(buf, canvas, x + map_w - 1, y, '┐', border);
+    put_char(buf, canvas, x, y + map_h - 1, '└', border);
+    put_char(buf, canvas, x + map_w - 1, y + map_h - 1, '┘', border);
+    draw_spans(
+        buf,
+        canvas,
+        x + 2,
+        y,
+        map_w - 4,
+        &[(
+            " map ".to_owned(),
+            Style::new().fg(theme.accent_text()).bg(theme.sidebar()),
+        )],
+    );
+    let inner_x = x + 2;
+    let inner_y = y + 1;
+    let inner_w = (map_w - 4).max(1);
+    let inner_h = (map_h - 2).max(1);
+    let scale_x = |value: i32, span: i32| -> i32 {
+        if span <= 1 {
+            0
+        } else {
+            value.clamp(0, span - 1)
+        }
+    };
+    for card in &layout.cards {
+        let px = inner_x + scale_x(card.x * inner_w / layout.bounds_w.max(1), inner_w);
+        let py = inner_y + scale_x(card.y * inner_h / layout.bounds_h.max(1), inner_h);
+        let selected = card.table == state.selected;
+        let style = Style::new()
+            .fg(if selected {
+                theme.highlight()
+            } else {
+                schema_color(theme, card.schema_color_index)
+            })
+            .bg(theme.sidebar());
+        put_char(buf, canvas, px, py, if selected { '◆' } else { '▪' }, style);
+    }
+    // Viewport rectangle in graph coordinates.
+    let view_x = state.offset_x.max(0);
+    let view_y = state.offset_y.max(0);
+    let view_w = canvas_w.min(layout.bounds_w).max(1);
+    let view_h = canvas_h.min(layout.bounds_h).max(1);
+    let vx = inner_x + (view_x * inner_w / layout.bounds_w.max(1)).clamp(0, inner_w - 1);
+    let vy = inner_y + (view_y * inner_h / layout.bounds_h.max(1)).clamp(0, inner_h - 1);
+    let vw = (view_w * inner_w / layout.bounds_w.max(1)).max(1);
+    let vh = (view_h * inner_h / layout.bounds_h.max(1)).max(1);
+    let accent = Style::new().fg(theme.accent()).bg(theme.sidebar());
+    let right = (vx + vw - 1).min(inner_x + inner_w - 1);
+    let bottom = (vy + vh - 1).min(inner_y + inner_h - 1);
+    put_char(buf, canvas, vx, vy, '┌', accent);
+    put_char(buf, canvas, right, vy, '┐', accent);
+    put_char(buf, canvas, vx, bottom, '└', accent);
+    put_char(buf, canvas, right, bottom, '┘', accent);
 }
 
 fn toolbar_row_style(theme: &Theme) -> Style {
@@ -975,7 +1147,7 @@ fn render_toolbar(
         base,
     );
     let accent_bold = Style::new()
-        .fg(theme.accent())
+        .fg(theme.accent_text())
         .bg(theme.sidebar())
         .add_modifier(Modifier::BOLD);
     let muted = Style::new().fg(theme.muted()).bg(theme.sidebar());
@@ -1012,12 +1184,23 @@ fn render_toolbar(
             let table = &graph.tables[card.table];
             let relations = graph.edges_for(&table.schema, &table.name).len();
             format!(
-                "{}.{} · {} cols · {} rel · zoom {} ",
+                "{}.{} · {} cols · {} rel · zoom {} · {} · {}{} ",
                 table.schema,
                 table.name,
                 table.columns.len(),
                 relations,
-                state.zoom
+                state.zoom,
+                state.focus_mode_label(),
+                if state.compact_layout {
+                    "grid"
+                } else {
+                    "layered"
+                },
+                if state.show_edge_labels {
+                    " · labels"
+                } else {
+                    ""
+                }
             )
         });
     if let Some(right) = right_text {
@@ -1061,7 +1244,7 @@ fn render_empty(
         (
             heading,
             Style::new()
-                .fg(theme.accent())
+                .fg(theme.accent_text())
                 .bg(theme.background())
                 .add_modifier(Modifier::BOLD),
         ),
@@ -1188,7 +1371,7 @@ fn render_edges(
     }
     let mut mask = vec![LineCell::default(); (canvas_w * canvas_h) as usize];
     let mut arrows: Vec<(i32, i32, char, bool)> = Vec::new();
-    let mut labels: Vec<(i32, i32, i32, String)> = Vec::new();
+    let mut labels: Vec<(i32, i32, i32, String, bool)> = Vec::new();
 
     for edge in &layout.edges {
         let parent = &layout.cards[edge.parent];
@@ -1237,7 +1420,7 @@ fn render_edges(
         if end_col >= 0 && end_col < canvas_w && ey >= 0 && ey < canvas_h {
             arrows.push((end_col, ey, arrow_char, hot));
         }
-        if hot && !loop_mode && !graph_edge.from_column.is_empty() {
+        if (hot || state.show_edge_labels) && !loop_mode && !graph_edge.from_column.is_empty() {
             let (label_x, label_y, max_w) = if parent_right <= child_left {
                 (
                     start_col + 1,
@@ -1252,7 +1435,18 @@ fn render_edges(
                 )
             };
             if max_w >= 3 && label_y >= 0 && label_y < canvas_h {
-                labels.push((label_x, label_y, max_w, graph_edge.from_column.clone()));
+                let text = if hot {
+                    format!(
+                        "{}.{} → {}.{}",
+                        graph_edge.from_table,
+                        graph_edge.from_column,
+                        graph_edge.to_table,
+                        graph_edge.to_column
+                    )
+                } else {
+                    graph_edge.from_column.clone()
+                };
+                labels.push((label_x, label_y, max_w, text, hot));
             }
         }
     }
@@ -1291,7 +1485,8 @@ fn render_edges(
         .fg(theme.highlight())
         .bg(theme.background())
         .add_modifier(Modifier::BOLD);
-    for (x, y, max_w, text) in labels {
+    let muted_label_style = Style::new().fg(theme.muted()).bg(theme.background());
+    for (x, y, max_w, text, hot) in labels {
         let text = truncate_display(&text, max_w as usize);
         let width = display_width(&text) as i32;
         let screen_x = canvas.x as i32 + x;
@@ -1302,7 +1497,7 @@ fn render_edges(
             screen_x,
             screen_y,
             width,
-            &[(text, label_style)],
+            &[(text, if hot { label_style } else { muted_label_style })],
         );
     }
 }
@@ -1585,7 +1780,7 @@ fn render_cards(
                             .bg(theme.sidebar())
                             .add_modifier(badge_mod),
                         Badge::Fk => Style::new()
-                            .fg(theme.accent())
+                            .fg(theme.accent_text())
                             .bg(theme.sidebar())
                             .add_modifier(badge_mod),
                         Badge::None => body_style,
@@ -1864,6 +2059,30 @@ mod tests {
             render(frame, frame.area(), &state, &graph(), &Theme::default());
         });
         assert!(rendered.contains("no tables match"), "{rendered}");
+    }
+
+    #[test]
+    fn minimap_renders_when_graph_overflows_viewport() {
+        let mut graph = graph();
+        for i in 0..20 {
+            graph.tables.push(GraphTable {
+                schema: "public".into(),
+                name: format!("table_{i}"),
+                columns: vec![col("id", "integer", true), col("name", "text", false)],
+            });
+        }
+        let state = SchemaMapState {
+            zoom: 1,
+            ..Default::default()
+        };
+        let rendered = render_to_string(60, 18, |frame| {
+            render(frame, frame.area(), &state, &graph, &Theme::default());
+        });
+        assert!(rendered.contains(" map "), "{rendered}");
+        assert!(
+            rendered.contains('▪') || rendered.contains('◆'),
+            "{rendered}"
+        );
     }
 
     #[test]

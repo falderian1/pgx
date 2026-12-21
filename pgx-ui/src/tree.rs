@@ -25,12 +25,47 @@ pub struct TreeState {
     pub selected: String,
     pub filter: String,
     pub top: usize,
+    /// Horizontal scroll offset in display cells for long labels.
+    pub left: usize,
 }
 
 impl TreeState {
     pub fn set_roots(&mut self, roots: Vec<TreeNode>) {
         self.roots = roots;
         self.top = 0;
+        self.left = 0;
+    }
+
+    /// Width in cells of the widest visible tree row.
+    pub fn content_width(&self) -> usize {
+        if self.filter.is_empty() {
+            return max_width_nodes(&self.roots, 0);
+        }
+        let mut max = 0;
+        for (id, depth) in self.visible() {
+            let node = find_ref(&self.roots, &id);
+            let (marker, label) = match node {
+                Some(node) => (disclosure(node), node.label.as_str()),
+                None => ("  ", id.as_str()),
+            };
+            let width = depth * 2
+                + unicode_width::UnicodeWidthStr::width(marker)
+                + unicode_width::UnicodeWidthStr::width(label);
+            max = max.max(width);
+        }
+        max
+    }
+
+    /// Scroll horizontally, clamped so content cannot be scrolled past its end.
+    pub fn scroll_horizontal(&mut self, delta: i16, view_width: usize) {
+        let max = self.content_width().saturating_sub(view_width);
+        let next = self.left as i32 + i32::from(delta);
+        self.left = next.clamp(0, max as i32) as usize;
+    }
+
+    pub fn clamp_horizontal(&mut self, view_width: usize) {
+        let max = self.content_width().saturating_sub(view_width);
+        self.left = self.left.min(max);
     }
 
     /// Depth-first walk of expanded nodes, returning `(id, depth)` in display order.
@@ -200,7 +235,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
         theme.border()
     };
     let title = if state.filter.is_empty() {
-        "schema".to_owned()
+        if state.left > 0 {
+            format!("schema · col {}", state.left + 1)
+        } else {
+            "schema".to_owned()
+        }
     } else {
         format!("schema /{}", state.filter)
     };
@@ -213,6 +252,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
     let inner = inner_area(area);
 
     let rows = state.visible();
+    let content_w = state.content_width();
     let visible = inner.height as usize;
     let mut lines = Vec::with_capacity(visible);
     for offset in 0..visible {
@@ -226,9 +266,33 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
             None => ("  ", id.as_str()),
         };
         let selected = id == &state.selected;
-        lines.push(build_line(depth, marker, label, selected, theme));
+        lines.push(build_line(
+            depth, marker, label, selected, state.left, theme,
+        ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+    crate::scroll::render_horizontal(
+        frame,
+        area,
+        state.left,
+        usize::from(inner.width),
+        content_w,
+        theme,
+    );
+}
+
+fn max_width_nodes(nodes: &[TreeNode], depth: usize) -> usize {
+    let mut max = 0;
+    for node in nodes {
+        let width = depth * 2
+            + unicode_width::UnicodeWidthStr::width(disclosure(node))
+            + unicode_width::UnicodeWidthStr::width(node.label.as_str());
+        max = max.max(width);
+        if node.expanded {
+            max = max.max(max_width_nodes(&node.children, depth + 1));
+        }
+    }
+    max
 }
 
 fn disclosure(node: &TreeNode) -> &'static str {
@@ -246,10 +310,11 @@ fn build_line(
     marker: &str,
     label: &str,
     selected: bool,
+    left: usize,
     theme: &Theme,
 ) -> Line<'static> {
     let indent = "  ".repeat(*depth);
-    let text = format!("{indent}{marker}{label}");
+    let text = trim_left(&format!("{indent}{marker}{label}"), left);
     let style = if selected {
         Style::new()
             .bg(theme.accent())
@@ -259,6 +324,23 @@ fn build_line(
         Style::new().fg(theme.foreground()).bg(theme.sidebar())
     };
     Line::from(Span::styled(text, style))
+}
+
+fn trim_left(text: &str, skip: usize) -> String {
+    if skip == 0 {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used < skip {
+            used += width;
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn find_ref<'a>(nodes: &'a [TreeNode], id: &str) -> Option<&'a TreeNode> {
@@ -361,6 +443,32 @@ mod tests {
             render(frame, frame.area(), &state, &Theme::default(), false);
         });
         insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn horizontal_scroll_trims_long_labels_and_shows_bar() {
+        let mut state = TreeState::default();
+        state.set_roots(vec![leaf(
+            "public.a_very_long_table_name_that_never_fits",
+            "a_very_long_table_name_that_never_fits",
+        )]);
+        let before = render_to_string(20, 5, |frame| {
+            render(frame, frame.area(), &state, &Theme::default(), true);
+        });
+        assert!(before.contains('◀'), "{before}");
+        assert!(before.contains("▶"), "{before}");
+        assert!(state.content_width() > 16);
+        state.scroll_horizontal(4, 16);
+        assert_eq!(state.left, 4);
+        let after = render_to_string(20, 5, |frame| {
+            render(frame, frame.area(), &state, &Theme::default(), true);
+        });
+        assert!(after.contains("col 5"), "{after}");
+        assert_ne!(before, after);
+        state.scroll_horizontal(-100, 16);
+        assert_eq!(state.left, 0);
+        state.scroll_horizontal(1000, 16);
+        assert_eq!(state.left, state.content_width() - 16);
     }
 
     #[test]

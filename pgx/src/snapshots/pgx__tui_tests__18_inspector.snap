@@ -5,11 +5,11 @@ expression: self.screen()
  pgx  Query  History  Connections  Settings  Schema                                                                  space menu · : commands
      ───────                                                                                                                                
 ┌schema────────────────────┐ ▌ buffer 1  +         pgx@localhost:55432/pg · Space w ▌DATA  MESSAGES                            3 rows · 7 ms
-│                          │┌editor────────────────────────────────────────────────┐┌results 1/2 · [ ] switch──────────────────────────────┐
-│                          ││  1 -- pgx                                            ││id ▼           name           note                    │
-│                          ││  2 select 1;                                         ││ ┌note──────────────────────────────────────────────┐ │
-│                          ││  3                                                   ││ │{          2 Grace          null                  │ │
-│                          ││                                                      ││ │  "active": true,           {"role":"admi…        │ │
+│                          │┌editor────────────────────────────────────────────────┐┌results 1/2───────────────────────────────────────────┐
+│                          ││  1 -- pgx                                            ││id ▼ name   note                                      │
+│                          ││  2 select 1;                                         ││ ┌inspect · note · Esc close────────────────────────┐ │
+│                          ││  3                                                   ││ │{                                                 │ │
+│                          ││                                                      ││ │  "active": true,                                 │ │
 │                          ││                                                      ││ │  "role": "admin"                                 │ │
 │                          ││                                                      ││ │}                                                 │ │
 │                          ││                                                      ││ │                                                  │ │
@@ -35,5 +35,5 @@ expression: self.screen()
 │                          ││                                                      ││                                                      │
 └──────────────────────────┘└──────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────┘
  Esc close inspector                                                                                                                        
- NORMAL  results  idle  postgres://pgx:***@localhost:55432/p  1 matches                                                   Ln 3, Col 1 · SQL 
+ NORMAL results idle pgx@localhost:55432/pgx_test 1 matches                                                               row 3/3 · col 3/3 
 :

@@ -5,6 +5,7 @@ pub mod buffer;
 pub mod command;
 pub mod context;
 pub mod editor;
+pub mod format;
 pub mod highlight;
 pub mod keymap;
 pub mod mode;

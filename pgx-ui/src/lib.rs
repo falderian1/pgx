@@ -13,6 +13,7 @@ pub mod pages;
 pub mod picker;
 pub mod results;
 pub mod schema_map;
+pub mod scroll;
 pub mod status;
 pub mod tabs;
 pub mod theme;

@@ -10,6 +10,9 @@ fn entry(sql: &str) -> HistoryEntry {
         at: 1_700_000_000,
         duration_ms: 3,
         success: true,
+        error: None,
+        rows: None,
+        pinned: false,
     }
 }
 

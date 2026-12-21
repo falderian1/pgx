@@ -29,6 +29,6 @@ expression: self.screen()
 │                  ││                                      ││                                      │
 │                  ││                                      ││                                      │
 └──────────────────┘└──────────────────────────────────────┘└──────────────────────────────────────┘
- i insert · Alt-Enter run · Space menu · : command · / search · ? help · Ctrl-w pane                
- NORMAL  editor  idle  not connected  ready                                       Ln 3, Col 1 · SQL 
+ i insert · Alt-Enter run · Space menu · : command · / search · Shift←→ scroll · Ctrl-w pane        
+ NORMAL editor idle not connected ready                                           Ln 3, Col 1 · SQL 
 :

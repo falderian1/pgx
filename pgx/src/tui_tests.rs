@@ -375,9 +375,10 @@ fn fixture_sets() -> Vec<ResultSet> {
 
 fn database_app() -> AppState {
     let mut app = isolated_app();
-    app.reduce(Action::DbEvent(DbEvent::Connected(
-        "postgres://pgx:***@localhost:55432/pgx_test".into(),
-    )));
+    app.reduce(Action::DbEvent(DbEvent::Connected {
+        label: "postgres://pgx:***@localhost:55432/pgx_test".into(),
+        identity: "pgx@localhost:55432/pgx_test?sslmode=prefer".into(),
+    }));
     app.reduce(Action::DbEvent(DbEvent::Results {
         sets: fixture_sets(),
         elapsed: Duration::from_millis(12),
@@ -777,6 +778,9 @@ fn history_snippets_and_settings_pages_cycle_by_cycle() {
             at: 1_700_000_000,
             duration_ms: duration,
             success,
+            error: None,
+            rows: None,
+            pinned: false,
         });
     }
     app.snippets = Snippets {
@@ -1503,12 +1507,15 @@ fn connecting_to_new_db_clears_connection_scoped_state() {
     app.pending_graph_refresh = true;
     let old_buffer = app.editor.buffer.text();
     let old_label = app.connection_label.clone();
+    let old_identity = app.connection_identity.clone();
 
-    app.reduce(Action::DbEvent(DbEvent::Connected(
-        "postgres://other:***@db.internal:5432/other".into(),
-    )));
+    app.reduce(Action::DbEvent(DbEvent::Connected {
+        label: "postgres://other:***@db.internal:5432/other".into(),
+        identity: "other@db.internal:5432/other?sslmode=prefer".into(),
+    }));
     assert!(app.connected);
     assert_ne!(app.connection_label, old_label);
+    assert_ne!(app.connection_identity, old_identity);
     assert_eq!(app.txn, "idle");
     assert!(app.results.is_empty());
     assert_eq!(app.result_index, 0);
@@ -1535,9 +1542,10 @@ fn connecting_to_new_db_clears_connection_scoped_state() {
     // Reconnecting to the same target keeps the displayed result sets.
     let mut same = database_app();
     let label = same.connection_label.clone();
+    let identity = same.connection_identity.clone();
     let sets_before = same.results.len();
     same.grid.inspecting = true;
-    same.reduce(Action::DbEvent(DbEvent::Connected(label)));
+    same.reduce(Action::DbEvent(DbEvent::Connected { label, identity }));
     assert_eq!(same.results.len(), sets_before);
     assert!(!same.grid.inspecting);
     assert!(same.pending_tree_refresh);
@@ -1548,9 +1556,10 @@ fn history_page_is_scoped_to_current_connection_and_can_show_all() {
     let mut app = isolated_app();
     app.connected = true;
     app.connection_label = "postgres://dev@localhost:5432/dev".into();
+    app.connection_identity = "dev@localhost:5432/dev?sslmode=prefer".into();
     for (sql, connection) in [
-        ("select 'from_dev'", "postgres://dev@localhost:5432/dev"),
-        ("select 'from_prod'", "postgres://prod@db:5432/app"),
+        ("select 'from_dev'", "dev@localhost:5432/dev?sslmode=prefer"),
+        ("select 'from_prod'", "prod@db:5432/app?sslmode=prefer"),
     ] {
         app.history.record(HistoryEntry {
             sql: sql.into(),
@@ -1558,6 +1567,9 @@ fn history_page_is_scoped_to_current_connection_and_can_show_all() {
             at: 1_700_000_000,
             duration_ms: 1,
             success: true,
+            error: None,
+            rows: None,
+            pinned: false,
         });
     }
     let mut h = Harness::new(app, 100, 30);
@@ -1576,6 +1588,386 @@ fn history_page_is_scoped_to_current_connection_and_can_show_all() {
     assert!(!h.app.history_scope_all);
     assert_eq!(h.app.history_filtered().len(), 1);
     h.expect_no_text("from_prod");
+}
+
+#[test]
+fn results_row_numbers_filter_copy_formats_and_autofit() {
+    let mut h = Harness::new(database_app(), 120, 35);
+    h.ctrl('w').key(KeyCode::Char('j'));
+    assert_eq!(h.app.focus, Pane::Results);
+
+    h.key(KeyCode::Char('r'));
+    assert!(h.app.grid.show_rownums);
+    h.expect_text(" 1 │").expect_text(" # │");
+
+    h.key(KeyCode::Char('/'))
+        .text("Ada")
+        .key(KeyCode::Enter)
+        .key(KeyCode::Char('F'));
+    assert!(h.app.grid.filter_only);
+    h.expect_text("Ada").expect_no_text("Grace");
+    h.key(KeyCode::Char('F'));
+    assert!(!h.app.grid.filter_only);
+    h.expect_text("Grace");
+
+    h.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    h.text("copy as JSON");
+    h.key(KeyCode::Enter);
+    let copied = h.clipboard.clone().unwrap_or_default();
+    assert!(copied.trim_start().starts_with('['), "{copied}");
+
+    h.app.reduce(Action::GridAutoFitColumn(1));
+    let width = h.app.grid.widths[1];
+    assert!((6..=80).contains(&width));
+    assert_ne!(width, 14);
+}
+
+#[test]
+fn history_pins_errors_rows_and_snippet_manager_commands() {
+    let dir = std::env::temp_dir().join(format!(
+        "pgx-roadmap-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let history_path = dir.join("history.jsonl");
+    let snippets_path = dir.join("snippets.toml");
+    let mut app = isolated_app();
+    app.connected = true;
+    app.connection_label = "dev".into();
+    app.connection_identity = "dev".into();
+    app.history_path = Some(history_path.clone());
+    app.snippets_path = Some(snippets_path.clone());
+    app.history.record(HistoryEntry {
+        sql: "select broken".into(),
+        connection: "dev".into(),
+        at: 1_700_000_001,
+        duration_ms: 4,
+        success: false,
+        error: Some("relation does not exist".into()),
+        rows: Some(3),
+        pinned: false,
+    });
+    let mut h = Harness::new(app, 110, 30);
+    h.alt('2');
+    h.expect_text("relation does not exist")
+        .expect_text("3 rows");
+    h.key(KeyCode::Char('p'));
+    assert!(h.app.history.entries()[0].pinned);
+    h.expect_text("★");
+    h.expect_text("pinned");
+    let saved = pgx_db::history::History::load(&history_path);
+    assert!(saved.entries()[0].pinned);
+    h.key(KeyCode::Char('p'));
+    assert!(!h.app.history.entries()[0].pinned);
+
+    h.alt('1');
+    h.key(KeyCode::Char(':'))
+        .text("snippet add count select count(*) from users")
+        .key(KeyCode::Enter);
+    assert_eq!(
+        h.app.snippets.get("count").map(|s| s.body.as_str()),
+        Some("select count(*) from users")
+    );
+    assert!(snippets_path.exists());
+    h.key(KeyCode::Char(':'))
+        .text("snippet del count")
+        .key(KeyCode::Enter);
+    assert!(h.app.snippets.get("count").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schema_graph_focus_modes_layout_labels_and_open_in_tree() {
+    let mut app = tree_app();
+    app.schema_graph = fixture_graph();
+    let mut h = Harness::new(app, 100, 30);
+    h.alt('5');
+    h.key(KeyCode::Char('c'));
+    assert_eq!(h.app.schema_map.focus_mode, 1);
+    assert_eq!(h.app.schema_map.focus_mode_label(), "connected");
+    h.key(KeyCode::Char('c'));
+    assert_eq!(h.app.schema_map.focus_mode, 2);
+    h.key(KeyCode::Char('c'));
+    assert_eq!(h.app.schema_map.focus_mode, 0);
+    h.key(KeyCode::Char('e'));
+    assert!(h.app.schema_map.show_edge_labels);
+    h.key(KeyCode::Char('v'));
+    assert!(h.app.schema_map.compact_layout);
+    h.key(KeyCode::Char('t'));
+    assert_eq!(h.app.page, Page::Sql);
+    assert_eq!(h.app.focus, Pane::Tree);
+    assert_eq!(h.app.tree.selected, "public.users");
+}
+
+#[test]
+fn casual_editor_types_and_navigates_without_helix_modes() {
+    let mut app = isolated_app();
+    app.casual_editing = true;
+    app.editor = EditorState::new("");
+    app.editor.set_mode(pgx_edit::mode::Mode::Normal);
+    let mut h = Harness::new(app, 100, 30);
+    // Idle casual mode: Enter starts editing.
+    assert_eq!(h.app.editor.mode, pgx_edit::mode::Mode::Normal);
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.editor.mode, pgx_edit::mode::Mode::Insert);
+    for ch in "select 1;".chars() {
+        h.key(KeyCode::Char(ch));
+    }
+    assert_eq!(h.app.editor.buffer.text(), "select 1;");
+    h.key(KeyCode::Home);
+    assert_eq!(h.app.editor.selection.head(), 0);
+    for ch in "-- ".chars() {
+        h.key(KeyCode::Char(ch));
+    }
+    assert_eq!(h.app.editor.buffer.text(), "-- select 1;");
+    h.key(KeyCode::End);
+    assert_eq!(h.app.editor.selection.head(), 12);
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.editor.buffer.text(), "-- select 1;\n");
+    for ch in "select 2;".chars() {
+        h.key(KeyCode::Char(ch));
+    }
+    assert_eq!(h.app.editor.buffer.text(), "-- select 1;\nselect 2;");
+    h.key(KeyCode::Left);
+    h.key(KeyCode::Delete);
+    assert_eq!(h.app.editor.buffer.text(), "-- select 1;\nselect 2");
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.editor.mode, pgx_edit::mode::Mode::Normal);
+    h.expect_text("CASUAL");
+    // Idle Space opens the menu, and `i` is the other edit hotkey.
+    h.key(KeyCode::Char(' '));
+    assert!(h.app.space_prefix);
+    h.key(KeyCode::Char(' '));
+    assert!(!h.app.space_prefix);
+    h.key(KeyCode::Char('i'));
+    assert_eq!(h.app.editor.mode, pgx_edit::mode::Mode::Insert);
+    h.expect_text("EDIT");
+}
+
+#[test]
+fn ctrl_space_menu_switches_tabs_while_casual_editing() {
+    let mut app = isolated_app();
+    app.casual_editing = true;
+    app.editor.set_mode(pgx_edit::mode::Mode::Normal);
+    let mut h = Harness::new(app, 100, 30);
+    // Idle casual mode leaves plain Space for the menu.
+    h.key(KeyCode::Char(' '));
+    assert!(h.app.space_prefix);
+    h.key(KeyCode::Char(' '));
+    assert!(!h.app.space_prefix);
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.editor.mode, pgx_edit::mode::Mode::Insert);
+    // Plain Space types a space while editing.
+    h.key(KeyCode::Char(' '));
+    assert!(!h.app.space_prefix);
+    assert!(
+        h.app.editor.buffer.text().contains(" -- pgx") || h.app.editor.buffer.text().ends_with(' ')
+    );
+
+    // Ctrl-Space opens the menu while editing; n creates a second tab, 1/2 switch.
+    h.key_mod(KeyCode::Char(' '), KeyModifiers::CONTROL);
+    assert!(h.app.space_prefix);
+    h.key(KeyCode::Char('n'));
+    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.tabs.active, 1);
+    h.key_mod(KeyCode::Char(' '), KeyModifiers::CONTROL)
+        .key(KeyCode::Char('1'));
+    assert_eq!(h.app.tabs.active, 0);
+    h.key_mod(KeyCode::Char(' '), KeyModifiers::CONTROL)
+        .key(KeyCode::Char('2'));
+    assert_eq!(h.app.tabs.active, 1);
+
+    // Palette can also switch tabs.
+    h.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    h.text("tab: 1");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.tabs.active, 0);
+}
+
+#[test]
+fn casual_editor_autocompletes_table_names() {
+    use pgx_db::catalog::{NodeKind, make_node};
+    let mut app = isolated_app();
+    app.casual_editing = true;
+    app.editor = EditorState::new("select * from ");
+    app.editor.set_mode(pgx_edit::mode::Mode::Insert);
+    app.focus = Pane::Editor;
+    app.reduce(Action::DbEvent(DbEvent::CatalogLoaded(vec![
+        make_node(
+            "public.users".into(),
+            Some("public".into()),
+            NodeKind::Table,
+            "users".into(),
+            true,
+        ),
+        make_node(
+            "public.orders".into(),
+            Some("public".into()),
+            NodeKind::Table,
+            "orders".into(),
+            true,
+        ),
+    ])));
+    let mut h = Harness::new(app, 100, 30);
+    h.key(KeyCode::Char('u'));
+    assert!(h.app.completion.open, "typing should open completion");
+    assert!(
+        h.app
+            .completion
+            .candidates
+            .iter()
+            .any(|candidate| candidate.label == "users")
+    );
+    h.expect_text("users");
+    h.key(KeyCode::Tab);
+    assert_eq!(h.app.editor.buffer.text(), "select * from users");
+    assert!(!h.app.completion.open);
+}
+
+#[test]
+fn horizontal_scroll_keys_mouse_and_inspector_overlay() {
+    // Editor: Shift+Right scrolls long lines; scrollbar appears on the border.
+    let mut app = isolated_app();
+    app.editor = EditorState::new(&"select ".repeat(40));
+    let mut h = Harness::new(app, 80, 24);
+    h.key_mod(KeyCode::Right, KeyModifiers::SHIFT);
+    assert!(h.app.editor.left_col > 0);
+    h.expect_text("editor · col");
+    h.expect_text("◀");
+
+    // Tree: Right/Left and horizontal wheel scroll long labels.
+    let mut app = isolated_app();
+    app.tree.set_roots(vec![pgx_ui::tree::TreeNode {
+        id: "public.a_very_long_table_name".into(),
+        label: "a_very_long_table_name".into(),
+        leaf: true,
+        expanded: false,
+        children: Vec::new(),
+    }]);
+    app.focus = Pane::Tree;
+    let mut h = Harness::new(app, 80, 24);
+    h.key(KeyCode::Right);
+    assert_eq!(h.app.tree.left, 4);
+    h.expect_text("schema · col 5");
+    h.expect_text("◀");
+    let rects = h.rects();
+    h.mouse(
+        MouseEventKind::ScrollLeft,
+        rects.tree.x + 2,
+        rects.tree.y + 2,
+    );
+    assert_eq!(h.app.tree.left, 0);
+
+    // Results: arrows / horizontal wheel scroll columns; bar and title update.
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.app.grid.widths = vec![20, 20, 20];
+    h.ctrl('w').key(KeyCode::Char('j'));
+    h.key(KeyCode::Right);
+    assert_eq!(h.app.grid.col, 1);
+    h.expect_text("cols ");
+    h.expect_text("◀");
+    let rects = h.rects();
+    h.mouse(
+        MouseEventKind::ScrollLeft,
+        rects.results.x + 3,
+        rects.results.y + 3,
+    );
+    assert_eq!(h.app.grid.col, 0);
+
+    // Inspector is a clean overlay now, not a mangled column box.
+    h.key(KeyCode::Enter);
+    assert!(h.app.grid.inspecting);
+    h.expect_text("inspect · id");
+    h.key(KeyCode::Esc);
+    assert!(!h.app.grid.inspecting);
+}
+
+#[test]
+fn reconnect_banner_shows_retry_countdown_and_last_connected_time() {
+    let mut h = Harness::new(database_app(), 110, 30);
+    assert!(h.app.last_connected_at.is_some());
+    h.app.reduce(Action::DbEvent(DbEvent::Disconnected));
+    h.tick();
+    h.expect_text("retry in 5s")
+        .expect_text("last connected")
+        .expect_text("Enter now");
+    h.app.reduce(Action::ReconnectTick);
+    h.tick();
+    h.expect_text("retry in 4s");
+    h.app.reduce(Action::ReconnectTick);
+    h.app.reduce(Action::ReconnectTick);
+    h.app.reduce(Action::ReconnectTick);
+    h.app.reduce(Action::ReconnectTick);
+    h.tick();
+    assert!(!h.app.connection_lost);
+    assert!(h.app.pending_reconnect);
+}
+
+#[test]
+fn query_errors_render_in_copyable_error_column() {
+    let mut h = Harness::new(database_app(), 120, 35);
+    h.app.reduce(Action::DbEvent(DbEvent::Error {
+        message: "syntax error at or near \"FROM\"".into(),
+        position: Some(8),
+        buffer_start: 0,
+        txn: "Failed".into(),
+    }));
+    assert_eq!(h.app.results.len(), 1);
+    assert_eq!(h.app.results[0].columns, vec!["kind", "error"]);
+    assert_eq!(h.app.grid.col, 1);
+    h.ctrl('w').key(KeyCode::Char('j'));
+    h.expect_text("syntax error at or near");
+    h.key(KeyCode::Char('y'));
+    assert_eq!(
+        h.clipboard.as_deref(),
+        Some("syntax error at or near \"FROM\"")
+    );
+}
+
+#[test]
+fn command_palette_recents_dynamic_entries_and_notifications_inbox() {
+    let mut h = Harness::default_at(110, 30);
+    h.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(h.app.picker.open);
+    assert!(
+        h.app
+            .picker
+            .items
+            .iter()
+            .any(|item| item.value == "theme:nord")
+    );
+    assert!(
+        h.app
+            .picker
+            .items
+            .iter()
+            .any(|item| item.value == "setting:0")
+    );
+    h.text("theme: nord");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.theme_name, "nord");
+    h.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert_eq!(h.app.picker.items[0].value, "theme:nord");
+    h.key(KeyCode::Esc);
+
+    let mut h = Harness::new(database_app(), 120, 35);
+    h.app.reduce(Action::DbEvent(DbEvent::Notify {
+        channel: "jobs".into(),
+        payload: "done".into(),
+    }));
+    h.ctrl('w').key(KeyCode::Char('j'));
+    h.app
+        .reduce(Action::PanelSwitch(pgx_ui::pages::PanelTab::Output));
+    h.tick();
+    h.expect_text("jobs")
+        .expect_text("done")
+        .expect_text("recent toasts");
+    h.key(KeyCode::Char('/')).text("zzz").key(KeyCode::Enter);
+    h.expect_text("no matching notifications");
+    h.key(KeyCode::Char('c'));
+    assert!(h.app.notifications.is_empty());
+    h.expect_text("no notifications yet");
 }
 
 #[test]
@@ -1895,6 +2287,9 @@ fn paste_routes_to_the_active_text_target_only() {
         at: 1_700_000_000,
         duration_ms: 1,
         success: true,
+        error: None,
+        rows: None,
+        pinned: false,
     });
     let mut h = Harness::new(app, 100, 30);
     h.alt('2').key(KeyCode::Char('/'));
@@ -2090,6 +2485,7 @@ fn clipboard_changes_only_on_explicit_grid_copy() {
     let copied_cell = h.clipboard.clone();
     assert!(copied_cell.is_some());
     assert_eq!(h.app.status_message, "cell copied");
+    assert_eq!(h.app.toasts.text(), Some("cell copied"));
 
     // Further navigation must not overwrite the copied value.
     h.key(KeyCode::Char('j'));
@@ -2110,6 +2506,7 @@ fn clipboard_changes_only_on_explicit_grid_copy() {
     assert!(copied_row.is_some());
     assert_ne!(copied_row, copied_cell);
     assert_eq!(h.app.status_message, "row copied");
+    assert_eq!(h.app.toasts.text(), Some("row copied"));
     h.key(KeyCode::Char('j')).key(KeyCode::Char('k'));
     assert_eq!(h.clipboard, copied_row);
 }
@@ -2306,6 +2703,9 @@ fn short_and_tall_terminals_clamp_grid_tree_history_and_pager_to_actual_heights(
             at: 1_700_000_000 + index,
             duration_ms: 1,
             success: true,
+            error: None,
+            rows: None,
+            pinned: false,
         });
     }
     let mut h = Harness::new(app, 80, 12);

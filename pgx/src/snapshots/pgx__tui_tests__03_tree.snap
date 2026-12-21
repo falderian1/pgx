@@ -5,11 +5,11 @@ expression: self.screen()
  pgx  Query  History  Connections  Settings  Schema                          space menu · : commands
      ───────                                                                                        
 ┌schema────────────┐ ▌ buffer 1  +                          ▌DATA  MESSAGES            3 rows · 7 ms
-│▾ public          │┌editor────────────────────────────────┐┌results 1/2 · [ ] switch──────────────┐
-│  ▸ users         ││  1 -- pgx                            ││id             name                   │
-│    orders        ││  2 select 1;                         ││             1 Ada                    │
-│                  ││  3                                   ││             2 Grace                  │
-│                  ││                                      ││             3 Linus                  │
+│▾ public          │┌editor────────────────────────────────┐┌results 1/2 · cols 1-2/3──────────────┐
+│  ▸ users         ││  1 -- pgx                            ││  id name                             │
+│    orders        ││  2 select 1;                         ││   1 Ada                              │
+│                  ││  3                                   ││   2 Grace                            │
+│                  ││                                      ││   3 Linus                            │
 │                  ││                                      ││                                      │
 │                  ││                                      ││                                      │
 │                  ││                                      ││                                      │
@@ -28,7 +28,7 @@ expression: self.screen()
 │                  ││                                      ││                                      │
 │                  ││                                      ││                                      │
 │                  ││                                      ││                                      │
-└──────────────────┘└──────────────────────────────────────┘└──────────────────────────────────────┘
- j/k move · l/h expand · Enter detail · / filter · s select · r refresh                             
- NORMAL  sidebar  idle  postgres://pgx:***@localhost:55432/p  schema expanded     Ln 3, Col 1 · SQL 
+└──────────────────┘└──────────────────────────────────────┘└◀━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━─────▶┘
+ j/k move · l/h expand · ←/→ scroll · Enter detail · / filter · s select · r refresh                
+ NORMAL sidebar idle pgx@localhost:55432/pgx_test schema expanded                 Ln 3, Col 1 · SQL 
 :

@@ -50,29 +50,6 @@ impl ConnectionConfig {
         Self::from_parts(Params::default())
     }
 
-    /// Best-effort variant for callers that cannot return a connection error.
-    pub fn from_env() -> Self {
-        Self::from_env_checked().unwrap_or_else(|_| {
-            let user = env::var("PGUSER")
-                .or_else(|_| env::var("USER"))
-                .unwrap_or_else(|_| "postgres".into());
-            let dbname = env::var("PGDATABASE").unwrap_or_else(|_| user.clone());
-            let mut config = Self {
-                host: env::var("PGHOST").unwrap_or_else(|_| "localhost".into()),
-                port: env::var("PGPORT")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(5432),
-                user,
-                password: env::var("PGPASSWORD").ok(),
-                dbname,
-                sslmode: SslMode::Prefer,
-            };
-            config.load_pgpass();
-            config
-        })
-    }
-
     /// Parse a URL (`postgres://...`) or libpq keyword string
     /// (`host=... user=... dbname=...`), honoring `service=` / `PGSERVICE`.
     pub fn from_url(url: &str) -> Result<Self, DbError> {
@@ -190,6 +167,19 @@ impl ConnectionConfig {
         format!(
             "postgres://{}{}:{}/{}",
             credentials, self.host, self.port, self.dbname
+        )
+    }
+
+    /// Stable history identity: host/user/port/db/sslmode, no credentials.
+    /// Distinct sslmode or user connections get separate history tags.
+    pub fn identity(&self) -> String {
+        format!(
+            "{}@{}:{}/{}?sslmode={}",
+            self.user,
+            self.host,
+            self.port,
+            self.dbname,
+            self.sslmode.label()
         )
     }
 
@@ -690,6 +680,27 @@ host = other.example
             .as_deref(),
             Some("p:ss")
         );
+    }
+
+    #[test]
+    fn identity_ignores_password_but_tracks_ssl_and_user() {
+        let base =
+            ConnectionConfig::from_url("postgres://ada:secret@db.example:5432/app?sslmode=require")
+                .unwrap();
+        let other_password =
+            ConnectionConfig::from_url("postgres://ada:other@db.example:5432/app?sslmode=require")
+                .unwrap();
+        let other_ssl =
+            ConnectionConfig::from_url("postgres://ada:secret@db.example:5432/app?sslmode=disable")
+                .unwrap();
+        let other_user =
+            ConnectionConfig::from_url("postgres://bob:secret@db.example:5432/app?sslmode=require")
+                .unwrap();
+        assert_eq!(base.identity(), other_password.identity());
+        assert_eq!(base.identity(), "ada@db.example:5432/app?sslmode=require");
+        assert_ne!(base.identity(), other_ssl.identity());
+        assert_ne!(base.identity(), other_user.identity());
+        assert!(!base.identity().contains("secret"));
     }
 
     #[test]

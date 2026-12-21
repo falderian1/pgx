@@ -1,11 +1,11 @@
 use ratatui::style::Color;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Theme stored as hex strings so it can come from TOML.
 ///
 /// The default is the VS Code Dark+ palette: charcoal editor, darker sidebar,
 /// blue focus/status accents, and the usual SQL token colors.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Theme {
     pub background: String,
@@ -47,11 +47,59 @@ impl Theme {
         }
     }
 
+    /// Read a palette component by name (palette editor support).
+    pub fn component(&self, key: &str) -> Option<&str> {
+        Some(match key {
+            "background" => self.background.as_str(),
+            "foreground" => self.foreground.as_str(),
+            "muted" => self.muted.as_str(),
+            "accent" => self.accent.as_str(),
+            "border" => self.border.as_str(),
+            "status" => self.status.as_str(),
+            "sidebar" => self.sidebar.as_str(),
+            "keyword" => self.keyword.as_str(),
+            "string" => self.string.as_str(),
+            "number" => self.number.as_str(),
+            "comment" => self.comment.as_str(),
+            "function" => self.function.as_str(),
+            "null_value" => self.null_value.as_str(),
+            "highlight" => self.highlight.as_str(),
+            "error" => self.error.as_str(),
+            "success" => self.success.as_str(),
+            _ => return None,
+        })
+    }
+
+    /// Update one palette component; returns false for an unknown key.
+    pub fn set_component(&mut self, key: &str, value: &str) -> bool {
+        let slot = match key {
+            "background" => &mut self.background,
+            "foreground" => &mut self.foreground,
+            "muted" => &mut self.muted,
+            "accent" => &mut self.accent,
+            "border" => &mut self.border,
+            "status" => &mut self.status,
+            "sidebar" => &mut self.sidebar,
+            "keyword" => &mut self.keyword,
+            "string" => &mut self.string,
+            "number" => &mut self.number,
+            "comment" => &mut self.comment,
+            "function" => &mut self.function,
+            "null_value" => &mut self.null_value,
+            "highlight" => &mut self.highlight,
+            "error" => &mut self.error,
+            "success" => &mut self.success,
+            _ => return false,
+        };
+        *slot = value.to_owned();
+        true
+    }
+
     fn vscode() -> Self {
         Self {
             background: "#1E1E1E".into(),
             foreground: "#D4D4D4".into(),
-            muted: "#858585".into(),
+            muted: "#9D9D9D".into(),
             accent: "#007ACC".into(),
             border: "#3C3C3C".into(),
             status: "#007ACC".into(),
@@ -93,19 +141,19 @@ impl Theme {
         Self {
             background: "#2E3440".into(),
             foreground: "#D8DEE9".into(),
-            muted: "#7B88A1".into(),
+            muted: "#93A1BC".into(),
             accent: "#88C0D0".into(),
             border: "#3B4252".into(),
             status: "#5E81AC".into(),
             sidebar: "#272C36".into(),
             keyword: "#81A1C1".into(),
             string: "#A3BE8C".into(),
-            number: "#B48EAD".into(),
-            comment: "#616E88".into(),
+            number: "#C0A0C7".into(),
+            comment: "#93A1BC".into(),
             function: "#88C0D0".into(),
-            null_value: "#B48EAD".into(),
+            null_value: "#C0A0C7".into(),
             highlight: "#EBCB8B".into(),
-            error: "#BF616A".into(),
+            error: "#D98E96".into(),
             success: "#A3BE8C".into(),
         }
     }
@@ -114,7 +162,7 @@ impl Theme {
         Self {
             background: "#1A1B26".into(),
             foreground: "#C0CAF5".into(),
-            muted: "#565F89".into(),
+            muted: "#8A93BD".into(),
             accent: "#7AA2F7".into(),
             border: "#3B4261".into(),
             status: "#7AA2F7".into(),
@@ -122,7 +170,7 @@ impl Theme {
             keyword: "#BB9AF7".into(),
             string: "#9ECE6A".into(),
             number: "#FF9E64".into(),
-            comment: "#565F89".into(),
+            comment: "#8A93BD".into(),
             function: "#7AA2F7".into(),
             null_value: "#FF9E64".into(),
             highlight: "#E0AF68".into(),
@@ -135,7 +183,7 @@ impl Theme {
         Self {
             background: "#1E1E2E".into(),
             foreground: "#CDD6F4".into(),
-            muted: "#6C7086".into(),
+            muted: "#9399B2".into(),
             accent: "#89B4FA".into(),
             border: "#313244".into(),
             status: "#89B4FA".into(),
@@ -143,7 +191,7 @@ impl Theme {
             keyword: "#CBA6F7".into(),
             string: "#A6E3A1".into(),
             number: "#FAB387".into(),
-            comment: "#6C7086".into(),
+            comment: "#9399B2".into(),
             function: "#89B4FA".into(),
             null_value: "#F5C2E7".into(),
             highlight: "#F9E2AF".into(),
@@ -190,11 +238,59 @@ impl Theme {
 
     /// Text drawn on top of an `accent`-filled selection/cursor/tab.
     pub fn on_accent(&self) -> Color {
-        if parse_hex(&self.accent).is_some() {
-            Color::Rgb(255, 255, 255)
+        readable_on(&self.accent, Color::Black)
+    }
+
+    /// Text drawn on top of the status bar fill.
+    pub fn on_status(&self) -> Color {
+        readable_on(&self.status, Color::White)
+    }
+
+    /// Accent color safe for foreground text on both background and sidebar.
+    /// Light custom accents are brightened toward white when contrast is low.
+    pub fn accent_text(&self) -> Color {
+        let Some(Color::Rgb(ar, ag, ab)) = parse_hex(&self.accent) else {
+            return self.accent();
+        };
+        let surfaces: Vec<f64> = [&self.background, &self.sidebar]
+            .into_iter()
+            .filter_map(|spec| match parse_hex(spec) {
+                Some(Color::Rgb(r, g, b)) => Some(luminance(r, g, b)),
+                _ => None,
+            })
+            .collect();
+        let surfaces = if surfaces.is_empty() {
+            vec![0.0]
         } else {
-            Color::Black
+            surfaces
+        };
+        let contrast = |r: u8, g: u8, b: u8| {
+            let l = luminance(r, g, b);
+            surfaces
+                .iter()
+                .map(|&surface| {
+                    let (hi, lo) = if l > surface {
+                        (l, surface)
+                    } else {
+                        (surface, l)
+                    };
+                    (hi + 0.05) / (lo + 0.05)
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        if contrast(ar, ag, ab) >= 4.5 {
+            return self.accent();
         }
+        for step in 1..=64 {
+            let t = f64::from(step) / 64.0;
+            let r = (f64::from(ar) + (255.0 - f64::from(ar)) * t).round() as u8;
+            let g = (f64::from(ag) + (255.0 - f64::from(ag)) * t).round() as u8;
+            let b = (f64::from(ab) + (255.0 - f64::from(ab)) * t).round() as u8;
+            if contrast(r, g, b) >= 4.5 {
+                return Color::Rgb(r, g, b);
+            }
+        }
+        Color::Rgb(255, 255, 255)
     }
 
     pub fn border(&self) -> Color {
@@ -290,6 +386,50 @@ fn parse_hex(value: &str) -> Option<Color> {
     Some(Color::Rgb(r, g, b))
 }
 
+/// WCAG relative luminance for an sRGB triple.
+fn luminance(r: u8, g: u8, b: u8) -> f64 {
+    let channel = |value: u8| {
+        let c = f64::from(value) / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+/// Pick white or near-black text for `spec`, keeping AA contrast (4.5:1)
+/// when the value is a fixed hex color.
+fn readable_on(spec: &str, fallback: Color) -> Color {
+    if let Some(Color::Rgb(r, g, b)) = parse_hex(spec) {
+        let bg = luminance(r, g, b);
+        let white_ratio = 1.05 / (bg + 0.05);
+        if white_ratio >= 4.5 {
+            Color::Rgb(255, 255, 255)
+        } else {
+            Color::Black
+        }
+    } else {
+        match parse_ansi(spec) {
+            Some(
+                Color::Cyan
+                | Color::Yellow
+                | Color::Gray
+                | Color::White
+                | Color::LightRed
+                | Color::LightGreen
+                | Color::LightYellow
+                | Color::LightBlue
+                | Color::LightMagenta
+                | Color::LightCyan,
+            ) => Color::Black,
+            Some(Color::Reset) | None => fallback,
+            Some(_) => Color::White,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Theme, parse_hex};
@@ -346,5 +486,90 @@ mod tests {
         assert_eq!(theme.status, "#007ACC");
         assert_eq!(theme.keyword, "#569CD6");
         assert_eq!(theme.function, "#DCDCAA");
+    }
+
+    fn color_luminance(color: Color) -> f64 {
+        match color {
+            Color::Rgb(r, g, b) => super::luminance(r, g, b),
+            Color::Black => 0.0,
+            Color::White => 1.0,
+            other => panic!("unexpected color {other:?}"),
+        }
+    }
+
+    fn color_contrast(a: Color, b: Color) -> f64 {
+        let (la, lb) = (color_luminance(a), color_luminance(b));
+        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn builtin_hex_themes_meet_text_contrast() {
+        for name in ["vscode", "petrol", "nord", "tokyo", "catppuccin"] {
+            let theme = Theme::builtin(name);
+            let bg = theme.background();
+            let sidebar = theme.sidebar();
+            for (label, color) in [
+                ("foreground", theme.foreground()),
+                ("muted", theme.muted()),
+                ("keyword", theme.keyword()),
+                ("string", theme.string()),
+                ("number", theme.number()),
+                ("comment", theme.comment()),
+                ("function", theme.function()),
+                ("null", theme.null_value()),
+                ("highlight", theme.highlight()),
+                ("error", theme.error()),
+                ("success", theme.success()),
+                ("accent_text", theme.accent_text()),
+            ] {
+                assert!(
+                    color_contrast(color, bg) >= 4.5,
+                    "{name}: {label} on background is {:.2}:1",
+                    color_contrast(color, bg)
+                );
+            }
+            for (label, color) in [
+                ("foreground", theme.foreground()),
+                ("muted", theme.muted()),
+                ("accent_text", theme.accent_text()),
+            ] {
+                assert!(
+                    color_contrast(color, sidebar) >= 4.5,
+                    "{name}: {label} on sidebar is {:.2}:1",
+                    color_contrast(color, sidebar)
+                );
+            }
+            assert!(
+                color_contrast(theme.on_accent(), theme.accent()) >= 4.5,
+                "{name}: selection text contrast is {:.2}:1",
+                color_contrast(theme.on_accent(), theme.accent())
+            );
+            assert!(
+                color_contrast(theme.on_status(), theme.status()) >= 4.5,
+                "{name}: status text contrast is {:.2}:1",
+                color_contrast(theme.on_status(), theme.status())
+            );
+        }
+    }
+
+    #[test]
+    fn light_accents_use_dark_ink() {
+        for name in ["nord", "tokyo", "catppuccin"] {
+            let theme = Theme::builtin(name);
+            assert_eq!(theme.on_accent(), Color::Black, "{name}");
+            assert_eq!(theme.on_status(), Color::Black, "{name}");
+        }
+    }
+
+    #[test]
+    fn accent_text_brightens_low_contrast_accent() {
+        let theme = Theme::default();
+        assert_ne!(theme.accent_text(), theme.accent());
+        assert!(color_contrast(theme.accent_text(), theme.background()) >= 4.5);
+        assert_eq!(
+            Theme::builtin("nord").accent_text(),
+            Theme::builtin("nord").accent()
+        );
     }
 }

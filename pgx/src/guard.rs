@@ -109,6 +109,17 @@ pub fn is_write(sql: &str) -> bool {
     })
 }
 
+/// True when any statement starts with DDL that can change catalog objects
+/// (tables, views, columns, functions...), so completion should refresh.
+pub fn is_schema_ddl(sql: &str) -> bool {
+    pgx_db::splitter::split(sql).into_iter().any(|statement| {
+        keywords_with_depth(&statement.sql)
+            .into_iter()
+            .find(|(_, depth)| *depth == 0)
+            .is_some_and(|(word, _)| matches!(word.as_str(), "create" | "alter" | "drop"))
+    })
+}
+
 /// Extract lowercased SQL keywords with parenthesis depth, skipping string
 /// literals, quoted identifiers, dollar quotes, and nested comments.
 fn keywords_with_depth(sql: &str) -> Vec<(String, usize)> {
@@ -251,7 +262,7 @@ fn skip_to_tag(chars: &[char], mut i: usize, tag: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Danger, classify, is_write};
+    use super::{Danger, classify, is_schema_ddl, is_write};
 
     #[test]
     fn select_is_safe() {
@@ -332,6 +343,21 @@ mod tests {
         ));
         assert!(!is_write("SET search_path TO public"));
         assert!(!is_write("COPY (SELECT 1) TO STDOUT"));
+    }
+
+    #[test]
+    fn schema_ddl_detection_ignores_strings_comments_and_dml() {
+        assert!(is_schema_ddl("create table t (x int)"));
+        assert!(is_schema_ddl("DROP TABLE users;"));
+        assert!(is_schema_ddl("alter table users add column y int"));
+        assert!(is_schema_ddl("-- migrate\nCREATE VIEW v AS SELECT 1"));
+        assert!(is_schema_ddl("select 1; drop table t"));
+        assert!(!is_schema_ddl("select * from t"));
+        assert!(!is_schema_ddl("update t set x = 1"));
+        assert!(!is_schema_ddl("select 'drop table t'"));
+        assert!(!is_schema_ddl("select $$create table t$$"));
+        assert!(!is_schema_ddl("insert into t values (1)"));
+        assert!(!is_schema_ddl("truncate t"));
     }
 
     #[test]

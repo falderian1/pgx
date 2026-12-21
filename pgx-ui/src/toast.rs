@@ -16,10 +16,11 @@ pub struct Toast {
     pub frames_left: u16,
 }
 
-/// Toast bar state: at most one visible toast at a time.
+/// Toast bar state: at most one visible toast at a time, plus recent history.
 #[derive(Debug, Clone, Default)]
 pub struct ToastState {
     current: Option<Toast>,
+    history: Vec<String>,
 }
 
 impl ToastState {
@@ -29,6 +30,14 @@ impl ToastState {
             text: text.to_owned(),
             frames_left: frames,
         });
+        self.history.retain(|entry| entry != text);
+        self.history.insert(0, text.to_owned());
+        self.history.truncate(20);
+    }
+
+    /// Recent toast texts, newest first.
+    pub fn history(&self) -> &[String] {
+        &self.history
     }
 
     /// Tick once per frame; returns true while a toast is visible.
@@ -94,5 +103,6 @@ mod tests {
         state.show("first", 5);
         state.show("second", 2);
         assert_eq!(state.text(), Some("second"));
+        assert_eq!(state.history(), ["second", "first"]);
     }
 }

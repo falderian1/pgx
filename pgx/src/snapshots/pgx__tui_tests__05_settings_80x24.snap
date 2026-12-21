@@ -4,25 +4,25 @@ expression: self.screen()
 ---
  pgx  Query  History  Connections  Settings  Schema      space menu · : commands
                                   ──────────                                    
-┌settings──────┐┌settings──────────────────────────────────────────────────────┐
-│ Theme        ││▸ Theme                   vscode                              │
-│ Sidebar width││    built-in: vscode, petrol, terminal, nord, tokyo, catppucci│
-│ Editor / resu││  Sidebar width           20%                                 │
-│ Read-only    ││    schema panel share of width (h/l adjust, drag border)     │
-│ Confirm dange││  Editor / results split  editor 50%                          │
-│ Zebra stripes││    editor share beside results (h/l adjust, drag border)     │
-│              ││  Read-only               [ ] off                             │
-│              ││    reject writes; SET default_transaction_read_only on connec│
-│              ││  Confirm dangerous       [x] on                              │
-│              ││    prompt before DROP / TRUNCATE / UPDATE·DELETE without WHER│
-│              ││  Zebra stripes           [ ] off                             │
-│              ││    alternate row background in the results grid              │
-│              ││                                                              │
-│              ││                                                              │
-│              ││                                                              │
-│              ││                                                              │
-│              ││                                                              │
-└──────────────┘└──────────────────────────────────────────────────────────────┘
+┌settings · saved to config.toml───────────────────────────────────────────────┐
+│▸ Theme                   vscode                                              │
+│    built-in themes · :themes gallery · :theme edit|import                    │
+│  Sidebar width           20%                                                 │
+│    schema panel share of width (h/l adjust, drag border)                     │
+│  Editor / results split  editor 50%                                          │
+│    editor share beside results (h/l adjust, drag border)                     │
+│  Read-only               [ ] off                                             │
+│    reject writes; SET default_transaction_read_only on connect               │
+│  Confirm dangerous       [x] on                                              │
+│    prompt before DROP / TRUNCATE / UPDATE·DELETE without WHERE               │
+│  Zebra stripes           [ ] off                                             │
+│    alternate row background in the results grid                              │
+│  Row numbers             [ ] off                                             │
+│    sticky row-number gutter in the results grid                              │
+│  Casual editing          [ ] off                                             │
+│    type directly in the editor; off = Helix modal keymap                     │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
  j/k move · h/l adjust · Enter toggle · Esc back                                
- NORMAL  sidebar  idle  postgres://pgx:***@localhost:55432/p  3 rows            
+ NORMAL settings idle pgx@localhost:55432/pgx_test 3 rows                       
 :

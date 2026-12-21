@@ -39,12 +39,6 @@ pub struct SchemaGraph {
 }
 
 impl SchemaGraph {
-    pub fn find_table(&self, schema: &str, name: &str) -> Option<&GraphTable> {
-        self.tables
-            .iter()
-            .find(|table| table.schema == schema && table.name == name)
-    }
-
     /// Foreign-key edges touching a table (outgoing and incoming).
     pub fn edges_for(&self, schema: &str, name: &str) -> Vec<&GraphEdge> {
         self.edges
@@ -270,7 +264,12 @@ mod tests {
         assert_eq!(graph.edges.len(), 1);
         assert_eq!(graph.edges_for("public", "users").len(), 1);
         assert_eq!(graph.edges_for("public", "orders").len(), 1);
-        assert!(graph.find_table("public", "orders").is_some());
+        assert!(
+            graph
+                .tables
+                .iter()
+                .any(|table| table.schema == "public" && table.name == "orders")
+        );
     }
 
     #[test]

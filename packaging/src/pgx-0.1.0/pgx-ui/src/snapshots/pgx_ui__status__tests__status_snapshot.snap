@@ -1,5 +1,0 @@
----
-source: pgx-ui/src/status.rs
-expression: rendered
----
- NORMAL  editor  idle       Ln 1, Col 1

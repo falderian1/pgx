@@ -195,11 +195,6 @@ impl Buffer {
         index - last_len
     }
 
-    /// Grapheme count, used by tests that check combining marks stay intact.
-    pub fn grapheme_count(&self, start: usize, end: usize) -> usize {
-        self.slice(start, end).graphemes(true).count()
-    }
-
     pub fn word_forward(&self, from: usize) -> usize {
         let mut i = from.min(self.len_chars());
         while let Some(ch) = self.char_at(i) {

@@ -8,8 +8,19 @@ use ratatui::{
 };
 
 pub fn render(frame: &mut Frame<'_>, area: Rect, active: bool, buffer: &str, theme: &Theme) {
+    render_with_prompt(frame, area, active, ":", buffer, theme);
+}
+
+pub fn render_with_prompt(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    active: bool,
+    prompt_text: &str,
+    buffer: &str,
+    theme: &Theme,
+) {
     let prompt = Span::styled(
-        ":",
+        prompt_text.to_owned(),
         Style::new()
             .fg(if active {
                 theme.accent()
