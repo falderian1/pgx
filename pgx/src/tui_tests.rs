@@ -2587,7 +2587,7 @@ fn help_scrolls_with_keys_and_clamps_after_resize() {
     h.key(KeyCode::Char('?'));
     assert!(h.app.help_open);
     assert_eq!(h.app.help_scroll, 0);
-    let rows = pgx_ui::help::rows(&h.app.keymap);
+    let rows = pgx_ui::help::rows_with_global(&h.app.keymap, &h.app.global_keymap);
     let visible = 12 - 2;
     assert!(rows.len() > visible);
     let first_desc = rows[0].description.clone();

@@ -1,7 +1,7 @@
 //! Help screen generated from the keymap plus the app-level bindings.
 
 use crate::theme::Theme;
-use pgx_edit::keymap::Keymap;
+use pgx_edit::keymap::{GlobalKeymap, Key, Keymap};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -18,45 +18,132 @@ pub struct HelpRow {
     pub description: String,
 }
 
-/// Build help rows from the editor keymap plus fixed app bindings.
+/// Build help rows from the editor keymap plus global bindings.
 ///
-/// The keymap rows come from `all_bindings()`; app-level keys (pane focus,
-/// run, picker, tabs, pager) are hardcoded because they live in the binary,
-/// not the edit keymap. Keeping both in one list is what makes the screen
-/// match reality: a snapshot test guards drift.
+/// App-level rows are resolved from `global`, so remapped shortcuts show
+/// their current keys in the help screen and Markdown export.
 pub fn rows(keymap: &Keymap) -> Vec<HelpRow> {
+    rows_with_global(keymap, &GlobalKeymap::default())
+}
+
+/// Build help rows using the live editor and global keymaps.
+pub fn rows_with_global(keymap: &Keymap, global: &GlobalKeymap) -> Vec<HelpRow> {
+    let g = GlobalHelp::new(global);
+    rows_with_help(keymap, &g)
+}
+
+fn rows_with_help(keymap: &Keymap, g: &GlobalHelp) -> Vec<HelpRow> {
     let mut rows: Vec<HelpRow> = vec![
-        row("Space r", "run selection"),
-        row("Space R", "run buffer"),
         row(
-            "Space / Ctrl-Space",
+            &g.prefixed("global.space-prefix", "space.run-selection"),
+            "run selection",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.run-buffer"),
+            "run buffer",
+        ),
+        row(
+            &g.id_text("global.space-prefix"),
             "which-key menu (Ctrl-Space while typing)",
         ),
-        row("Alt-Enter", "run selection"),
-        row("Enter / i (casual)", "start editing; Esc returns to idle"),
-        row("Ctrl-w h/j/k/l", "focus pane"),
+        row(&g.run_label(), "run selection"),
         row(
-            "Shift ←/→ (editor)",
+            &format!("{} / i (casual)", g.id_text("global.enter")),
+            "start editing; Esc returns to idle",
+        ),
+        row(
+            &g.prefixed_group(
+                "global.pane-prefix",
+                &["pane.tree", "pane.results", "pane.editor"],
+                "/",
+            ),
+            "focus pane",
+        ),
+        row(
+            &g.scroll_label(),
             "scroll wide lines horizontally; tree ←/→, results h/l",
         ),
-        row("Ctrl-w z / Space z", "maximize / restore pane"),
-        row("Tab / Shift-Tab", "next / previous pane"),
-        row("Space q", "query page (editor)"),
-        row("Space t", "schema tree"),
-        row("Space d", "schema graph (tab)"),
-        row("Space h", "history page"),
-        row("Space s", "snippets picker"),
-        row("Space e", "export CSV"),
-        row("Space p", "pager"),
-        row("Space c", "connections page"),
-        row("Space ,", "settings page"),
-        row("Alt-1..5", "switch page"),
         row(
-            "Enter/n/e/d (conn.)",
+            &format!(
+                "{} / {}",
+                g.prefixed_group("global.pane-prefix", &["pane.toggle-maximize"], "/"),
+                g.prefixed_group("global.space-prefix", &["space.toggle-maximize"], "/")
+            ),
+            "maximize / restore pane",
+        ),
+        row(
+            &format!(
+                "{} / {}",
+                g.id_text("global.focus-next"),
+                g.id_text("global.focus-prev")
+            ),
+            "next / previous pane",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.sql-editor"),
+            "query page (editor)",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.sql-tree"),
+            "schema tree",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.schema-map"),
+            "schema graph (tab)",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.history"),
+            "history page",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.snippets"),
+            "snippets picker",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.export-csv"),
+            "export CSV",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.pager-open"),
+            "pager",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.connections"),
+            "connections page",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.settings"),
+            "settings page",
+        ),
+        row(&g.page_shortcut(), "switch page"),
+        row(
+            &format!(
+                "{} (conn.)",
+                g.group(
+                    &[
+                        "connections.connect",
+                        "connections.new",
+                        "connections.edit",
+                        "connections.delete"
+                    ],
+                    "/"
+                )
+            ),
             "connect / new / edit / delete connection",
         ),
         row(
-            "D/R/t/y (conn.)",
+            &format!(
+                "{} (conn.)",
+                g.group(
+                    &[
+                        "connections.duplicate",
+                        "connections.rename",
+                        "connections.test",
+                        "connections.copy-handle"
+                    ],
+                    "/"
+                )
+            ),
             "duplicate / rename / test / copy connection handle",
         ),
         row(
@@ -76,24 +163,51 @@ pub fn rows(keymap: &Keymap) -> Vec<HelpRow> {
             "y/n (dangerous SQL)",
             "confirm or cancel dangerous statement dialog",
         ),
-        row("Esc (connecting)", "cancel background connection attempt"),
-        row("S (results)", "restore original row order after sort"),
-        row("z (results)", "fold / unfold active result block"),
-        row("r/a (pager)", "toggle regex / case-sensitive pager search"),
         row(
-            "[ / ] (results)",
+            &format!("{} (connecting)", g.id_text("connecting.cancel")),
+            "cancel background connection attempt",
+        ),
+        row(
+            &format!("{} (results)", g.id_text("grid.sort-reset")),
+            "restore original row order after sort",
+        ),
+        row(
+            &format!("{} (results)", g.id_text("grid.collapse")),
+            "fold / unfold active result block",
+        ),
+        row(
+            &format!(
+                "{} (pager)",
+                g.group(&["pager.toggle-regex", "pager.toggle-case"], "/")
+            ),
+            "toggle regex / case-sensitive pager search",
+        ),
+        row(
+            &format!(
+                "{} (results)",
+                g.group(&["grid.result-prev", "grid.result-next"], " / ")
+            ),
             "previous / next result set (panel when single)",
         ),
-        row("Space x", "toggle expanded"),
-        row("Space n", "new tab"),
-        row("Space w", "close tab"),
-        row("Space 1-9", "switch to an existing tab"),
+        row(
+            &g.prefixed("global.space-prefix", "space.toggle-expanded"),
+            "toggle expanded",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.tab-new"),
+            "new tab",
+        ),
+        row(
+            &g.prefixed("global.space-prefix", "space.tab-close"),
+            "close tab",
+        ),
+        row(&g.space_tabs(), "switch to an existing tab"),
         row("Ctrl-x", "completion"),
-        row("Ctrl-p", "command palette"),
-        row(":", "command mode"),
-        row("q", "quit"),
+        row(&g.id_text("global.picker-commands"), "command palette"),
+        row(&g.id_text("global.command-mode"), "command mode"),
+        row(&g.id_text("global.quit"), "quit"),
         row("Esc", "close overlay / back to SQL"),
-        row("?", "this help"),
+        row(&g.id_text("global.help"), "this help"),
     ];
     rows.extend(keymap.all_bindings().into_iter().map(|(keys, command)| {
         row(
@@ -102,6 +216,196 @@ pub fn rows(keymap: &Keymap) -> Vec<HelpRow> {
         )
     }));
     rows
+}
+
+struct GlobalHelp {
+    entries: Vec<(String, Vec<Key>)>,
+}
+
+impl GlobalHelp {
+    fn new(global: &GlobalKeymap) -> Self {
+        Self {
+            entries: global.bindings(),
+        }
+    }
+
+    fn seqs(&self, id: &str) -> Vec<&[Key]> {
+        self.entries
+            .iter()
+            .filter(|(name, _)| name == id)
+            .map(|(_, seq)| seq.as_slice())
+            .collect()
+    }
+
+    fn first_seq(&self, id: &str) -> Option<&[Key]> {
+        self.seqs(id).into_iter().next()
+    }
+
+    fn id_text(&self, id: &str) -> String {
+        let labels: Vec<String> = self.seqs(id).iter().map(|seq| seq_label(seq)).collect();
+        join_or_unbound(&labels, " / ")
+    }
+
+    fn prefixed(&self, prefix_id: &str, id: &str) -> String {
+        let Some(prefix) = self.first_seq(prefix_id) else {
+            return "—".into();
+        };
+        let mut labels = Vec::new();
+        for seq in self.seqs(id) {
+            let mut combined = prefix.to_vec();
+            combined.extend_from_slice(seq);
+            labels.push(seq_label(&combined));
+        }
+        join_or_unbound(&labels, " / ")
+    }
+
+    fn prefixed_group(&self, prefix_id: &str, ids: &[&str], sep: &str) -> String {
+        let prefix = self
+            .first_seq(prefix_id)
+            .map(seq_label)
+            .unwrap_or_else(|| "?".into());
+        let mut parts = Vec::new();
+        for id in ids {
+            let labels: Vec<String> = self.seqs(id).iter().map(|seq| seq_label(seq)).collect();
+            if !labels.is_empty() {
+                parts.push(labels.join(sep));
+            }
+        }
+        if parts.is_empty() {
+            format!("{prefix} ?")
+        } else {
+            format!("{prefix} {}", parts.join(sep))
+        }
+    }
+
+    fn group(&self, ids: &[&str], sep: &str) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for id in ids {
+            for label in self.seqs(id).iter().map(|seq| seq_label(seq)) {
+                if !parts.contains(&label) {
+                    parts.push(label);
+                }
+            }
+        }
+        join_or_unbound(&parts, sep)
+    }
+
+    fn page_shortcut(&self) -> String {
+        let labels: Vec<String> = (1..=5)
+            .filter_map(|index| {
+                self.first_seq(&format!("global.page-{index}"))
+                    .map(seq_label)
+            })
+            .collect();
+        if labels.len() == 5
+            && labels
+                .iter()
+                .enumerate()
+                .all(|(index, label)| label == &format!("Alt-{}", index + 1))
+        {
+            "Alt-1..5".into()
+        } else {
+            join_or_unbound(&labels, " / ")
+        }
+    }
+
+    fn space_tabs(&self) -> String {
+        let Some(prefix) = self.first_seq("global.space-prefix").map(seq_label) else {
+            return "—".into();
+        };
+        let digits: Vec<String> = (1..=9)
+            .map(|index| {
+                self.first_seq(&format!("space.tab-{index}"))
+                    .map(seq_label)
+                    .unwrap_or_else(|| format!("{index}"))
+            })
+            .collect();
+        if digits
+            .iter()
+            .enumerate()
+            .all(|(index, label)| label == &(index + 1).to_string())
+        {
+            format!("{prefix} 1-9")
+        } else {
+            digits
+                .into_iter()
+                .map(|label| format!("{prefix} {label}"))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        }
+    }
+
+    fn run_label(&self) -> String {
+        let labels: Vec<String> = self
+            .seqs("global.run")
+            .iter()
+            .map(|seq| seq_label(seq))
+            .collect();
+        if labels == ["Ctrl-Enter", "Alt-Enter"] {
+            "Alt-Enter".into()
+        } else {
+            join_or_unbound(&labels, " / ")
+        }
+    }
+
+    fn scroll_keys(&self) -> String {
+        let left = self.id_text("global.scroll-left");
+        let right = self.id_text("global.scroll-right");
+        if left == "Shift-Left" && right == "Shift-Right" {
+            "Shift ←/→".into()
+        } else {
+            format!("{left} / {right}")
+        }
+    }
+
+    fn scroll_label(&self) -> String {
+        format!("{} (editor)", self.scroll_keys())
+    }
+
+    fn grid_move_label(&self) -> String {
+        let left: Vec<String> = self
+            .seqs("grid.move-left")
+            .iter()
+            .map(|seq| seq_label(seq))
+            .collect();
+        let right: Vec<String> = self
+            .seqs("grid.move-right")
+            .iter()
+            .map(|seq| seq_label(seq))
+            .collect();
+        if left == ["h", "Left"] && right == ["l", "Right"] {
+            "h/l / ←/→".into()
+        } else {
+            format!(
+                "{} / {}",
+                join_or_unbound(&left, "/"),
+                join_or_unbound(&right, "/")
+            )
+        }
+    }
+}
+
+fn join_or_unbound(labels: &[String], sep: &str) -> String {
+    if labels.is_empty() {
+        "—".into()
+    } else {
+        labels.join(sep)
+    }
+}
+
+fn global_key_label(key: &Key) -> String {
+    match key {
+        Key::Char(' ') => "Space".into(),
+        Key::Ctrl(' ') => "Ctrl-Space".into(),
+        _ => key_label(key),
+    }
+}
+
+fn seq_label(seq: &[Key]) -> String {
+    seq.iter()
+        .map(global_key_label)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn pad_right(text: &str, width: usize) -> String {
@@ -276,8 +580,23 @@ impl HelpTab {
 
 /// Help rows for a specific tab.
 pub fn rows_for_tab(keymap: &Keymap, tab: HelpTab) -> Vec<HelpRow> {
+    let g = GlobalHelp::new(&GlobalKeymap::default());
+    rows_for_tab_impl(keymap, &g, tab)
+}
+
+/// Help rows for a specific tab using the live editor and global keymaps.
+pub fn rows_for_tab_with_global(
+    keymap: &Keymap,
+    global: &GlobalKeymap,
+    tab: HelpTab,
+) -> Vec<HelpRow> {
+    let g = GlobalHelp::new(global);
+    rows_for_tab_impl(keymap, &g, tab)
+}
+
+fn rows_for_tab_impl(keymap: &Keymap, g: &GlobalHelp, tab: HelpTab) -> Vec<HelpRow> {
     match tab {
-        HelpTab::Keys => rows(keymap),
+        HelpTab::Keys => rows_with_help(keymap, g),
         HelpTab::Commands => vec![
             row(":run [all]", "run selection / statement / whole buffer"),
             row(":cancel", "cancel the running query"),
@@ -317,32 +636,85 @@ pub fn rows_for_tab(keymap: &Keymap, tab: HelpTab) -> Vec<HelpRow> {
             row(":help export [path]", "write this reference as Markdown"),
         ],
         HelpTab::Schema => vec![
-            row("Alt-5 / Space d", "schema graph tab"),
-            row("Space t", "focus schema tree"),
-            row("t (graph)", "open selected table in tree"),
-            row("c (graph)", "cycle focus: all / connected / schema"),
-            row("v (graph)", "toggle layered / compact layout"),
-            row("e (graph)", "toggle relation labels"),
-            row("f (graph)", "fit graph to viewport"),
-            row("/ (graph)", "filter tables"),
+            row(
+                &format!(
+                    "{} / {}",
+                    g.id_text("global.page-5"),
+                    g.prefixed("global.space-prefix", "space.schema-map")
+                ),
+                "schema graph tab",
+            ),
+            row(
+                &g.prefixed("global.space-prefix", "space.sql-tree"),
+                "focus schema tree",
+            ),
+            row(
+                &format!("{} (graph)", g.id_text("schema-map.open-tree")),
+                "open selected table in tree",
+            ),
+            row(
+                &format!("{} (graph)", g.id_text("schema-map.cycle-focus")),
+                "cycle focus: all / connected / schema",
+            ),
+            row(
+                &format!("{} (graph)", g.id_text("schema-map.toggle-layout")),
+                "toggle layered / compact layout",
+            ),
+            row(
+                &format!("{} (graph)", g.id_text("schema-map.edge-labels")),
+                "toggle relation labels",
+            ),
+            row(
+                &format!("{} (graph)", g.id_text("schema-map.fit")),
+                "fit graph to viewport",
+            ),
+            row(
+                &format!("{} (graph)", g.id_text("schema-map.filter-start")),
+                "filter tables",
+            ),
             row("; / ' (psql)", "\\dt, \\d name, \\dn, \\df, etc."),
-            row("r", "refresh schema tree and graph"),
+            row(
+                &g.group(&["tree.refresh", "schema-map.refresh"], "/"),
+                "refresh schema tree and graph",
+            ),
         ],
         HelpTab::Cheat => vec![
             row(
-                "Alt-1..5",
+                &g.page_shortcut(),
                 "Query / History / Connections / Settings / Schema",
             ),
-            row("Ctrl-w h/j/k/l", "focus sidebar / results / editor"),
-            row("Tab / Shift-Tab", "cycle pane focus"),
-            row("Space", "which-key menu (Ctrl-Space while typing)"),
-            row("Alt-Enter", "run selection or statement"),
-            row("Ctrl-p", "command palette"),
+            row(
+                &g.prefixed_group(
+                    "global.pane-prefix",
+                    &["pane.tree", "pane.results", "pane.editor"],
+                    "/",
+                ),
+                "focus sidebar / results / editor",
+            ),
+            row(
+                &format!(
+                    "{} / {}",
+                    g.id_text("global.focus-next"),
+                    g.id_text("global.focus-prev")
+                ),
+                "cycle pane focus",
+            ),
+            row(
+                &g.first_seq("global.space-prefix")
+                    .map(seq_label)
+                    .unwrap_or_else(|| "—".into()),
+                "which-key menu (Ctrl-Space while typing)",
+            ),
+            row(&g.run_label(), "run selection or statement"),
+            row(&g.id_text("global.picker-commands"), "command palette"),
             row("Ctrl-x", "completion popup"),
-            row("Shift-←/→", "horizontal scroll editor"),
-            row("h/l / ←/→", "move result columns (scrolls view)"),
-            row("Enter", "inspect result cell"),
-            row("y / Y", "copy cell / row"),
+            row(&g.scroll_keys(), "horizontal scroll editor"),
+            row(&g.grid_move_label(), "move result columns (scrolls view)"),
+            row(&g.id_text("grid.inspect"), "inspect result cell"),
+            row(
+                &g.group(&["grid.copy-cell", "grid.copy-row"], " / "),
+                "copy cell / row",
+            ),
             row("Esc", "close overlay / back"),
         ],
     }
@@ -350,10 +722,21 @@ pub fn rows_for_tab(keymap: &Keymap, tab: HelpTab) -> Vec<HelpRow> {
 
 /// Complete Markdown reference (all help tabs).
 pub fn markdown_all(keymap: &Keymap) -> String {
+    let g = GlobalHelp::new(&GlobalKeymap::default());
+    markdown_with_help(keymap, &g)
+}
+
+/// Complete Markdown reference using the live editor and global keymaps.
+pub fn markdown_all_with_global(keymap: &Keymap, global: &GlobalKeymap) -> String {
+    let g = GlobalHelp::new(global);
+    markdown_with_help(keymap, &g)
+}
+
+fn markdown_with_help(keymap: &Keymap, g: &GlobalHelp) -> String {
     let mut out = String::from("# pgx reference\n\n");
     for tab in HelpTab::ALL {
         out.push_str(&format!("## {}\n\n", tab.label()));
-        for row in rows_for_tab(keymap, tab) {
+        for row in rows_for_tab_impl(keymap, g, tab) {
             out.push_str(&format!("- **{}** — {}\n", row.keys, row.description));
         }
         out.push('\n');
@@ -467,6 +850,43 @@ mod tests {
         assert!(markdown.contains("**Space r**"));
         // Every keymap binding appears.
         assert!(rows.len() > Keymap::normal().all_bindings().len());
+    }
+
+    #[test]
+    fn rows_reflect_global_keymap_remaps() {
+        use super::{
+            HelpTab, markdown_all_with_global, rows_for_tab_with_global, rows_with_global,
+        };
+        use pgx_edit::keymap::{GlobalKeymap, Key};
+        let global = GlobalKeymap::new(&[
+            ("global.quit".into(), vec![Key::Ctrl('q')]),
+            ("space.run-selection".into(), vec![Key::F12]),
+            ("global.pane-prefix".into(), vec![Key::Alt('w')]),
+            ("grid.sort-reset".into(), vec![Key::Alt('s')]),
+        ]);
+        let keymap = Keymap::normal();
+        let rows = rows_with_global(&keymap, &global);
+        assert!(
+            rows.iter()
+                .any(|r| r.keys == "Ctrl-q" && r.description == "quit")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.keys == "Space F12" && r.description == "run selection")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.keys == "Alt-w h/j/k/l" && r.description == "focus pane")
+        );
+        assert!(rows.iter().any(|r| r.keys == "Alt-s (results)"));
+        assert!(!rows.iter().any(|r| r.keys == "Space r"));
+        let markdown = markdown_all_with_global(&keymap, &global);
+        assert!(markdown.contains("**Ctrl-q**"));
+        assert!(markdown.contains("**Space F12**"));
+        let cheat = rows_for_tab_with_global(&keymap, &global, HelpTab::Cheat);
+        assert!(cheat.iter().any(|r| r.keys == "Alt-w h/j/k/l"));
+        let schema = rows_for_tab_with_global(&keymap, &global, HelpTab::Schema);
+        assert!(schema.iter().any(|r| r.description == "schema graph tab"));
     }
 
     #[test]

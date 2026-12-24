@@ -4485,7 +4485,7 @@ impl AppState {
     }
 
     fn clamp_help(&mut self) {
-        let rows = pgx_ui::help::rows(&self.keymap);
+        let rows = pgx_ui::help::rows_with_global(&self.keymap, &self.global_keymap);
         let total = pgx_ui::help::filter_rows(&rows, &self.help_filter).len();
         let visible = self.help_visible_rows();
         self.help_scroll = self.help_scroll.min(total.saturating_sub(visible));
@@ -6955,7 +6955,8 @@ impl AppState {
                         "" => "pgx-help.md",
                         value => value,
                     };
-                    let text = pgx_ui::help::markdown_all(&self.keymap);
+                    let text =
+                        pgx_ui::help::markdown_all_with_global(&self.keymap, &self.global_keymap);
                     match std::fs::write(path, text) {
                         Ok(()) => self.status_message = format!("help exported to {path}"),
                         Err(error) => self.status_message = format!("help export failed: {error}"),

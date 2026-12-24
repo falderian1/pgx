@@ -1592,7 +1592,11 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
     };
 
     if state.help_open {
-        let all_rows = pgx_ui::help::rows_for_tab(&state.keymap, state.help_tab);
+        let all_rows = pgx_ui::help::rows_for_tab_with_global(
+            &state.keymap,
+            &state.global_keymap,
+            state.help_tab,
+        );
         let rows = pgx_ui::help::filter_rows(&all_rows, &state.help_filter);
         let visible = area.height.saturating_sub(2) as usize;
         let max_scroll = rows.len().saturating_sub(visible);
