@@ -16,9 +16,9 @@ expression: self.screen()
 │                  ││                                    │ t   tables / tree                      ││
 │                  ││                                    │ d   schema graph (tab)                 ││
 │                  ││                                    │ h   history page                       ││
-│                  │└────────────────────────────────────│ s   snippets picker────────────────────│┘
+│                  │└────────────────────────────────────│ s   snippets picker                    │┘
 │                  │▌DATA  MESSAGES                      │ n   new tab                            │ 
-│                  │┌results─────────────────────────────│ w   close tab──────────────────────────│┐
+│                  │┌results─────────────────────────────│ w   close tab                          │┐
 │                  ││No results                          │ 1-9 switch tab (existing)              ││
 │                  ││                                    │ e   export CSV (results)               ││
 │                  ││connect  :connect <url>             │ p   pager (results)                    ││

@@ -262,7 +262,9 @@ impl Harness {
         );
         assert!(
             app.editor.scroll <= app.editor.buffer.line_count(),
-            "cycle {cycle}: editor scroll out of range"
+            "cycle {cycle}: editor scroll {} > {} lines",
+            app.editor.scroll,
+            app.editor.buffer.line_count()
         );
         assert!(!app.tabs.is_empty(), "cycle {cycle}: no tabs");
         assert!(

@@ -4472,6 +4472,8 @@ impl AppState {
     fn follow_editor(&mut self) {
         let (cols, rows) = self.term_size;
         if cols == 0 || rows == 0 {
+            let max_scroll = self.editor.buffer.line_count().saturating_sub(1);
+            self.editor.scroll = self.editor.scroll.min(max_scroll);
             return;
         }
         let rects =

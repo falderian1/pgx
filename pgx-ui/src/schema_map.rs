@@ -9,7 +9,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders},
+    widgets::{Block, BorderType, Borders, Clear},
 };
 use std::{
     cell::RefCell,
@@ -1054,6 +1054,7 @@ pub fn render(
         ),
         Span::styled(format!("  {count_label} "), Style::new().fg(theme.muted())),
     ]);
+    frame.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)

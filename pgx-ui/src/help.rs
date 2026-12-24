@@ -7,7 +7,7 @@ use ratatui::{
     layout::Rect,
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -396,10 +396,12 @@ pub fn render_tab(
     } else {
         format!(" pgx help {tabs} · Tab switch · / search ")
     };
+    frame.render_widget(Clear, area);
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
             .title(title)
+            .style(Style::new().fg(theme.foreground()).bg(theme.background()))
             .border_style(Style::new().fg(theme.accent())),
     );
     frame.render_widget(widget, area);

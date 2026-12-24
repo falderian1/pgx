@@ -6,7 +6,7 @@ use ratatui::{
     layout::Rect,
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
 
 /// One menu entry. `id` is resolved to an app action when accepted.
@@ -93,10 +93,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, menu: &ContextMenu, theme: &The
         })
         .collect();
 
+    frame.render_widget(Clear, rect);
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::new().fg(theme.accent())),
+            .border_style(Style::new().fg(theme.accent()))
+            .style(Style::new().fg(theme.foreground()).bg(theme.background())),
     );
     frame.render_widget(widget, rect);
 }
@@ -142,6 +144,28 @@ mod tests {
         assert!(!menu.open);
         assert!(menu.items.is_empty());
         assert!(menu.selected_id().is_none());
+    }
+
+    #[test]
+    fn clears_text_behind_menu() {
+        use crate::theme::Theme;
+        use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
+        let mut menu = menu();
+        menu.x = 2;
+        menu.y = 1;
+        let mut terminal = Terminal::new(TestBackend::new(20, 8)).expect("test backend");
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"),
+                    frame.area(),
+                );
+                render(frame, frame.area(), &menu, &Theme::default());
+            })
+            .expect("draw");
+        let cell = &terminal.backend().buffer()[(3, 3)];
+        assert_eq!(cell.symbol(), " ");
+        assert_eq!(cell.bg, Theme::default().background());
     }
 
     #[test]
