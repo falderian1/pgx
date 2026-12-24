@@ -29,9 +29,29 @@ pub struct CompletionState {
     pub selected: usize,
     /// The prefix being completed (for display and re-ranking).
     pub prefix: String,
+    /// Full candidate pool for the current completion context.
+    pool: Vec<Candidate>,
+    /// Lowercased pool labels, prepared once per context.
+    pool_lower: Vec<String>,
+}
+
+thread_local! {
+    static MATCHER: std::cell::RefCell<Matcher> =
+        std::cell::RefCell::new(Matcher::new(Config::DEFAULT));
 }
 
 impl CompletionState {
+    /// Replace the candidate pool; callers reuse it while the context is stable.
+    pub fn set_pool(&mut self, pool: Vec<Candidate>) {
+        self.pool_lower = pool
+            .iter()
+            .map(|candidate| candidate.label.to_lowercase())
+            .collect();
+        self.candidates = pool.clone();
+        self.pool = pool;
+        self.selected = 0;
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.candidates.clear();
@@ -39,38 +59,73 @@ impl CompletionState {
         self.prefix.clear();
     }
 
-    /// Re-rank candidates for `prefix` with fuzzy matching, keeping order
-    /// stable for equal scores. Empty prefix keeps catalog order.
+    /// Re-rank the candidate pool for `prefix` with fuzzy matching, keeping
+    /// order stable for equal scores. Empty prefix keeps catalog order.
     pub fn rank(&mut self, prefix: &str) {
         self.prefix = prefix.to_owned();
+        if self.pool.is_empty() {
+            self.rank_direct(prefix);
+            return;
+        }
         if prefix.is_empty() {
+            self.candidates = self.pool.clone();
             self.selected = 0;
             return;
         }
-        let mut matcher = Matcher::new(Config::DEFAULT);
         let mut needle_buf = Vec::new();
         // Nucleo 0.3.1 asserts on mixed-case needles in its ASCII matrix
         // path, so rank on lowercased text (fuzzy matching stays
         // case-insensitive, which is what the UI promises).
         let prefix_lower = prefix.to_lowercase();
         let needle = Utf32Str::new(&prefix_lower, &mut needle_buf);
-        let mut scored: Vec<(u16, usize, Candidate)> = self
-            .candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(index, candidate)| {
-                let mut buf = Vec::new();
-                let label_lower = candidate.label.to_lowercase();
-                let haystack = Utf32Str::new(&label_lower, &mut buf);
-                let score = matcher.fuzzy_match(haystack, needle)?;
-                Some((score, index, candidate.clone()))
-            })
-            .collect();
+        let mut scored: Vec<(u16, usize)> = Vec::new();
+        let mut buf = Vec::new();
+        MATCHER.with(|matcher| {
+            let mut matcher = matcher.borrow_mut();
+            for (index, label) in self.pool_lower.iter().enumerate() {
+                buf.clear();
+                let haystack = Utf32Str::new(label, &mut buf);
+                if let Some(score) = matcher.fuzzy_match(haystack, needle) {
+                    scored.push((score, index));
+                }
+            }
+        });
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         self.candidates = scored
             .into_iter()
-            .map(|(_, _, candidate)| candidate)
+            .map(|(_, index)| self.pool[index].clone())
             .collect();
+        self.selected = 0;
+    }
+
+    /// Fallback for callers that populate `candidates` directly.
+    fn rank_direct(&mut self, prefix: &str) {
+        if prefix.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let mut needle_buf = Vec::new();
+        let prefix_lower = prefix.to_lowercase();
+        let needle = Utf32Str::new(&prefix_lower, &mut needle_buf);
+        let mut buf = Vec::new();
+        let mut scored: Vec<(u16, usize)> = Vec::new();
+        MATCHER.with(|matcher| {
+            let mut matcher = matcher.borrow_mut();
+            for (index, candidate) in self.candidates.iter().enumerate() {
+                let label_lower = candidate.label.to_lowercase();
+                buf.clear();
+                let haystack = Utf32Str::new(&label_lower, &mut buf);
+                if let Some(score) = matcher.fuzzy_match(haystack, needle) {
+                    scored.push((score, index));
+                }
+            }
+        });
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let ranked: Vec<Candidate> = scored
+            .iter()
+            .filter_map(|&(_, index)| self.candidates.get(index).cloned())
+            .collect();
+        self.candidates = ranked;
         self.selected = 0;
     }
 

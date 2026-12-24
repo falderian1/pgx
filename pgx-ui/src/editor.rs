@@ -1,8 +1,8 @@
 use crate::theme::Theme;
 use pgx_edit::{
-    buffer::char_display_width,
+    buffer::{Buffer, char_display_width},
     editor::EditorState,
-    highlight::{TokenKind, lex},
+    highlight::TokenKind,
     mode::Mode,
 };
 use ratatui::{
@@ -53,17 +53,7 @@ pub fn render(
     frame.render_widget(block, area);
 
     let inner = Block::default().borders(Borders::ALL).inner(area);
-    let text = state.buffer.text();
-    let tokens: Vec<(usize, usize, TokenKind)> = lex(&text)
-        .into_iter()
-        .map(|token| {
-            (
-                text[..token.start].chars().count(),
-                text[..token.end].chars().count(),
-                token.kind,
-            )
-        })
-        .collect();
+    let tokens = state.highlighted_tokens();
 
     let (sel_start, sel_end) = state.selection.range();
     let head = state.selection.head();
@@ -72,8 +62,7 @@ pub fn render(
     let left = if state.wrap { 0 } else { state.left_col };
     let gutter = gutter_width(state.buffer.line_count());
     let text_w = (inner.width as usize).saturating_sub(gutter).max(1);
-    let all_chars: Vec<char> = text.chars().collect();
-    let pair = pair_indices(&all_chars, head);
+    let pair = pair_indices(&state.buffer, head);
     let mut lines = Vec::with_capacity(visible);
     let mut cursor_cell: Option<(usize, usize)> = None;
 
@@ -114,11 +103,7 @@ pub fn render(
                 if focused && index == head && state.mode == Mode::Insert {
                     cursor_cell = Some((lines.len(), gutter + row_visual));
                 }
-                let kind = tokens
-                    .iter()
-                    .find(|(from, to, _)| index >= *from && index < *to)
-                    .map(|(_, _, kind)| *kind)
-                    .unwrap_or(TokenKind::Identifier);
+                let kind = token_kind_at(&tokens, index);
                 let mut style = token_style(kind, theme);
                 if pair.contains(&index) {
                     style = style.fg(theme.highlight()).add_modifier(Modifier::BOLD);
@@ -226,11 +211,7 @@ pub fn render(
                 spans.push(Span::raw(" ".repeat(visual - left)));
                 continue;
             }
-            let kind = tokens
-                .iter()
-                .find(|(from, to, _)| index >= *from && index < *to)
-                .map(|(_, _, kind)| *kind)
-                .unwrap_or(TokenKind::Identifier);
+            let kind = token_kind_at(&tokens, index);
 
             let mut style = token_style(kind, theme);
             if pair.contains(&index) {
@@ -276,10 +257,7 @@ pub fn render(
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
-    let content_w = (0..state.buffer.line_count())
-        .map(|line| state.buffer.line_visual_width(line))
-        .max()
-        .unwrap_or(0);
+    let content_w = state.content_width();
     crate::scroll::render_horizontal(frame, area, left, text_w, content_w, theme);
     if focused
         && state.mode == Mode::Insert
@@ -306,26 +284,41 @@ fn display_glyph(ch: char, width: usize, show_whitespace: bool) -> String {
     }
 }
 
+fn token_kind_at(tokens: &[(usize, usize, TokenKind)], index: usize) -> TokenKind {
+    let position = tokens.partition_point(|(start, _, _)| *start <= index);
+    if position == 0 {
+        return TokenKind::Identifier;
+    }
+    let (start, end, kind) = tokens[position - 1];
+    if index >= start && index < end {
+        kind
+    } else {
+        TokenKind::Identifier
+    }
+}
+
 /// Character indices of a bracket/quote pair touching the cursor.
-fn pair_indices(chars: &[char], head: usize) -> Vec<usize> {
+fn pair_indices(buffer: &Buffer, head: usize) -> Vec<usize> {
     for index in [head.saturating_sub(1), head] {
-        if index >= chars.len() {
+        if index >= buffer.len_chars() {
             continue;
         }
-        if let Some(mate) = match_pair(chars, index) {
+        if let Some(mate) = match_pair(buffer, index) {
             return vec![index, mate];
         }
     }
     Vec::new()
 }
 
-fn match_pair(chars: &[char], index: usize) -> Option<usize> {
-    let ch = *chars.get(index)?;
+fn match_pair(buffer: &Buffer, index: usize) -> Option<usize> {
+    let ch = buffer.char_at(index)?;
+    let len = buffer.len_chars();
     let pairs = [('(', ')'), ('[', ']'), ('{', '}')];
     for (open, close) in pairs {
         if ch == open {
             let mut depth = 0usize;
-            for (offset, &candidate) in chars.iter().enumerate().skip(index) {
+            for offset in index..len {
+                let candidate = buffer.char_at(offset)?;
                 if candidate == open {
                     depth += 1;
                 } else if candidate == close {
@@ -340,7 +333,7 @@ fn match_pair(chars: &[char], index: usize) -> Option<usize> {
         if ch == close {
             let mut depth = 0usize;
             for offset in (0..=index).rev() {
-                let candidate = chars[offset];
+                let candidate = buffer.char_at(offset)?;
                 if candidate == close {
                     depth += 1;
                 } else if candidate == open {
@@ -356,13 +349,13 @@ fn match_pair(chars: &[char], index: usize) -> Option<usize> {
     if ch == '\'' || ch == '"' {
         let quote = ch;
         let mut i = index + 1;
-        while i < chars.len() {
-            if chars[i] == '\\' {
+        while i < len {
+            if buffer.char_at(i) == Some('\\') {
                 i += 2;
                 continue;
             }
-            if chars[i] == quote {
-                if chars.get(i + 1) == Some(&quote) {
+            if buffer.char_at(i) == Some(quote) {
+                if buffer.char_at(i + 1) == Some(quote) {
                     i += 2;
                     continue;
                 }
@@ -373,13 +366,13 @@ fn match_pair(chars: &[char], index: usize) -> Option<usize> {
         let mut i = index;
         while i > 0 {
             i -= 1;
-            if chars[i] == '\\' {
+            if buffer.char_at(i) == Some('\\') {
                 if i > 0 {
                     i = i.saturating_sub(1);
                 }
                 continue;
             }
-            if chars[i] == quote {
+            if buffer.char_at(i) == Some(quote) {
                 return Some(i);
             }
         }
@@ -614,9 +607,9 @@ mod tests {
         });
         assert!(rendered.contains("editor · ws"), "{rendered}");
         assert!(rendered.contains('·'), "{rendered}");
-        let chars: Vec<char> = "select (a [b] {c}) 'x' \"y\"".chars().collect();
+        let chars = pgx_edit::buffer::Buffer::new("select (a [b] {c}) 'x' \"y\"");
         assert_eq!(super::pair_indices(&chars, 7), vec![7, 17]);
-        let quote = "select 'abc' from t".chars().collect::<Vec<_>>();
+        let quote = pgx_edit::buffer::Buffer::new("select 'abc' from t");
         assert_eq!(super::pair_indices(&quote, 7), vec![7, 11]);
 
         let mut wrapped = EditorState::new(&"select col, ".repeat(8));

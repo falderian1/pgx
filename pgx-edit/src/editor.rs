@@ -1,13 +1,26 @@
 use crate::{
-    buffer::Buffer, mode::Mode, operator::Operator, register::Register, selection::Selection,
+    buffer::Buffer,
+    highlight::{self, TokenKind},
+    mode::Mode,
+    operator::Operator,
+    register::Register,
+    selection::Selection,
     undo::UndoStack,
 };
+use std::{cell::RefCell, rc::Rc};
 
 #[derive(Debug, Clone)]
 struct Snapshot {
-    text: String,
+    buffer: Buffer,
     selection: Selection,
     mode: Mode,
+}
+
+#[derive(Debug, Default)]
+struct RenderCache {
+    revision: u64,
+    tokens: Rc<Vec<(usize, usize, TokenKind)>>,
+    content_width: Option<usize>,
 }
 
 /// All editor state. Pure logic: no I/O, no UI, no DB.
@@ -25,6 +38,8 @@ pub struct EditorState {
     /// Soft-wrap long lines instead of clipping at the pane edge.
     pub wrap: bool,
     undo: UndoStack<Snapshot>,
+    revision: u64,
+    cache: RefCell<RenderCache>,
 }
 
 impl EditorState {
@@ -41,26 +56,71 @@ impl EditorState {
             show_whitespace: false,
             wrap: false,
             undo: UndoStack::default(),
+            revision: 1,
+            cache: RefCell::new(RenderCache::default()),
         }
     }
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            text: self.buffer.text(),
+            buffer: self.buffer.clone(),
             selection: self.selection,
             mode: self.mode,
         }
     }
 
     fn restore(&mut self, snapshot: Snapshot) {
-        self.buffer = Buffer::new(&snapshot.text);
+        self.buffer = snapshot.buffer;
         self.selection = snapshot.selection.clamp(self.buffer.len_chars());
         self.mode = snapshot.mode;
         self.pending_operator = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn begin_change(&mut self) {
         self.undo.push(self.snapshot());
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Char-offset highlight tokens for the current buffer, cached per revision.
+    pub fn highlighted_tokens(&self) -> Rc<Vec<(usize, usize, TokenKind)>> {
+        let mut cache = self.cache.borrow_mut();
+        if cache.revision != self.revision || cache.tokens.is_empty() {
+            let text = self.buffer.text();
+            let mut tokens = Vec::new();
+            let mut previous_end = 0;
+            let mut chars_so_far = 0;
+            for token in highlight::lex(&text) {
+                let start = chars_so_far + text[previous_end..token.start].chars().count();
+                let end = start + text[token.start..token.end].chars().count();
+                previous_end = token.end;
+                chars_so_far = end;
+                tokens.push((start, end, token.kind));
+            }
+            cache.tokens = Rc::new(tokens);
+            cache.revision = self.revision;
+            cache.content_width = None;
+        }
+        Rc::clone(&cache.tokens)
+    }
+
+    /// Widest visual line in cells, cached per revision.
+    pub fn content_width(&self) -> usize {
+        let mut cache = self.cache.borrow_mut();
+        if cache.revision != self.revision {
+            drop(cache);
+            let _ = self.highlighted_tokens();
+            cache = self.cache.borrow_mut();
+        }
+        if let Some(width) = cache.content_width {
+            return width;
+        }
+        let width = (0..self.buffer.line_count())
+            .map(|line| self.buffer.line_visual_width(line))
+            .max()
+            .unwrap_or(0);
+        cache.content_width = Some(width);
+        width
     }
 
     pub fn set_mode(&mut self, mode: Mode) {

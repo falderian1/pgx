@@ -177,6 +177,7 @@ async fn real_main() -> Result<()> {
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, DbEvent)>();
     let (connect_tx, mut connect_rx) = mpsc::unbounded_channel::<ConnectOutcome>();
+    let (read_only_tx, mut read_only_rx) = mpsc::unbounded_channel::<Result<(), String>>();
     let mut session: u64 = 1;
     let mut connect_generation: u64 = 0;
     let mut connect_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -281,6 +282,7 @@ async fn real_main() -> Result<()> {
     }
     let mut clipboard = arboard::Clipboard::new().ok();
     let mut reconnect_tick = std::time::Instant::now();
+    let mut spinner_step = u64::MAX;
 
     while !terminated.load(Ordering::SeqCst) && !state.quit {
         if state.connection_lost && !connecting {
@@ -374,7 +376,16 @@ async fn real_main() -> Result<()> {
         }
 
         if state.connecting {
-            state.dirty = true;
+            let step = state
+                .connect_started
+                .map(|started| (started.elapsed().as_millis() / 120) as u64)
+                .unwrap_or(0);
+            if step != spinner_step {
+                spinner_step = step;
+                state.dirty = true;
+            }
+        } else {
+            spinner_step = u64::MAX;
         }
         if state.dirty {
             terminal.draw(|frame| draw(frame, &state))?;
@@ -493,17 +504,20 @@ async fn real_main() -> Result<()> {
 
         tick_toasts(&mut state);
 
-        if let Some(read_only) = state.pending_read_only.take()
-            && let Some(connection) = db.as_ref()
-        {
-            match apply_server_read_only(connection, read_only).await {
-                Ok(()) => {}
-                Err(error) => {
-                    state.read_only = true;
-                    state.status_message = format!("read-only server failed: {error}");
-                    state.dirty = true;
-                }
+        while let Ok(result) = read_only_rx.try_recv() {
+            if let Err(error) = result {
+                state.read_only = true;
+                state.status_message = format!("read-only server failed: {error}");
+                state.dirty = true;
             }
+        }
+        if let Some(read_only) = state.pending_read_only.take()
+            && let Some(connection) = db.clone()
+        {
+            let tx = read_only_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(apply_server_read_only(&connection, read_only).await);
+            });
         }
 
         if state.pending_cancel_connect {

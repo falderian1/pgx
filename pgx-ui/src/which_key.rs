@@ -105,6 +105,14 @@ pub fn key_label(key: Key) -> String {
         Key::Right => "right".into(),
         Key::Home => "home".into(),
         Key::End => "end".into(),
+        Key::BackTab => "S-Tab".into(),
+        Key::PageUp => "PgUp".into(),
+        Key::PageDown => "PgDn".into(),
+        Key::ShiftLeft => "S-Left".into(),
+        Key::ShiftRight => "S-Right".into(),
+        Key::CtrlEnter => "C-Enter".into(),
+        Key::AltEnter => "A-Enter".into(),
+        Key::F12 => "F12".into(),
     }
 }
 

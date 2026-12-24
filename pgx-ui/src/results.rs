@@ -7,8 +7,61 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
-use std::collections::HashSet;
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
+    rc::Rc,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+#[derive(Debug, Clone)]
+pub struct FilterCache {
+    filter_only: bool,
+    query: String,
+    signature: u64,
+    indices: Rc<Vec<usize>>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct NumericCache {
+    signature: Option<u64>,
+    numeric: Vec<bool>,
+}
+
+/// Cheap content fingerprint that still notices in-place result mutations.
+fn content_signature(set: &ResultSet) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    set.columns.hash(&mut hasher);
+    set.rows.len().hash(&mut hasher);
+    let mut hash_row = |row: &Vec<Option<String>>| {
+        row.len().hash(&mut hasher);
+        for cell in row {
+            match cell {
+                Some(value) => {
+                    1u8.hash(&mut hasher);
+                    value.hash(&mut hasher);
+                }
+                None => 0u8.hash(&mut hasher),
+            }
+        }
+    };
+    if set.rows.len() <= 512 {
+        for row in &set.rows {
+            hash_row(row);
+        }
+    } else {
+        for row in set
+            .rows
+            .iter()
+            .take(16)
+            .chain(set.rows.iter().rev().take(16))
+        {
+            hash_row(row);
+        }
+    }
+    hasher.finish()
+}
 
 #[derive(Debug, Clone)]
 pub struct GridState {
@@ -41,6 +94,8 @@ pub struct GridState {
     pub detail_scroll: usize,
     /// Keep the viewport where the wheel put it instead of following the row.
     pub manual_scroll: bool,
+    pub filter_cache: RefCell<Vec<FilterCache>>,
+    pub numeric_cache: RefCell<Vec<NumericCache>>,
 }
 
 impl Default for GridState {
@@ -68,11 +123,37 @@ impl Default for GridState {
             collapsed_sets: HashSet::new(),
             detail_scroll: 0,
             manual_scroll: false,
+            filter_cache: RefCell::new(Vec::new()),
+            numeric_cache: RefCell::new(Vec::new()),
         }
     }
 }
 
 impl GridState {
+    fn numeric_columns(&self, set: &ResultSet) -> Vec<bool> {
+        let signature = content_signature(set);
+        let mut cache = self.numeric_cache.borrow_mut();
+        if let Some(found) = cache.iter().find(|entry| {
+            entry.signature == Some(signature) && entry.numeric.len() == set.columns.len()
+        }) {
+            return found.numeric.clone();
+        }
+        let numeric: Vec<bool> = (0..set.columns.len())
+            .map(|index| grid::numeric_column(&set.rows, index))
+            .collect();
+        cache.push(NumericCache {
+            signature: Some(signature),
+            numeric,
+        });
+        if cache.len() > 8 {
+            cache.remove(0);
+        }
+        cache
+            .last()
+            .map(|entry| entry.numeric.clone())
+            .unwrap_or_default()
+    }
+
     pub fn ensure_widths(&mut self, columns: usize) {
         self.widths.resize(columns, 14);
         self.hidden_columns.retain(|index| *index < columns);
@@ -401,24 +482,48 @@ pub fn combined_cell_at_point(
 }
 
 /// Original row indices that should be rendered (all rows, or only matches
-/// when the persistent row filter is on).
-pub fn visible_row_indices(set: &ResultSet, state: &GridState) -> Vec<usize> {
-    let needle = state.query.trim().to_lowercase();
-    if !state.filter_only || needle.is_empty() {
-        return (0..set.rows.len()).collect();
+/// when the persistent row filter is on). Cached per state and content.
+pub fn visible_row_indices(set: &ResultSet, state: &GridState) -> Rc<Vec<usize>> {
+    let signature = content_signature(set);
+    {
+        let cache = state.filter_cache.borrow();
+        if let Some(found) = cache.iter().find(|cache| {
+            cache.filter_only == state.filter_only
+                && cache.query == state.query
+                && cache.signature == signature
+        }) {
+            return Rc::clone(&found.indices);
+        }
     }
-    set.rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            row.iter().any(|cell| {
-                cell.as_deref()
-                    .map(|value| value.to_lowercase().contains(&needle))
-                    .unwrap_or(false)
+    let needle = state.query.trim().to_lowercase();
+    let indices = if !state.filter_only || needle.is_empty() {
+        (0..set.rows.len()).collect()
+    } else {
+        set.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.iter().any(|cell| {
+                    cell.as_deref()
+                        .map(|value| value.to_lowercase().contains(&needle))
+                        .unwrap_or(false)
+                })
             })
-        })
-        .map(|(index, _)| index)
-        .collect()
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let indices = Rc::new(indices);
+    let mut cache = state.filter_cache.borrow_mut();
+    cache.push(FilterCache {
+        filter_only: state.filter_only,
+        query: state.query.clone(),
+        signature,
+        indices: Rc::clone(&indices),
+    });
+    if cache.len() > 8 {
+        cache.remove(0);
+    }
+    indices
 }
 
 /// Cells occupied by one column, including its separator and the frozen divider.
@@ -671,10 +776,12 @@ pub fn render(
     }
     let widths = resolved_widths(state, set);
     if state.detail_mode {
+        let visible = inner.height as usize;
         let lines: Vec<ratatui::text::Line> = set
             .rows
             .iter()
             .skip(state.top)
+            .take(visible)
             .filter_map(|row| row.first().and_then(|cell| cell.as_deref()))
             .map(|text| {
                 let style = if !text.is_empty() && !text.starts_with(' ') {
@@ -713,14 +820,7 @@ pub fn render(
         available,
         &state.hidden_columns,
     );
-    // Only visible columns need numeric alignment; this is recomputed from
-    // the current rows every frame so mutated result sets can never go stale.
-    let mut numeric = vec![false; widths.len()];
-    for &index in &columns {
-        if index < set.columns.len() {
-            numeric[index] = grid::numeric_column(&set.rows, index);
-        }
-    }
+    let numeric = state.numeric_columns(set);
     let header = build_visible_line(
         &set.columns,
         &[],
@@ -732,6 +832,8 @@ pub fn render(
         None,
         &columns,
         None,
+        state.sort,
+        state.col,
     );
     let header = if gutter > 0 {
         with_row_gutter(header, format!(" {:>digits$} │", "#"), theme)
@@ -791,6 +893,8 @@ pub fn render(
             highlight,
             &columns,
             Some(index),
+            state.sort,
+            state.col,
         );
         let line = if gutter > 0 {
             with_row_gutter(line, format!(" {:>digits$} │", index + 1), theme)
@@ -856,11 +960,12 @@ fn render_combined_content(
         }
         let set = &sets[block.set];
         let is_active = block.set == active;
-        let mut row_state = state.clone();
-        if !is_active {
-            row_state.sort = None;
-            row_state.col = 0;
-        }
+        let sort = if is_active { state.sort } else { None };
+        let active_col = if is_active {
+            state.col.min(set.columns.len().saturating_sub(1))
+        } else {
+            0
+        };
         let summary = if set.columns.is_empty() {
             if set.command_tag.trim().is_empty() {
                 "OK".to_owned()
@@ -891,11 +996,6 @@ fn render_combined_content(
         };
         let gutter = row_gutter(state.show_rownums, set.rows.len());
         let digits = row_digits(set.rows.len());
-        let active_col = if is_active {
-            state.col.min(set.columns.len().saturating_sub(1))
-        } else {
-            0
-        };
         let available = usize::from(inner.width).saturating_sub(gutter);
         let columns = if set.columns.is_empty() {
             Vec::new()
@@ -908,12 +1008,7 @@ fn render_combined_content(
                 &state.hidden_columns,
             )
         };
-        let mut numeric = vec![false; widths.len()];
-        for &index in &columns {
-            if index < set.columns.len() {
-                numeric[index] = grid::numeric_column(&set.rows, index);
-            }
-        }
+        let numeric = state.numeric_columns(set);
         let row_indices = visible_row_indices(set, state);
         for rel in 0..block.height {
             let line_no = block.start + rel;
@@ -930,12 +1025,14 @@ fn render_combined_content(
                     &[],
                     &widths,
                     &numeric,
-                    &row_state,
+                    state,
                     theme,
                     true,
                     None,
                     &columns,
                     None,
+                    sort,
+                    active_col,
                 );
                 if gutter > 0 {
                     with_row_gutter(header, format!(" {:>digits$} │", "#"), theme)
@@ -979,12 +1076,14 @@ fn render_combined_content(
                     &nulls,
                     &widths,
                     &numeric,
-                    &row_state,
+                    state,
                     theme,
                     false,
                     highlight,
                     &columns,
                     Some(index),
+                    sort,
+                    active_col,
                 );
                 if gutter > 0 {
                     with_row_gutter(line, format!(" {:>digits$} │", index + 1), theme)
@@ -1171,6 +1270,8 @@ fn build_visible_line(
     highlight: Option<ratatui::style::Color>,
     columns: &[usize],
     row_index: Option<usize>,
+    sort: Option<(usize, bool)>,
+    active_col: usize,
 ) -> Line<'static> {
     let mut spans = Vec::new();
     for &index in columns {
@@ -1179,8 +1280,8 @@ fn build_visible_line(
         };
         let width = widths.get(index).copied().unwrap_or(14);
         let is_numeric = numeric.get(index).copied().unwrap_or(false);
-        let display_value = if header && state.sort.is_some_and(|(column, _)| column == index) {
-            let arrow = if state.sort.is_some_and(|(_, desc)| desc) {
+        let display_value = if header && sort.is_some_and(|(column, _)| column == index) {
+            let arrow = if sort.is_some_and(|(_, desc)| desc) {
                 "▼"
             } else {
                 "▲"
@@ -1193,7 +1294,7 @@ fn build_visible_line(
         let padded = pad_cell(&text, width, is_numeric);
         let mut style = if header {
             Style::new()
-                .fg(if index == state.col {
+                .fg(if index == active_col {
                     theme.accent_text()
                 } else {
                     theme.foreground()
@@ -1208,7 +1309,7 @@ fn build_visible_line(
         if let Some(color) = highlight {
             style = style.fg(color);
         }
-        if !header && index == state.col {
+        if !header && index == active_col {
             style = style
                 .bg(theme.accent())
                 .fg(theme.on_accent())

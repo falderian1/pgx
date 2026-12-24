@@ -100,7 +100,6 @@ fn paste_actions(text: String, state: &AppState) -> Vec<Action> {
 fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     // Captured text inputs and modal overlays own their keys before any
     // pane/page shortcut (Ctrl-w, Alt-1..5, grid/tree/editor keymaps).
@@ -187,13 +186,12 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
     }
 
     if state.context.open {
-        return match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => vec![Action::ContextClose],
-            KeyCode::Enter => vec![Action::ContextAccept],
-            KeyCode::Char('j') | KeyCode::Down => vec![Action::ContextMove(true)],
-            KeyCode::Char('k') | KeyCode::Up => vec![Action::ContextMove(false)],
-            _ => vec![Action::ContextClose],
-        };
+        if let Some(id) = keymap_id(state, "context-menu", key)
+            && let Some(actions) = dispatch_scope(state, "context-menu", id, key)
+        {
+            return actions;
+        }
+        return vec![Action::ContextClose];
     }
 
     if let Some(editor) = &state.keymap_editor {
@@ -332,14 +330,9 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
     }
 
     if state.pending_confirm.is_some() {
-        return match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                vec![Action::ConfirmDangerous]
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                vec![Action::CancelDangerous]
-            }
-            KeyCode::Char('c') if ctrl => vec![Action::CancelDangerous],
+        return match keymap_id(state, "confirm", key) {
+            Some("accept") => vec![Action::ConfirmDangerous],
+            Some("cancel") => vec![Action::CancelDangerous],
             _ => vec![],
         };
     }
@@ -360,51 +353,14 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
                 _ => vec![],
             };
         }
-        let action = match key.code {
-            KeyCode::Esc | KeyCode::Char('d') if !ctrl && !alt => Some(Action::SchemaMapClose),
-            KeyCode::Char('h') | KeyCode::Left if !ctrl && !alt => {
-                Some(Action::SchemaMapPan { dx: -4, dy: 0 })
-            }
-            KeyCode::Char('l') | KeyCode::Right if !ctrl && !alt => {
-                Some(Action::SchemaMapPan { dx: 4, dy: 0 })
-            }
-            KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
-                Some(Action::SchemaMapPan { dx: 0, dy: -1 })
-            }
-            KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
-                Some(Action::SchemaMapPan { dx: 0, dy: 1 })
-            }
-            KeyCode::Tab | KeyCode::Char(']') if !ctrl && !alt => Some(Action::SchemaMapStep(1)),
-            KeyCode::BackTab | KeyCode::Char('[') if !ctrl && !alt => {
-                Some(Action::SchemaMapStep(-1))
-            }
-            KeyCode::Char('g') if !ctrl && !alt => Some(Action::SchemaMapSelectEdge(false)),
-            KeyCode::Char('G') if !ctrl && !alt => Some(Action::SchemaMapSelectEdge(true)),
-            KeyCode::Char('+') | KeyCode::Char('=') if !ctrl && !alt => {
-                Some(Action::SchemaMapZoom(1))
-            }
-            KeyCode::Char('-') | KeyCode::Char('_') if !ctrl && !alt => {
-                Some(Action::SchemaMapZoom(-1))
-            }
-            KeyCode::Char('0') if !ctrl && !alt => Some(Action::SchemaMapReset),
-            KeyCode::Char('f') if !ctrl && !alt => Some(Action::SchemaMapFit),
-            KeyCode::Char('c') if ctrl => Some(Action::SchemaMapClose),
-            KeyCode::Char('c') if !ctrl && !alt => Some(Action::SchemaMapCycleFocus),
-            KeyCode::Char('e') if !ctrl && !alt => Some(Action::SchemaMapToggleEdgeLabels),
-            KeyCode::Char('v') if !ctrl && !alt => Some(Action::SchemaMapToggleLayout),
-            KeyCode::Char('t') if !ctrl && !alt => Some(Action::SchemaMapOpenInTree),
-            KeyCode::Enter => Some(Action::SchemaMapQuery),
-            KeyCode::Char('/') if !ctrl && !alt => Some(Action::SchemaMapFilterStart),
-            KeyCode::Char('r') if !ctrl && !alt => Some(Action::TreeRefresh),
-            _ => None,
-        };
-        if let Some(action) = action {
-            return vec![action];
+        if let Some(id) = keymap_id(state, "schema-map", key)
+            && let Some(actions) = dispatch_scope(state, "schema-map", id, key)
+        {
+            return actions;
         }
     }
 
     if state.help_open {
-        let page = state.term_size.1.saturating_sub(2).max(1) as isize;
         if state.help_searching {
             return match key.code {
                 KeyCode::Enter => vec![Action::HelpSearchSubmit],
@@ -415,34 +371,12 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
                 _ => vec![],
             };
         }
-        return match key.code {
-            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => vec![Action::HelpClose],
-            KeyCode::Char('c') if ctrl => vec![Action::HelpClose],
-            KeyCode::Tab => vec![Action::HelpNextTab(false)],
-            KeyCode::BackTab => vec![Action::HelpNextTab(true)],
-            KeyCode::Char(ch @ '1'..='4') => {
-                let index = ch as usize - '1' as usize;
-                vec![Action::HelpTab(pgx_ui::help::HelpTab::ALL[index])]
-            }
-            KeyCode::Char('/') => vec![Action::HelpSearchStart],
-            KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
-                vec![Action::HelpScroll(1)]
-            }
-            KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
-                vec![Action::HelpScroll(-1)]
-            }
-            KeyCode::Char('d') if !ctrl && !alt => {
-                vec![Action::HelpScroll((page / 2).max(1))]
-            }
-            KeyCode::Char('u') if !ctrl && !alt => {
-                vec![Action::HelpScroll(-(page / 2).max(1))]
-            }
-            KeyCode::PageDown if !ctrl && !alt => vec![Action::HelpScroll(page)],
-            KeyCode::PageUp if !ctrl && !alt => vec![Action::HelpScroll(-page)],
-            KeyCode::Char('g') if !ctrl && !alt => vec![Action::HelpGoto(false)],
-            KeyCode::Char('G') if !ctrl && !alt => vec![Action::HelpGoto(true)],
-            _ => vec![],
-        };
+        if let Some(id) = keymap_id(state, "help", key)
+            && let Some(actions) = dispatch_scope(state, "help", id, key)
+        {
+            return actions;
+        }
+        return vec![];
     }
 
     if state.pager.open {
@@ -458,33 +392,21 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
                 _ => vec![],
             };
         }
-        return match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if !ctrl => vec![Action::PagerClose],
-            KeyCode::Char('c') if ctrl => vec![Action::PagerClose],
-            KeyCode::Char('j') | KeyCode::Down if !alt => vec![Action::PagerScroll(1)],
-            KeyCode::Char('k') | KeyCode::Up if !alt => vec![Action::PagerScroll(-1)],
-            KeyCode::Char('d') if !ctrl && !alt => vec![Action::PagerScroll(10)],
-            KeyCode::Char('u') if !ctrl && !alt => vec![Action::PagerScroll(-10)],
-            KeyCode::Char('g') if !ctrl && !alt => vec![Action::PagerGoto(false)],
-            KeyCode::Char('G') if !ctrl && !alt => vec![Action::PagerGoto(true)],
-            KeyCode::Char('w') if !ctrl && !alt => vec![Action::PagerWrap],
-            KeyCode::Char('r') if !ctrl && !alt => vec![Action::PagerSearchToggleRegex],
-            KeyCode::Char('a') if !ctrl && !alt => vec![Action::PagerSearchToggleCase],
-            KeyCode::Char('/') if !ctrl && !alt => vec![Action::PagerSearchStart],
-            KeyCode::Char('n') if !ctrl && !alt => vec![Action::PagerNextMatch(true)],
-            KeyCode::Char('N') if !ctrl && !alt => vec![Action::PagerNextMatch(false)],
-            _ => vec![],
-        };
+        if let Some(id) = keymap_id(state, "pager", key)
+            && let Some(actions) = dispatch_scope(state, "pager", id, key)
+        {
+            return actions;
+        }
+        return vec![];
     }
 
     if state.picker.open {
+        if let Some(id) = keymap_id(state, "picker", key)
+            && let Some(actions) = dispatch_scope(state, "picker", id, key)
+        {
+            return actions;
+        }
         return match key.code {
-            KeyCode::Esc => vec![Action::PickerCancel],
-            KeyCode::Char('c') if ctrl => vec![Action::PickerCancel],
-            KeyCode::Enter | KeyCode::Tab => vec![Action::PickerAccept],
-            KeyCode::Backspace => vec![Action::PickerBackspace],
-            KeyCode::Down => vec![Action::PickerMove(true)],
-            KeyCode::Up => vec![Action::PickerMove(false)],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::PickerChar(ch)],
             _ => vec![],
         };
@@ -494,52 +416,37 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         return vec![Action::CancelConnect];
     }
 
-    if ctrl && key.code == KeyCode::Char('p') {
-        return vec![Action::PickerOpenCommands];
-    }
-
-    if ctrl && key.code == KeyCode::Char('w') {
-        return vec![Action::PanePrefix];
+    if let Some(id) = keymap_id(state, "global", key) {
+        match id {
+            "picker-commands" => return vec![Action::PickerOpenCommands],
+            "pane-prefix" => return vec![Action::PanePrefix],
+            "page-1" | "page-2" | "page-3" | "page-4" | "page-5" => {
+                if let KeyCode::Char(ch @ '1'..='5') = key.code {
+                    let page = Page::ALL[(ch as usize) - ('1' as usize)];
+                    return vec![Action::PageSwitch(page)];
+                }
+            }
+            _ => {}
+        }
     }
 
     if state.pane_prefix {
-        if key.code == KeyCode::Char('z') {
-            return vec![Action::PanePrefix, Action::ToggleMaximize];
+        if let Some(id) = keymap_id(state, "pane", key)
+            && let Some(actions) = dispatch_scope(state, "pane", id, key)
+        {
+            return actions;
         }
-        let pane = match key.code {
-            KeyCode::Char('h') => Pane::Tree,
-            KeyCode::Char('j') => Pane::Results,
-            KeyCode::Char('k') | KeyCode::Char('l') => Pane::Editor,
-            _ => return vec![Action::PanePrefix, Action::Redraw],
-        };
-        return vec![Action::Focus(pane)];
-    }
-
-    // Alt-1..5 switch top-level pages (editor tabs stay on Space 1-9).
-    if alt && let KeyCode::Char(ch @ '1'..='5') = key.code {
-        let page = Page::ALL[(ch as usize) - ('1' as usize)];
-        return vec![Action::PageSwitch(page)];
+        return vec![Action::PanePrefix, Action::Redraw];
     }
 
     // Non-SQL pages: j/k navigate; Esc returns to the SQL page. Unhandled
     // keys fall through (Space menu, `:`, q quit still work everywhere).
-    if state.page == Page::History && !state.space_prefix {
-        let action = match key.code {
-            KeyCode::Char('j') | KeyCode::Down => Some(Action::HistoryMove(true)),
-            KeyCode::Char('k') | KeyCode::Up => Some(Action::HistoryMove(false)),
-            KeyCode::Char('g') => Some(Action::HistorySelect(0)),
-            KeyCode::Char('G') => Some(Action::HistorySelect(usize::MAX)),
-            KeyCode::Enter => Some(Action::HistoryOpen),
-            KeyCode::Char('y') => Some(Action::HistoryCopy),
-            KeyCode::Char('p') => Some(Action::HistoryTogglePin),
-            KeyCode::Char('a') => Some(Action::HistoryToggleScope),
-            KeyCode::Char('/') => Some(Action::HistoryFilterStart),
-            KeyCode::Esc => Some(Action::PageSwitch(Page::Sql)),
-            _ => None,
-        };
-        if let Some(action) = action {
-            return vec![action];
-        }
+    if state.page == Page::History
+        && !state.space_prefix
+        && let Some(id) = keymap_id(state, "history", key)
+        && let Some(actions) = dispatch_scope(state, "history", id, key)
+    {
+        return actions;
     }
 
     if state.page == Page::Connections && !state.space_prefix {
@@ -562,66 +469,29 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             if let Some(action) = action {
                 return vec![action];
             }
-        } else {
-            let action = match key.code {
-                KeyCode::Char('j') | KeyCode::Down => Some(Action::ConnMove(true)),
-                KeyCode::Char('k') | KeyCode::Up => Some(Action::ConnMove(false)),
-                KeyCode::Char('g') => Some(Action::ConnSelect(0)),
-                KeyCode::Char('G') => Some(Action::ConnSelect(usize::MAX)),
-                KeyCode::Enter => Some(Action::ConnConnect),
-                KeyCode::Char('r') => Some(Action::Reconnect),
-                KeyCode::Char('n') => Some(Action::ConnNew),
-                KeyCode::Char('e') => Some(Action::ConnEdit),
-                KeyCode::Char('d') => Some(Action::ConnDelete),
-                KeyCode::Char('D') => Some(Action::ConnDuplicate),
-                KeyCode::Char('R') => Some(Action::ConnRename),
-                KeyCode::Char('t') => Some(Action::ConnTest),
-                KeyCode::Char('y') => Some(Action::ConnCopyHandle),
-                KeyCode::Esc => Some(Action::PageSwitch(Page::Sql)),
-                _ => None,
-            };
-            if let Some(action) = action {
-                return vec![action];
-            }
+        } else if let Some(id) = keymap_id(state, "connections", key)
+            && let Some(actions) = dispatch_scope(state, "connections", id, key)
+        {
+            return actions;
         }
     }
 
-    if state.page == Page::Settings && !state.space_prefix {
-        let action = match key.code {
-            KeyCode::Char('j') | KeyCode::Down => Some(Action::SettingsMove(true)),
-            KeyCode::Char('k') | KeyCode::Up => Some(Action::SettingsMove(false)),
-            KeyCode::Char('h') => Some(Action::SettingsAdjust(-1)),
-            KeyCode::Char('l') => Some(Action::SettingsAdjust(1)),
-            KeyCode::Enter => Some(Action::SettingsToggle),
-            KeyCode::Esc => Some(Action::PageSwitch(Page::Sql)),
-            _ => None,
-        };
-        if let Some(action) = action {
-            return vec![action];
-        }
+    if state.page == Page::Settings
+        && !state.space_prefix
+        && let Some(id) = keymap_id(state, "settings", key)
+        && let Some(actions) = dispatch_scope(state, "settings", id, key)
+    {
+        return actions;
     }
 
     if state.page == Page::Sql
         && state.focus == Pane::Results
         && state.panel_tab == pgx_ui::pages::PanelTab::Output
         && !state.space_prefix
+        && let Some(id) = keymap_id(state, "output", key)
+        && let Some(actions) = dispatch_scope(state, "output", id, key)
     {
-        let action = match key.code {
-            KeyCode::Char('/') if !ctrl && !alt => Some(Action::NotificationsFilterStart),
-            KeyCode::Char('c') if !ctrl && !alt => Some(Action::NotificationsClear),
-            KeyCode::Esc if !ctrl && !alt => {
-                Some(Action::PanelSwitch(pgx_ui::pages::PanelTab::Results))
-            }
-            KeyCode::Char('[') | KeyCode::Char(']') | KeyCode::Tab | KeyCode::BackTab
-                if !ctrl && !alt =>
-            {
-                Some(Action::PanelSwitch(pgx_ui::pages::PanelTab::Results))
-            }
-            _ => None,
-        };
-        if let Some(action) = action {
-            return vec![action];
-        }
+        return actions;
     }
 
     if state.page == Page::Sql
@@ -630,164 +500,82 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         && !state.space_prefix
     {
         if state.grid_prefix {
-            return match key.code {
-                KeyCode::Char('g') => vec![Action::GridPrefix, Action::GridGoto(false)],
+            let mut seq = vec![KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), key];
+            let go_top = keymap_seq(state, "grid", &seq);
+            seq.clear();
+            return match go_top {
+                Some("goto-top") => vec![Action::GridPrefix, Action::GridGoto(false)],
                 _ => vec![Action::GridPrefix],
             };
         }
-        let grid_action = if ctrl || alt {
-            None
-        } else {
-            match key.code {
-                KeyCode::Char('j') => Some(Action::GridMove { drow: 1, dcol: 0 }),
-                KeyCode::Char('k') => Some(Action::GridMove { drow: -1, dcol: 0 }),
-                KeyCode::Char('h') => Some(Action::GridMove { drow: 0, dcol: -1 }),
-                KeyCode::Char('l') => Some(Action::GridMove { drow: 0, dcol: 1 }),
-                KeyCode::Left => Some(Action::GridMove { drow: 0, dcol: -1 }),
-                KeyCode::Right => Some(Action::GridMove { drow: 0, dcol: 1 }),
-                KeyCode::Char('g') => Some(Action::GridPrefix),
-                KeyCode::Char('G') => Some(Action::GridGoto(true)),
-                KeyCode::PageUp => Some(Action::GridScroll(-10)),
-                KeyCode::PageDown => Some(Action::GridScroll(10)),
-                KeyCode::Char('0') | KeyCode::Char('H') => Some(Action::GridColumn(false)),
-                KeyCode::Char('$') | KeyCode::Char('L') => Some(Action::GridColumn(true)),
-                KeyCode::Char('s') => Some(Action::GridSort),
-                KeyCode::Char('n') => Some(Action::GridNextMatch(true)),
-                KeyCode::Char('N') => Some(Action::GridNextMatch(false)),
-                KeyCode::Char('x') => Some(Action::GridToggleExpanded),
-                KeyCode::Char('f') => Some(Action::GridToggleFreeze),
-                KeyCode::Char('F') => Some(Action::GridToggleFilterOnly),
-                KeyCode::Char('r') => Some(Action::GridToggleRowNumbers),
-                KeyCode::Char('y') => Some(Action::GridCopyCell),
-                KeyCode::Char('Y') => Some(Action::GridCopyRow),
-                KeyCode::Char('e') => Some(Action::DataEditCell),
-                KeyCode::Char('D') => Some(Action::DataDeleteRow),
-                KeyCode::Char('c') => Some(Action::PickerOpenColumns),
-                KeyCode::Char('p') => Some(Action::GridPinResult),
-                KeyCode::Char('z') => Some(Action::GridToggleCollapse),
-                KeyCode::Char('E') => Some(Action::GridExport(pgx_db::export::Format::Csv)),
-                KeyCode::Char('S') => Some(Action::GridSortReset),
-                KeyCode::Char('P') => Some(Action::PagerOpen),
-                KeyCode::Char('[') => {
-                    if state.results.len() > 1 {
-                        Some(Action::ResultMove(-1))
-                    } else {
-                        Some(Action::PanelSwitch(state.panel_tab.prev()))
-                    }
-                }
-                KeyCode::Char(']') => {
-                    if state.results.len() > 1 {
-                        Some(Action::ResultMove(1))
-                    } else {
-                        Some(Action::PanelSwitch(state.panel_tab.next()))
-                    }
-                }
-                KeyCode::Enter => Some(Action::GridInspect(true)),
-                KeyCode::Char('/') => Some(Action::GridSearchStart),
-                KeyCode::Esc => Some(Action::GridCancel),
-                _ => None,
-            }
-        };
-        if let Some(action) = grid_action {
-            return vec![action];
+        if !(ctrl || alt)
+            && let Some(id) = keymap_id(state, "grid", key)
+            && let Some(actions) = dispatch_scope(state, "grid", id, key)
+        {
+            return actions;
         }
     }
 
     if state.page == Page::Sql && state.focus == Pane::Tree && !state.space_prefix {
         if state.tree_prefix {
-            return match key.code {
-                KeyCode::Char('g') => vec![Action::TreeGoto { end: false }],
+            let seq = [KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), key];
+            return match keymap_seq(state, "tree", &seq) {
+                Some("goto-top") => vec![Action::TreeGoto { end: false }],
                 _ => vec![Action::TreePrefix],
             };
         }
-        let tree_action = match key.code {
-            KeyCode::Char('j') => Some(Action::TreeMove { down: true }),
-            KeyCode::Char('k') => Some(Action::TreeMove { down: false }),
-            KeyCode::Left => Some(Action::TreeScrollHorizontal(-4)),
-            KeyCode::Right => Some(Action::TreeScrollHorizontal(4)),
-            KeyCode::Char('g') => Some(Action::TreePrefix),
-            KeyCode::Char('G') => Some(Action::TreeGoto { end: true }),
-            KeyCode::Char('l') | KeyCode::Char('h') | KeyCode::Char('x') => {
-                Some(Action::TreeToggle)
-            }
-            KeyCode::Enter => Some(Action::TreeDetail),
-            KeyCode::Char('/') => Some(Action::TreeFilterStart),
-            KeyCode::Char('r') => Some(Action::TreeRefresh),
-            KeyCode::Char('s') => Some(Action::TreeInsertSelect),
-            KeyCode::Char('d') => Some(Action::TreeDetail),
-            _ => None,
-        };
-        if let Some(action) = tree_action {
-            return vec![action];
+        if let Some(id) = keymap_id(state, "tree", key)
+            && let Some(actions) = dispatch_scope(state, "tree", id, key)
+        {
+            return actions;
         }
     }
 
     let editor_focused = state.page == Page::Sql && state.focus == Pane::Editor;
     let editing = editor_focused && state.editor.mode == pgx_edit::mode::Mode::Insert;
     let normal_mode = !editor_focused || state.editor.mode == pgx_edit::mode::Mode::Normal;
-    if key.code == KeyCode::Char(' ') && (ctrl || !editing) {
+    if keymap_id(state, "global", key) == Some("space-prefix") && (ctrl || !editing) {
         return vec![Action::SpacePrefix];
     }
     if state.space_prefix {
-        return match key.code {
-            KeyCode::Char('r') => vec![Action::SpacePrefix, Action::Run(false)],
-            KeyCode::Char('R') => vec![Action::SpacePrefix, Action::Run(true)],
-            KeyCode::Char('q') => vec![
-                Action::SpacePrefix,
-                Action::PageSwitch(Page::Sql),
-                Action::Focus(Pane::Editor),
-            ],
-            KeyCode::Char('t') => vec![
-                Action::SpacePrefix,
-                Action::PageSwitch(Page::Sql),
-                Action::Focus(Pane::Tree),
-            ],
-            KeyCode::Char('h') => vec![Action::SpacePrefix, Action::PageSwitch(Page::History)],
-            KeyCode::Char('d') => vec![Action::SpacePrefix, Action::SchemaMapOpen],
-            KeyCode::Char('s') => vec![Action::SpacePrefix, Action::PickerOpenSnippets],
-            KeyCode::Char('n') => vec![Action::SpacePrefix, Action::TabCreate],
-            KeyCode::Char('w') => vec![Action::SpacePrefix, Action::TabClose],
-            KeyCode::Char('e') => vec![
-                Action::SpacePrefix,
-                Action::GridExport(pgx_db::export::Format::Csv),
-            ],
-            KeyCode::Char('c') => {
-                vec![Action::SpacePrefix, Action::PageSwitch(Page::Connections)]
-            }
-            KeyCode::Char(',') => vec![Action::SpacePrefix, Action::PageSwitch(Page::Settings)],
-            KeyCode::Char('x') => vec![Action::SpacePrefix, Action::GridToggleExpanded],
-            KeyCode::Char('z') => vec![Action::SpacePrefix, Action::ToggleMaximize],
-            KeyCode::Char('?') => vec![Action::SpacePrefix, Action::HelpOpen],
-            KeyCode::Char('p') => vec![Action::SpacePrefix, Action::PagerOpen],
-            KeyCode::Char(ch @ '1'..='9') => {
-                let index = ch as usize - '1' as usize;
-                vec![Action::SpacePrefix, Action::TabSwitch(index)]
-            }
-            _ => vec![Action::SpacePrefix],
-        };
+        if let Some(id) = keymap_id(state, "space", key)
+            && let Some(actions) = dispatch_scope(state, "space", id, key)
+        {
+            return actions;
+        }
+        return vec![Action::SpacePrefix];
     }
 
     // Tab / Shift-Tab cycle pane focus like a VS Code editor group; the
     // editor keeps Tab for indentation while inserting text.
-    if !state.space_prefix && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !editing {
-        let back = key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
-        return vec![Action::FocusCycle(back)];
+    if !editing
+        && let Some(id) = keymap_id(state, "global", key)
+        && matches!(id, "focus-next" | "focus-prev")
+    {
+        return vec![Action::FocusCycle(id == "focus-prev")];
     }
 
     // Shift+Left/Right scrolls long editor lines horizontally without moving
     // the cursor; plain arrows still move the caret.
-    if editor_focused && shift && matches!(key.code, KeyCode::Left | KeyCode::Right) {
-        let delta = if key.code == KeyCode::Left { -4 } else { 4 };
+    if editor_focused
+        && let Some(id) = keymap_id(state, "global", key)
+        && matches!(id, "scroll-left" | "scroll-right")
+    {
+        let delta = if id == "scroll-left" { -4 } else { 4 };
         return vec![Action::EditorScrollHorizontal(delta)];
     }
 
-    match key.code {
-        KeyCode::F(12) => vec![Action::ForcePanic],
-        KeyCode::Enter if state.connection_lost => vec![Action::Reconnect],
-        KeyCode::Enter if ctrl || alt => vec![Action::Run(false)],
-        KeyCode::Char('?') if !editing => vec![Action::HelpOpen],
-        KeyCode::Char('q') if normal_mode => vec![Action::Quit],
-        KeyCode::Char('c') if ctrl => {
+    let global_id = keymap_id(state, "global", key);
+    match global_id {
+        Some("force-panic") => vec![Action::ForcePanic],
+        Some("enter") if state.connection_lost => vec![Action::Reconnect],
+        Some("run") => vec![Action::Run(false)],
+        Some("enter") if editor_focused => to_edit_key(key)
+            .map(|mapped| vec![Action::EditorKey(mapped)])
+            .unwrap_or_else(|| vec![Action::Tick]),
+        Some("help") if !editing => vec![Action::HelpOpen],
+        Some("quit") if normal_mode => vec![Action::Quit],
+        Some("cancel") => {
             if state.running {
                 vec![Action::CancelQuery]
             } else if state.copy_running {
@@ -796,7 +584,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
                 vec![Action::Quit]
             }
         }
-        KeyCode::Char(':') if normal_mode => {
+        Some("command-mode") if normal_mode => {
             vec![Action::SetMode(Mode::Command), Action::CommandClear]
         }
         _ if editor_focused => to_edit_key(key)
@@ -804,6 +592,308 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             .unwrap_or_else(|| vec![Action::Tick]),
         _ => vec![Action::Tick],
     }
+}
+
+fn app_key(key: KeyEvent) -> Option<EditKey> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    Some(match key.code {
+        KeyCode::Char(ch) if ctrl => EditKey::Ctrl(ch),
+        KeyCode::Char(ch) if alt => EditKey::Alt(ch),
+        KeyCode::Char(ch) => EditKey::Char(ch),
+        KeyCode::Enter if ctrl => EditKey::CtrlEnter,
+        KeyCode::Enter if alt => EditKey::AltEnter,
+        KeyCode::Enter => EditKey::Enter,
+        KeyCode::Tab => EditKey::Tab,
+        KeyCode::BackTab => EditKey::BackTab,
+        KeyCode::Backspace if ctrl => EditKey::CtrlBackspace,
+        KeyCode::Backspace => EditKey::Backspace,
+        KeyCode::Delete if ctrl => EditKey::CtrlDelete,
+        KeyCode::Delete => EditKey::Delete,
+        KeyCode::Esc => EditKey::Esc,
+        KeyCode::Up => EditKey::Up,
+        KeyCode::Down => EditKey::Down,
+        KeyCode::Left if shift => EditKey::ShiftLeft,
+        KeyCode::Left => EditKey::Left,
+        KeyCode::Right if shift => EditKey::ShiftRight,
+        KeyCode::Right => EditKey::Right,
+        KeyCode::Home => EditKey::Home,
+        KeyCode::End => EditKey::End,
+        KeyCode::PageUp => EditKey::PageUp,
+        KeyCode::PageDown => EditKey::PageDown,
+        KeyCode::F(12) => EditKey::F12,
+        _ => return None,
+    })
+}
+
+fn keymap_id(state: &AppState, scope: &str, key: KeyEvent) -> Option<&'static str> {
+    let key = app_key(key)?;
+    state.global_keymap.lookup(scope, &[key])
+}
+
+fn keymap_seq(state: &AppState, scope: &str, keys: &[KeyEvent]) -> Option<&'static str> {
+    let keys: Option<Vec<_>> = keys.iter().map(|key| app_key(*key)).collect();
+    state.global_keymap.lookup(scope, &keys?)
+}
+
+fn dispatch_scope(state: &AppState, scope: &str, id: &str, key: KeyEvent) -> Option<Vec<Action>> {
+    let actions = match scope {
+        "pane" => match id {
+            "toggle-maximize" => vec![Action::PanePrefix, Action::ToggleMaximize],
+            "tree" => vec![Action::Focus(Pane::Tree)],
+            "results" => vec![Action::Focus(Pane::Results)],
+            "editor" => vec![Action::Focus(Pane::Editor)],
+            _ => return None,
+        },
+        "space" => {
+            let action = match id {
+                "run-selection" => Action::Run(false),
+                "run-buffer" => Action::Run(true),
+                "sql-editor" => {
+                    return Some(vec![
+                        Action::SpacePrefix,
+                        Action::PageSwitch(Page::Sql),
+                        Action::Focus(Pane::Editor),
+                    ]);
+                }
+                "sql-tree" => {
+                    return Some(vec![
+                        Action::SpacePrefix,
+                        Action::PageSwitch(Page::Sql),
+                        Action::Focus(Pane::Tree),
+                    ]);
+                }
+                "history" => Action::PageSwitch(Page::History),
+                "schema-map" => Action::SchemaMapOpen,
+                "snippets" => Action::PickerOpenSnippets,
+                "tab-new" => Action::TabCreate,
+                "tab-close" => Action::TabClose,
+                "export-csv" => Action::GridExport(pgx_db::export::Format::Csv),
+                "connections" => Action::PageSwitch(Page::Connections),
+                "settings" => Action::PageSwitch(Page::Settings),
+                "toggle-expanded" => Action::GridToggleExpanded,
+                "toggle-maximize" => Action::ToggleMaximize,
+                "help" => Action::HelpOpen,
+                "pager-open" => Action::PagerOpen,
+                other => {
+                    let digit = other.strip_prefix("tab-")?;
+                    let index = digit.parse::<usize>().ok()?.checked_sub(1)?;
+                    return Some(vec![Action::SpacePrefix, Action::TabSwitch(index)]);
+                }
+            };
+            return Some(vec![Action::SpacePrefix, action]);
+        }
+        "grid" => match id {
+            "move-down" => vec![Action::GridMove { drow: 1, dcol: 0 }],
+            "move-up" => vec![Action::GridMove { drow: -1, dcol: 0 }],
+            "move-left" => vec![Action::GridMove { drow: 0, dcol: -1 }],
+            "move-right" => vec![Action::GridMove { drow: 0, dcol: 1 }],
+            "prefix" => vec![Action::GridPrefix],
+            "goto-top" => vec![Action::GridPrefix, Action::GridGoto(false)],
+            "goto-bottom" => vec![Action::GridGoto(true)],
+            "page-up" => vec![Action::GridScroll(-10)],
+            "page-down" => vec![Action::GridScroll(10)],
+            "col-start" => vec![Action::GridColumn(false)],
+            "col-end" => vec![Action::GridColumn(true)],
+            "sort" => vec![Action::GridSort],
+            "next-match" => vec![Action::GridNextMatch(true)],
+            "prev-match" => vec![Action::GridNextMatch(false)],
+            "toggle-expanded" => vec![Action::GridToggleExpanded],
+            "freeze" => vec![Action::GridToggleFreeze],
+            "filter-only" => vec![Action::GridToggleFilterOnly],
+            "row-numbers" => vec![Action::GridToggleRowNumbers],
+            "copy-cell" => vec![Action::GridCopyCell],
+            "copy-row" => vec![Action::GridCopyRow],
+            "edit-cell" => vec![Action::DataEditCell],
+            "delete-row" => vec![Action::DataDeleteRow],
+            "columns-picker" => vec![Action::PickerOpenColumns],
+            "pin-result" => vec![Action::GridPinResult],
+            "collapse" => vec![Action::GridToggleCollapse],
+            "export-csv" => vec![Action::GridExport(pgx_db::export::Format::Csv)],
+            "sort-reset" => vec![Action::GridSortReset],
+            "pager-open" => vec![Action::PagerOpen],
+            "result-prev" => vec![if state.results.len() > 1 {
+                Action::ResultMove(-1)
+            } else {
+                Action::PanelSwitch(state.panel_tab.prev())
+            }],
+            "result-next" => vec![if state.results.len() > 1 {
+                Action::ResultMove(1)
+            } else {
+                Action::PanelSwitch(state.panel_tab.next())
+            }],
+            "inspect" => vec![Action::GridInspect(true)],
+            "search-start" => vec![Action::GridSearchStart],
+            "cancel" => vec![Action::GridCancel],
+            _ => return None,
+        },
+        "tree" => match id {
+            "move-down" => vec![Action::TreeMove { down: true }],
+            "move-up" => vec![Action::TreeMove { down: false }],
+            "left" => vec![Action::TreeScrollHorizontal(-4)],
+            "right" => vec![Action::TreeScrollHorizontal(4)],
+            "prefix" => vec![Action::TreePrefix],
+            "goto-top" => vec![Action::TreeGoto { end: false }],
+            "goto-bottom" => vec![Action::TreeGoto { end: true }],
+            "toggle" => vec![Action::TreeToggle],
+            "detail" => vec![Action::TreeDetail],
+            "filter-start" => vec![Action::TreeFilterStart],
+            "refresh" => vec![Action::TreeRefresh],
+            "insert-select" => vec![Action::TreeInsertSelect],
+            _ => return None,
+        },
+        "history" => match id {
+            "move-down" => vec![Action::HistoryMove(true)],
+            "move-up" => vec![Action::HistoryMove(false)],
+            "select-first" => vec![Action::HistorySelect(0)],
+            "select-last" => vec![Action::HistorySelect(usize::MAX)],
+            "open" => vec![Action::HistoryOpen],
+            "copy" => vec![Action::HistoryCopy],
+            "toggle-pin" => vec![Action::HistoryTogglePin],
+            "toggle-scope" => vec![Action::HistoryToggleScope],
+            "filter-start" => vec![Action::HistoryFilterStart],
+            "back" => vec![Action::PageSwitch(Page::Sql)],
+            _ => return None,
+        },
+        "connections" => match id {
+            "move-down" => vec![Action::ConnMove(true)],
+            "move-up" => vec![Action::ConnMove(false)],
+            "select-first" => vec![Action::ConnSelect(0)],
+            "select-last" => vec![Action::ConnSelect(usize::MAX)],
+            "connect" => vec![Action::ConnConnect],
+            "reconnect" => vec![Action::Reconnect],
+            "new" => vec![Action::ConnNew],
+            "edit" => vec![Action::ConnEdit],
+            "delete" => vec![Action::ConnDelete],
+            "duplicate" => vec![Action::ConnDuplicate],
+            "rename" => vec![Action::ConnRename],
+            "test" => vec![Action::ConnTest],
+            "copy-handle" => vec![Action::ConnCopyHandle],
+            "back" => vec![Action::PageSwitch(Page::Sql)],
+            _ => return None,
+        },
+        "settings" => match id {
+            "move-down" => vec![Action::SettingsMove(true)],
+            "move-up" => vec![Action::SettingsMove(false)],
+            "adjust-left" => vec![Action::SettingsAdjust(-1)],
+            "adjust-right" => vec![Action::SettingsAdjust(1)],
+            "toggle" => vec![Action::SettingsToggle],
+            "back" => vec![Action::PageSwitch(Page::Sql)],
+            _ => return None,
+        },
+        "schema-map" => match id {
+            "close" => vec![Action::SchemaMapClose],
+            "pan-left" => vec![Action::SchemaMapPan { dx: -4, dy: 0 }],
+            "pan-right" => vec![Action::SchemaMapPan { dx: 4, dy: 0 }],
+            "pan-down" => vec![Action::SchemaMapPan { dx: 0, dy: 1 }],
+            "pan-up" => vec![Action::SchemaMapPan { dx: 0, dy: -1 }],
+            "step-next" => vec![Action::SchemaMapStep(1)],
+            "step-prev" => vec![Action::SchemaMapStep(-1)],
+            "edge-prev" => vec![Action::SchemaMapSelectEdge(false)],
+            "edge-next" => vec![Action::SchemaMapSelectEdge(true)],
+            "zoom-in" => vec![Action::SchemaMapZoom(1)],
+            "zoom-out" => vec![Action::SchemaMapZoom(-1)],
+            "reset" => vec![Action::SchemaMapReset],
+            "fit" => vec![Action::SchemaMapFit],
+            "cycle-focus" => vec![Action::SchemaMapCycleFocus],
+            "edge-labels" => vec![Action::SchemaMapToggleEdgeLabels],
+            "toggle-layout" => vec![Action::SchemaMapToggleLayout],
+            "open-tree" => vec![Action::SchemaMapOpenInTree],
+            "query" => vec![Action::SchemaMapQuery],
+            "filter-start" => vec![Action::SchemaMapFilterStart],
+            "refresh" => vec![Action::TreeRefresh],
+            _ => return None,
+        },
+        "output" => match id {
+            "filter-start" => vec![Action::NotificationsFilterStart],
+            "clear" => vec![Action::NotificationsClear],
+            "cancel" => vec![Action::PanelSwitch(pgx_ui::pages::PanelTab::Results)],
+            "panel-prev" | "panel-next" => {
+                vec![Action::PanelSwitch(pgx_ui::pages::PanelTab::Results)]
+            }
+            _ => return None,
+        },
+        "help" => match id {
+            "close" => vec![Action::HelpClose],
+            "tab-next" => vec![Action::HelpNextTab(false)],
+            "tab-prev" => vec![Action::HelpNextTab(true)],
+            "search-start" => vec![Action::HelpSearchStart],
+            "scroll-down" => vec![Action::HelpScroll(1)],
+            "scroll-up" => vec![Action::HelpScroll(-1)],
+            "page-down" => {
+                let page = state.term_size.1.saturating_sub(2).max(1) as isize;
+                let amount = if app_key_matches_char(&key, 'd') {
+                    (page / 2).max(1)
+                } else {
+                    page
+                };
+                vec![Action::HelpScroll(amount)]
+            }
+            "page-up" => {
+                let page = state.term_size.1.saturating_sub(2).max(1) as isize;
+                let amount = if app_key_matches_char(&key, 'u') {
+                    (page / 2).max(1)
+                } else {
+                    page
+                };
+                vec![Action::HelpScroll(-amount)]
+            }
+            "top" => vec![Action::HelpGoto(false)],
+            "bottom" => vec![Action::HelpGoto(true)],
+            other if other.starts_with("tab-") => {
+                let index = other
+                    .strip_prefix("tab-")?
+                    .parse::<usize>()
+                    .ok()?
+                    .checked_sub(1)?;
+                vec![Action::HelpTab(pgx_ui::help::HelpTab::ALL[index])]
+            }
+            _ => return None,
+        },
+        "pager" => match id {
+            "close" => vec![Action::PagerClose],
+            "scroll-down" => vec![Action::PagerScroll(1)],
+            "scroll-up" => vec![Action::PagerScroll(-1)],
+            "page-down" => vec![Action::PagerScroll(10)],
+            "page-up" => vec![Action::PagerScroll(-10)],
+            "top" => vec![Action::PagerGoto(false)],
+            "bottom" => vec![Action::PagerGoto(true)],
+            "wrap" => vec![Action::PagerWrap],
+            "toggle-regex" => vec![Action::PagerSearchToggleRegex],
+            "toggle-case" => vec![Action::PagerSearchToggleCase],
+            "search-start" => vec![Action::PagerSearchStart],
+            "next-match" => vec![Action::PagerNextMatch(true)],
+            "prev-match" => vec![Action::PagerNextMatch(false)],
+            _ => return None,
+        },
+        "picker" => match id {
+            "cancel" => vec![Action::PickerCancel],
+            "accept" => vec![Action::PickerAccept],
+            "backspace" => vec![Action::PickerBackspace],
+            "move-down" => vec![Action::PickerMove(true)],
+            "move-up" => vec![Action::PickerMove(false)],
+            _ => return None,
+        },
+        "confirm" => match id {
+            "accept" => vec![Action::ConfirmDangerous],
+            "cancel" => vec![Action::CancelDangerous],
+            _ => return None,
+        },
+        "context-menu" => match id {
+            "close" => vec![Action::ContextClose],
+            "accept" => vec![Action::ContextAccept],
+            "move-down" => vec![Action::ContextMove(true)],
+            "move-up" => vec![Action::ContextMove(false)],
+            _ => return None,
+        },
+        _ => None?,
+    };
+    Some(actions)
+}
+
+fn app_key_matches_char(key: &KeyEvent, ch: char) -> bool {
+    matches!(key.code, KeyCode::Char(c) if c == ch)
 }
 
 fn to_edit_key(key: KeyEvent) -> Option<EditKey> {

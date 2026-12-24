@@ -40,22 +40,15 @@ impl TreeState {
 
     /// Width in cells of the widest visible tree row.
     pub fn content_width(&self) -> usize {
-        if self.filter.is_empty() {
-            return max_width_nodes(&self.roots, 0);
-        }
-        let mut max = 0;
-        for (id, depth) in self.visible() {
-            let node = find_ref(&self.roots, &id);
-            let (marker, label) = match node {
-                Some(node) => (disclosure(node), node.label.as_str()),
-                None => ("  ", id.as_str()),
-            };
-            let width = depth * 2
-                + unicode_width::UnicodeWidthStr::width(marker)
-                + unicode_width::UnicodeWidthStr::width(label);
-            max = max.max(width);
-        }
-        max
+        self.visible_refs()
+            .iter()
+            .map(|(node, depth)| {
+                depth * 2
+                    + unicode_width::UnicodeWidthStr::width(disclosure(node))
+                    + unicode_width::UnicodeWidthStr::width(node.label.as_str())
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// Scroll horizontally, clamped so content cannot be scrolled past its end.
@@ -84,12 +77,23 @@ impl TreeState {
     /// fuzzy-matches the filter (nucleo, case-insensitive) plus their ancestors,
     /// auto-expanding along matched paths. Pure.
     pub fn visible(&self) -> Vec<(String, usize)> {
-        if self.filter.is_empty() {
-            return self.flatten();
-        }
+        self.visible_refs()
+            .into_iter()
+            .map(|(node, depth)| (node.id.clone(), depth))
+            .collect()
+    }
+
+    /// Borrowing variant of [`Self::visible`], avoiding id clones and lookups.
+    pub fn visible_refs(&self) -> Vec<(&TreeNode, usize)> {
         let mut out = Vec::new();
-        for root in &self.roots {
-            visible_node(root, 0, &self.filter, &mut out);
+        if self.filter.is_empty() {
+            for root in &self.roots {
+                flatten_node_ref(root, 0, &mut out);
+            }
+        } else {
+            for root in &self.roots {
+                visible_node_ref(root, 0, &self.filter, &mut out);
+            }
         }
         out
     }
@@ -184,6 +188,32 @@ fn position_of(rows: &[(String, usize)], id: &str) -> Option<usize> {
     rows.iter().position(|(row_id, _)| row_id == id)
 }
 
+fn flatten_node_ref<'a>(node: &'a TreeNode, depth: usize, out: &mut Vec<(&'a TreeNode, usize)>) {
+    out.push((node, depth));
+    if node.expanded {
+        for child in &node.children {
+            flatten_node_ref(child, depth + 1, out);
+        }
+    }
+}
+
+fn visible_node_ref<'a>(
+    node: &'a TreeNode,
+    depth: usize,
+    needle: &str,
+    out: &mut Vec<(&'a TreeNode, usize)>,
+) {
+    let self_match = fuzzy_match(&node.label, needle);
+    let mut child_rows = Vec::new();
+    for child in &node.children {
+        visible_node_ref(child, depth + 1, needle, &mut child_rows);
+    }
+    if self_match || !child_rows.is_empty() {
+        out.push((node, depth));
+        out.extend(child_rows);
+    }
+}
+
 fn flatten_node(node: &TreeNode, depth: usize, out: &mut Vec<(String, usize)>) {
     out.push((node.id.clone(), depth));
     if node.expanded {
@@ -214,20 +244,6 @@ fn fuzzy_match(label: &str, needle: &str) -> bool {
             .fuzzy_match(haystack, pattern)
             .is_some()
     })
-}
-
-/// Append `node` if it (or a descendant) matches `needle`, recursing into children
-/// so ancestors of matches stay reachable.
-fn visible_node(node: &TreeNode, depth: usize, needle: &str, out: &mut Vec<(String, usize)>) {
-    let self_match = fuzzy_match(&node.label, needle);
-    let mut child_rows = Vec::new();
-    for child in &node.children {
-        visible_node(child, depth + 1, needle, &mut child_rows);
-    }
-    if self_match || !child_rows.is_empty() {
-        out.push((node.id.clone(), depth));
-        out.extend(child_rows);
-    }
 }
 
 fn find_mut_node<'a>(node: &'a mut TreeNode, id: &str) -> Option<&'a mut TreeNode> {
@@ -265,23 +281,23 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
     frame.render_widget(block, area);
     let inner = inner_area(area);
 
-    let rows = state.visible();
+    let rows = state.visible_refs();
     let content_w = state.content_width();
     let visible = inner.height as usize;
     let mut lines = Vec::with_capacity(visible);
     for offset in 0..visible {
         let index = state.top + offset;
-        let Some((id, depth)) = rows.get(index) else {
+        let Some(&(node, depth)) = rows.get(index) else {
             break;
         };
-        let node = find_ref(&state.roots, id);
-        let (marker, label) = match node {
-            Some(node) => (disclosure(node), node.label.as_str()),
-            None => ("  ", id.as_str()),
-        };
-        let selected = id == &state.selected;
+        let selected = node.id == state.selected;
         lines.push(build_line(
-            depth, marker, label, selected, state.left, theme,
+            &depth,
+            disclosure(node),
+            &node.label,
+            selected,
+            state.left,
+            theme,
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
@@ -293,20 +309,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
         content_w,
         theme,
     );
-}
-
-fn max_width_nodes(nodes: &[TreeNode], depth: usize) -> usize {
-    let mut max = 0;
-    for node in nodes {
-        let width = depth * 2
-            + unicode_width::UnicodeWidthStr::width(disclosure(node))
-            + unicode_width::UnicodeWidthStr::width(node.label.as_str());
-        max = max.max(width);
-        if node.expanded {
-            max = max.max(max_width_nodes(&node.children, depth + 1));
-        }
-    }
-    max
 }
 
 fn disclosure(node: &TreeNode) -> &'static str {
@@ -355,18 +357,6 @@ fn trim_left(text: &str, skip: usize) -> String {
         out.push(ch);
     }
     out
-}
-
-fn find_ref<'a>(nodes: &'a [TreeNode], id: &str) -> Option<&'a TreeNode> {
-    for node in nodes {
-        if node.id == id {
-            return Some(node);
-        }
-        if let Some(found) = find_ref(&node.children, id) {
-            return Some(found);
-        }
-    }
-    None
 }
 
 fn inner_area(area: Rect) -> Rect {

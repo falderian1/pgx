@@ -11,7 +11,11 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders},
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
+    rc::Rc,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MARGIN: i32 = 1;
@@ -45,6 +49,19 @@ impl LayoutMetrics {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayoutKey {
+    selected: usize,
+    filter: String,
+    focus_mode: u8,
+    zoom: i32,
+    compact_layout: bool,
+    tables_ptr: usize,
+    tables_len: usize,
+    edges_ptr: usize,
+    edges_len: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SchemaMapState {
     /// Index into `SchemaGraph::tables`.
@@ -60,9 +77,36 @@ pub struct SchemaMapState {
     pub focus_mode: u8,
     pub show_edge_labels: bool,
     pub compact_layout: bool,
+    layout_cache: RefCell<Option<(LayoutKey, Rc<GraphLayout>)>>,
 }
 
 impl SchemaMapState {
+    fn layout_key(&self, graph: &SchemaGraph) -> LayoutKey {
+        LayoutKey {
+            selected: self.selected,
+            filter: self.filter.clone(),
+            focus_mode: self.focus_mode,
+            zoom: self.zoom,
+            compact_layout: self.compact_layout,
+            tables_ptr: graph.tables.as_ptr() as usize,
+            tables_len: graph.tables.len(),
+            edges_ptr: graph.edges.as_ptr() as usize,
+            edges_len: graph.edges.len(),
+        }
+    }
+
+    fn cached_layout(&self, graph: &SchemaGraph) -> Rc<GraphLayout> {
+        let key = self.layout_key(graph);
+        if let Some((cached_key, layout)) = self.layout_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return Rc::clone(layout);
+        }
+        let layout = Rc::new(compute_layout(self, graph));
+        *self.layout_cache.borrow_mut() = Some((key, Rc::clone(&layout)));
+        layout
+    }
+
     pub fn clamp(&mut self, tables: usize) {
         if tables == 0 {
             self.selected = 0;
@@ -256,12 +300,14 @@ struct CardModel {
     y: i32,
 }
 
+#[derive(Debug)]
 struct DrawEdge {
     parent: usize,
     child: usize,
     edge: usize,
 }
 
+#[derive(Debug)]
 struct GraphLayout {
     cards: Vec<CardModel>,
     slot_of_table: Vec<Option<usize>>,
@@ -857,7 +903,7 @@ pub fn clamp_view(state: &mut SchemaMapState, graph: &SchemaGraph, area: Rect) {
     if canvas_w <= 0 || canvas_h <= 0 {
         return;
     }
-    let layout = compute_layout(state, graph);
+    let layout = state.cached_layout(graph);
     let max_x = (layout.bounds_w - canvas_w).max(0);
     let max_y = (layout.bounds_h - canvas_h).max(0);
     state.offset_x = state.offset_x.clamp(0, max_x);
@@ -877,13 +923,25 @@ pub fn fit_view(state: &mut SchemaMapState, graph: &SchemaGraph, area: Rect) {
     trial.offset_x = 0;
     trial.offset_y = 0;
     let top = state.zoom.clamp(0, 8);
-    let mut chosen = -20i32;
-    for zoom in (-20..=top).rev() {
+    let fits = |trial: &mut SchemaMapState, zoom: i32| {
         trial.zoom = zoom;
-        let layout = compute_layout(&trial, graph);
-        if layout.bounds_w <= canvas_w && layout.bounds_h <= canvas_h {
-            chosen = zoom;
-            break;
+        let layout = compute_layout(trial, graph);
+        layout.bounds_w <= canvas_w && layout.bounds_h <= canvas_h
+    };
+    let mut chosen = -20i32;
+    if fits(&mut trial, top) {
+        chosen = top;
+    } else if fits(&mut trial, -20) {
+        let mut low = -20i32;
+        let mut high = top - 1;
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            if fits(&mut trial, mid) {
+                chosen = mid;
+                low = mid + 1;
+            } else {
+                high = mid - 1;
+            }
         }
     }
     state.zoom = chosen;
@@ -901,7 +959,7 @@ pub fn focus_selected(state: &mut SchemaMapState, graph: &SchemaGraph, area: Rec
     if canvas_w <= 0 || canvas_h <= 0 {
         return;
     }
-    let layout = compute_layout(state, graph);
+    let layout = state.cached_layout(graph);
     let Some(slot) = layout.slot_of_table.get(state.selected).copied().flatten() else {
         return;
     };
@@ -937,7 +995,7 @@ pub fn card_at(
     if x < canvas.x || y < canvas.y || x >= canvas.right() || y >= canvas.bottom() {
         return None;
     }
-    let layout = compute_layout(state, graph);
+    let layout = state.cached_layout(graph);
     if layout.cards.is_empty() {
         return None;
     }
@@ -966,7 +1024,7 @@ pub fn render(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let layout = compute_layout(state, graph);
+    let layout = state.cached_layout(graph);
     let relation_label = if graph.edges.len() == 1 {
         "1 relation".to_owned()
     } else {

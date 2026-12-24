@@ -16,7 +16,7 @@ use pgx_edit::{
     command::{self, AwaitChar, Command},
     context::{self, Context},
     editor::EditorState,
-    keymap::{Key, Keymap},
+    keymap::{GlobalKeymap, Key, Keymap},
     mode::Mode as EditorMode,
     motion::Motion,
 };
@@ -511,6 +511,7 @@ pub struct AppState {
     /// Direct plain-text editing in the SQL editor instead of Helix modes.
     pub casual_editing: bool,
     pub keymap: Keymap,
+    pub global_keymap: GlobalKeymap,
     pub key_prefix: Vec<Key>,
     pub await_char: Option<AwaitChar>,
     pub pane_prefix: bool,
@@ -623,6 +624,8 @@ pub struct AppState {
     pub schema_drag: Option<(u16, u16)>,
     pub schema_menu_target: Option<usize>,
     pub completion: CompletionState,
+    /// Context key of the cached completion candidate pool.
+    pub completion_key: Option<String>,
     pub catalog: CatalogSnapshot,
     pub history: History,
     pub history_path: Option<PathBuf>,
@@ -631,6 +634,8 @@ pub struct AppState {
     /// Most recently accepted command-palette values (top of next palette).
     pub command_recents: Vec<String>,
     pub tabs: TabsState,
+    /// Per-tab editor state (undo history, selection) for inactive tabs.
+    pub tab_editors: Vec<Option<EditorState>>,
     pub theme: pgx_ui::theme::Theme,
     pub theme_name: String,
     pub context: pgx_ui::context_menu::ContextMenu,
@@ -680,6 +685,12 @@ pub enum PickerMode {
     RecentFiles,
 }
 
+fn binding_scope(id: &str) -> &str {
+    id.split_once('.')
+        .map(|(scope, _)| scope)
+        .unwrap_or("editor")
+}
+
 impl Default for AppState {
     fn default() -> Self {
         Self {
@@ -690,6 +701,7 @@ impl Default for AppState {
             editor: EditorState::new("-- pgx\nselect 1;\n"),
             casual_editing: false,
             keymap: Keymap::normal(),
+            global_keymap: GlobalKeymap::default(),
             key_prefix: Vec::new(),
             await_char: None,
             pane_prefix: false,
@@ -790,6 +802,7 @@ impl Default for AppState {
             schema_drag: None,
             schema_menu_target: None,
             completion: CompletionState::default(),
+            completion_key: None,
             catalog: CatalogSnapshot::default(),
             history: History::default(),
             history_path: History::default_path(),
@@ -801,6 +814,7 @@ impl Default for AppState {
                 tabs.create();
                 tabs
             },
+            tab_editors: Vec::new(),
             snippets: Snippets::default(),
             snippets_path: None,
             theme: pgx_ui::theme::Theme::default(),
@@ -1136,16 +1150,13 @@ impl AppState {
                         .is_some_and(|(column, desc)| column == self.grid.col && desc);
                     self.grid.sort = Some((self.grid.col, !descending));
                     let index = self.result_index;
-                    if let Some(set) = self.results.get(index) {
-                        let original = self
-                            .grid
-                            .original_rows
-                            .get_or_insert_with(|| set.rows.clone());
-                        let mut rows = original.clone();
-                        grid::sort_rows(&mut rows, self.grid.col, !descending);
-                        if let Some(set) = self.results.get_mut(index) {
-                            set.rows = rows;
+                    if let Some(set) = self.results.get_mut(index) {
+                        if self.grid.original_rows.is_none() {
+                            self.grid.original_rows = Some(set.rows.clone());
+                        } else if let Some(original) = self.grid.original_rows.as_ref() {
+                            set.rows.clone_from(original);
                         }
+                        grid::sort_rows(&mut set.rows, self.grid.col, !descending);
                     }
                     self.status_message = "sorted".into();
                     self.dirty = true;
@@ -2841,8 +2852,9 @@ impl AppState {
                 self.dirty = true;
             }
             Action::TabCreate => {
-                self.sync_active_tab();
+                self.save_active_editor();
                 self.tabs.create();
+                self.tab_editors.resize_with(self.tabs.len(), || None);
                 self.load_active_tab();
                 self.focus = Pane::Editor;
                 self.status_message = "tab created".into();
@@ -2862,7 +2874,7 @@ impl AppState {
                     return;
                 }
                 if index != self.tabs.active {
-                    self.sync_active_tab();
+                    self.save_active_editor();
                     self.tabs.switch(index);
                     self.load_active_tab();
                     self.focus = Pane::Editor;
@@ -2872,8 +2884,15 @@ impl AppState {
                 self.dirty = true;
             }
             Action::TabClose => {
+                let old_len = self.tabs.len();
+                let old_active = self.tabs.active;
                 self.tabs.close_active();
-                self.load_active_tab();
+                if self.tabs.len() < old_len {
+                    if old_active < self.tab_editors.len() {
+                        self.tab_editors.remove(old_active);
+                    }
+                    self.load_active_tab();
+                }
                 self.status_message = "tab closed".into();
                 self.dirty = true;
             }
@@ -3855,9 +3874,14 @@ impl AppState {
                 } else if matches!(key, Key::Enter) && !editor_snapshot.captured.is_empty() {
                     let keys = editor_snapshot.captured.clone();
                     let entries = self.keymap_entries();
+                    let target_scope = entries
+                        .get(selected)
+                        .map(|(id, _, _)| binding_scope(id))
+                        .unwrap_or("editor");
                     let conflict = entries.iter().find(|(id, existing, _)| {
                         Some(id.as_str())
                             != entries.get(selected).map(|(target, _, _)| target.as_str())
+                            && binding_scope(id) == target_scope
                             && (existing == &keys
                                 || existing.starts_with(&keys)
                                 || keys.starts_with(existing))
@@ -4244,7 +4268,7 @@ impl AppState {
                 self.clamp_pager();
                 self.dirty = true;
             }
-            Action::Tick => self.dirty = true,
+            Action::Tick => {}
             Action::ForcePanic => self.dirty = true,
             Action::Quit => self.request_quit(),
         }
@@ -4343,7 +4367,7 @@ impl AppState {
 
     fn active_visible_rows(&self) -> Vec<usize> {
         self.first_set()
-            .map(|set| pgx_ui::results::visible_row_indices(set, &self.grid))
+            .map(|set| pgx_ui::results::visible_row_indices(set, &self.grid).to_vec())
             .unwrap_or_default()
     }
 
@@ -5450,6 +5474,19 @@ impl AppState {
         self.tabs.sync_active(&text, cursor);
     }
 
+    /// Stash the active editor (with undo history) before switching tabs.
+    fn save_active_editor(&mut self) {
+        self.sync_active_tab();
+        self.tab_editors.resize_with(self.tabs.len(), || None);
+        let active = self.tabs.active;
+        let editor = std::mem::replace(&mut self.editor, EditorState::new(""));
+        if let Some(slot) = self.tab_editors.get_mut(active) {
+            *slot = Some(editor);
+        } else {
+            self.editor = editor;
+        }
+    }
+
     /// Finalize a staged-edit commit after the DB reports success/failure.
     fn finish_data_edit_commit(&mut self, success: bool) -> Option<String> {
         if !self.data_edit_commit_running {
@@ -5685,16 +5722,28 @@ impl AppState {
         }
     }
 
-    /// Load the active tab's text and cursor into the editor.
+    /// Load the active tab's text and cursor into the editor, restoring the
+    /// cached editor (undo history) when its content still matches the tab.
     fn load_active_tab(&mut self) {
-        if let Some(tab) = self.tabs.active_tab() {
-            let text = tab.text.clone();
-            let cursor = tab.cursor;
-            self.editor = EditorState::new(&text);
-            let cursor = cursor.min(self.editor.buffer.len_chars());
-            self.editor
-                .set_selection(pgx_edit::selection::Selection::point(cursor));
+        self.tab_editors.resize_with(self.tabs.len(), || None);
+        let Some(tab) = self.tabs.active_tab() else {
+            return;
+        };
+        let text = tab.text.clone();
+        let cursor = tab.cursor;
+        if let Some(cached) = self
+            .tab_editors
+            .get_mut(self.tabs.active)
+            .and_then(Option::take)
+            && cached.buffer.text() == text
+        {
+            self.editor = cached;
+            return;
         }
+        self.editor = EditorState::new(&text);
+        let cursor = cursor.min(self.editor.buffer.len_chars());
+        self.editor
+            .set_selection(pgx_edit::selection::Selection::point(cursor));
     }
 
     /// Rebuild completion candidates from the catalog snapshot and the
@@ -5705,57 +5754,71 @@ impl AppState {
         let before = self.editor.buffer.slice(0, head);
         let prefix = trailing_prefix(&before);
         let context = context::classify(&before);
-
-        let mut candidates: Vec<pgx_ui::completion::Candidate> = Vec::new();
-        match context {
+        let (key, pool_key) = match &context {
             Context::SchemaQualified(base) => {
-                // `base.`: columns when base is a statement alias, otherwise
-                // tables/views of that schema.
                 let aliases = context::aliases(&before);
-                if let Some((_, relation)) = aliases.iter().find(|(alias, _)| *alias == base) {
-                    candidates.extend(
-                        self.catalog
-                            .columns_of(&normalize_relation(relation))
-                            .into_iter()
-                            .map(to_candidate),
-                    );
+                if let Some((_, relation)) = aliases.iter().find(|(alias, _)| *alias == *base) {
+                    let relation = normalize_relation(relation);
+                    (format!("columns:{relation}"), Some(relation))
                 } else {
+                    (format!("schema:{base}"), None)
+                }
+            }
+            Context::Relation => ("relation".to_owned(), None),
+            Context::General => ("general".to_owned(), None),
+        };
+
+        if self.completion_key.as_deref() != Some(key.as_str()) {
+            let mut candidates: Vec<pgx_ui::completion::Candidate> = Vec::new();
+            match &context {
+                Context::SchemaQualified(base) => {
+                    // `base.`: columns when base is a statement alias, otherwise
+                    // tables/views of that schema.
+                    if let Some(relation) = pool_key {
+                        candidates.extend(
+                            self.catalog
+                                .columns_of(&relation)
+                                .into_iter()
+                                .map(to_candidate),
+                        );
+                    } else {
+                        candidates.extend(
+                            self.catalog
+                                .schema_items(base)
+                                .into_iter()
+                                .map(to_candidate),
+                        );
+                    }
+                }
+                Context::Relation => {
                     candidates.extend(
                         self.catalog
-                            .schema_items(&base)
-                            .into_iter()
-                            .map(to_candidate),
+                            .items()
+                            .iter()
+                            .filter(|item| {
+                                matches!(
+                                    item.kind,
+                                    CompletionKind::Table
+                                        | CompletionKind::View
+                                        | CompletionKind::MatView
+                                )
+                            })
+                            .map(|item| to_candidate(item.clone())),
+                    );
+                }
+                Context::General => {
+                    candidates.extend(keyword_items().into_iter().map(to_candidate));
+                    candidates.extend(
+                        self.catalog
+                            .items()
+                            .iter()
+                            .map(|item| to_candidate(item.clone())),
                     );
                 }
             }
-            Context::Relation => {
-                candidates.extend(
-                    self.catalog
-                        .items()
-                        .iter()
-                        .filter(|item| {
-                            matches!(
-                                item.kind,
-                                CompletionKind::Table
-                                    | CompletionKind::View
-                                    | CompletionKind::MatView
-                            )
-                        })
-                        .map(|item| to_candidate(item.clone())),
-                );
-            }
-            Context::General => {
-                candidates.extend(keyword_items().into_iter().map(to_candidate));
-                candidates.extend(
-                    self.catalog
-                        .items()
-                        .iter()
-                        .map(|item| to_candidate(item.clone())),
-                );
-            }
+            self.completion_key = Some(key);
+            self.completion.set_pool(candidates);
         }
-
-        self.completion.candidates = candidates;
         self.completion.rank(&prefix);
         self.completion.prefix = prefix;
         self.completion.open = !self.completion.candidates.is_empty();
@@ -6182,13 +6245,19 @@ impl AppState {
         self.snippets.snippets.keys().cloned().collect()
     }
 
-    pub fn keymap_entries(&self) -> Vec<(String, Vec<Key>, pgx_edit::command::Command)> {
+    pub fn keymap_entries(&self) -> Vec<(String, Vec<Key>, Option<pgx_edit::command::Command>)> {
         let mut entries: Vec<_> = self
             .keymap
             .all_bindings()
             .into_iter()
-            .map(|(keys, command)| (pgx_edit::keymap::command_id(&command), keys, command))
+            .map(|(keys, command)| (pgx_edit::keymap::command_id(&command), keys, Some(command)))
             .collect();
+        entries.extend(
+            self.global_keymap
+                .bindings()
+                .into_iter()
+                .map(|(id, keys)| (id, keys, None)),
+        );
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
     }
@@ -6207,6 +6276,7 @@ impl AppState {
             })
             .collect();
         self.keymap = Keymap::with_overrides(&overrides);
+        self.global_keymap = GlobalKeymap::new(&overrides);
     }
 
     pub fn macro_names(&self) -> Vec<String> {
@@ -6315,6 +6385,7 @@ impl AppState {
 
     fn restore_session(&mut self, snapshot: &SessionSnapshot) {
         if !snapshot.tabs.is_empty() {
+            self.tab_editors.clear();
             self.tabs = pgx_ui::tabs::TabsState {
                 tabs: snapshot
                     .tabs
@@ -7672,6 +7743,7 @@ impl AppState {
     fn rebuild_completion_snapshot(&mut self) {
         let nodes: Vec<CatalogNode> = self.tree_nodes.values().cloned().collect();
         self.catalog = CatalogSnapshot::from_nodes(&nodes);
+        self.completion_key = None;
     }
 
     fn catalog_to_tree(node: &CatalogNode) -> TreeNode {
@@ -9546,7 +9618,7 @@ mod tests {
     #[test]
     fn scenario_23_ranking_prefers_exact_prefix() {
         let mut state = completion_state("select ", vec![]);
-        state.completion.candidates = vec![
+        state.completion.set_pool(vec![
             pgx_ui::completion::Candidate {
                 label: "zzz_select".into(),
                 detail: String::new(),
@@ -9555,7 +9627,7 @@ mod tests {
                 label: "select".into(),
                 detail: String::new(),
             },
-        ];
+        ]);
         state.completion.rank("select");
         assert_eq!(state.completion.candidates[0].label, "select");
     }
