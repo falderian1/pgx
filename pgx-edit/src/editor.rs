@@ -328,6 +328,26 @@ mod tests {
     }
 
     #[test]
+    fn undo_snapshots_stay_fast_on_large_buffers() {
+        let text = "select id, name from users;\n".repeat(2000);
+        let mut editor = EditorState::new(&text);
+        let end = editor.buffer.len_chars();
+        let started = std::time::Instant::now();
+        for i in 0..200 {
+            editor.insert_text(end + i, "x");
+        }
+        for _ in 0..200 {
+            assert!(editor.undo());
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(editor.buffer.text(), text);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "edits and undo took {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn search_selects_next_match_and_wraps() {
         let mut editor = EditorState::new("foo bar foo");
         assert!(editor.search("foo", true));

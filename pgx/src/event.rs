@@ -104,82 +104,74 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
     // Captured text inputs and modal overlays own their keys before any
     // pane/page shortcut (Ctrl-w, Alt-1..5, grid/tree/editor keymaps).
     if state.mode == Mode::Command {
+        if let Some(actions) = prompt_key(state, "command", key) {
+            return actions;
+        }
         return match key.code {
-            KeyCode::Enter => vec![Action::CommandSubmit],
-            KeyCode::Esc => vec![Action::SetMode(Mode::Normal)],
-            KeyCode::Char('c') if ctrl => vec![Action::SetMode(Mode::Normal)],
-            KeyCode::Backspace => vec![Action::CommandBackspace],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::CommandInsert(ch)],
             _ => vec![Action::Tick],
         };
     }
 
-    if state.copy_running && ctrl && key.code == KeyCode::Char('c') {
+    if state.copy_running && keymap_id(state, "copy", key) == Some("cancel") {
         return vec![Action::CancelCopy];
     }
 
     if state.grid_searching {
+        if let Some(actions) = prompt_key(state, "grid-search", key) {
+            return actions;
+        }
         return match key.code {
-            KeyCode::Enter => vec![Action::GridSearchSubmit],
-            KeyCode::Esc => vec![Action::GridCancel],
-            KeyCode::Char('c') if ctrl => vec![Action::GridCancel],
-            KeyCode::Backspace => vec![Action::GridSearchBackspace],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::GridSearchChar(ch)],
             _ => vec![Action::Tick],
         };
     }
 
     if state.notifications_filtering {
+        if let Some(actions) = prompt_key(state, "notifications-filter", key) {
+            return actions;
+        }
         return match key.code {
-            KeyCode::Enter => vec![Action::NotificationsFilterSubmit],
-            KeyCode::Esc => vec![Action::NotificationsFilterCancel],
-            KeyCode::Char('c') if ctrl => vec![Action::NotificationsFilterCancel],
-            KeyCode::Backspace => vec![Action::NotificationsFilterBackspace],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::NotificationsFilterChar(ch)],
             _ => vec![Action::Tick],
         };
     }
 
     if state.tree_filtering {
+        if let Some(actions) = prompt_key(state, "tree-filter", key) {
+            return actions;
+        }
         return match key.code {
-            KeyCode::Enter => vec![Action::TreeFilterSubmit],
-            KeyCode::Esc => vec![Action::TreeFilterCancel],
-            KeyCode::Char('c') if ctrl => vec![Action::TreeFilterCancel],
-            KeyCode::Backspace => vec![Action::TreeFilterBackspace],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::TreeFilterChar(ch)],
             _ => vec![Action::Tick],
         };
     }
 
     if state.history_filtering {
+        if let Some(actions) = prompt_key(state, "history-filter", key) {
+            return actions;
+        }
         return match key.code {
-            KeyCode::Enter => vec![Action::HistoryFilterSubmit],
-            KeyCode::Esc => vec![Action::HistoryFilterCancel],
-            KeyCode::Char('c') if ctrl => vec![Action::HistoryFilterCancel],
-            KeyCode::Backspace => vec![Action::HistoryFilterBackspace],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::HistoryFilterChar(ch)],
             _ => vec![Action::Tick],
         };
     }
 
     if state.page == Page::Connections && state.conn_form.as_ref().is_some_and(|form| form.typing) {
+        if let Some(actions) = prompt_key(state, "conn-form", key) {
+            return actions;
+        }
         return match key.code {
-            KeyCode::Enter | KeyCode::Esc => vec![Action::ConnFormStopTyping],
-            KeyCode::Char('c') if ctrl => vec![Action::ConnFormStopTyping],
-            KeyCode::Backspace => vec![Action::ConnFormBackspace],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::ConnFormChar(ch)],
             _ => vec![Action::Tick],
         };
     }
 
     if state.editor_searching {
+        if let Some(actions) = prompt_key(state, "editor-search", key) {
+            return actions;
+        }
         return match key.code {
-            KeyCode::Enter => vec![Action::EditorKey(EditKey::Enter)],
-            KeyCode::Esc => vec![Action::EditorKey(EditKey::Esc)],
-            KeyCode::Char('c') if ctrl => vec![Action::EditorKey(EditKey::Esc)],
-            KeyCode::Char('r') if ctrl => vec![Action::EditorKey(EditKey::Ctrl('r'))],
-            KeyCode::Tab => vec![Action::EditorKey(EditKey::Tab)],
-            KeyCode::Backspace => vec![Action::EditorKey(EditKey::Backspace)],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::EditorKey(EditKey::Char(ch))],
             _ => vec![],
         };
@@ -321,11 +313,10 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         && !state.picker.open
     {
         if state.schema_map.filtering {
+            if let Some(actions) = prompt_key(state, "schema-map-filter", key) {
+                return actions;
+            }
             return match key.code {
-                KeyCode::Enter => vec![Action::SchemaMapFilterSubmit],
-                KeyCode::Esc => vec![Action::SchemaMapFilterCancel],
-                KeyCode::Char('c') if ctrl => vec![Action::SchemaMapFilterCancel],
-                KeyCode::Backspace => vec![Action::SchemaMapFilterBackspace],
                 KeyCode::Char(ch) if !ctrl && !alt => vec![Action::SchemaMapFilterChar(ch)],
                 _ => vec![],
             };
@@ -339,11 +330,10 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
 
     if state.help_open {
         if state.help_searching {
+            if let Some(actions) = prompt_key(state, "help-search", key) {
+                return actions;
+            }
             return match key.code {
-                KeyCode::Enter => vec![Action::HelpSearchSubmit],
-                KeyCode::Esc => vec![Action::HelpSearchCancel],
-                KeyCode::Char('c') if ctrl => vec![Action::HelpSearchCancel],
-                KeyCode::Backspace => vec![Action::HelpSearchBackspace],
                 KeyCode::Char(ch) if !ctrl && !alt => vec![Action::HelpSearchChar(ch)],
                 _ => vec![],
             };
@@ -358,13 +348,10 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
 
     if state.pager.open {
         if state.pager.searching {
+            if let Some(actions) = prompt_key(state, "pager-search", key) {
+                return actions;
+            }
             return match key.code {
-                KeyCode::Enter => vec![Action::PagerSearchSubmit],
-                KeyCode::Esc => vec![Action::PagerSearchCancel],
-                KeyCode::Char('c') if ctrl => vec![Action::PagerSearchCancel],
-                KeyCode::Char('r') if ctrl || alt => vec![Action::PagerSearchToggleRegex],
-                KeyCode::Char('a') if ctrl || alt => vec![Action::PagerSearchToggleCase],
-                KeyCode::Backspace => vec![Action::PagerSearchBackspace],
                 KeyCode::Char(ch) if !ctrl && !alt => vec![Action::PagerSearchChar(ch)],
                 _ => vec![],
             };
@@ -389,7 +376,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
         };
     }
 
-    if state.connecting && key.code == KeyCode::Esc {
+    if state.connecting && keymap_id(state, "connecting", key) == Some("cancel") {
         return vec![Action::CancelConnect];
     }
 
@@ -612,6 +599,47 @@ fn keymap_id(state: &AppState, scope: &str, key: KeyEvent) -> Option<&'static st
 fn keymap_seq(state: &AppState, scope: &str, keys: &[KeyEvent]) -> Option<&'static str> {
     let keys: Option<Vec<_>> = keys.iter().map(|key| app_key(*key)).collect();
     state.global_keymap.lookup(scope, &keys?)
+}
+
+fn prompt_key(state: &AppState, scope: &str, key: KeyEvent) -> Option<Vec<Action>> {
+    let id = keymap_id(state, scope, key)?;
+    let actions = match (scope, id) {
+        ("command", "submit") => vec![Action::CommandSubmit],
+        ("command", "cancel") => vec![Action::SetMode(Mode::Normal)],
+        ("command", "backspace") => vec![Action::CommandBackspace],
+        ("grid-search", "submit") => vec![Action::GridSearchSubmit],
+        ("grid-search", "cancel") => vec![Action::GridCancel],
+        ("grid-search", "backspace") => vec![Action::GridSearchBackspace],
+        ("notifications-filter", "submit") => vec![Action::NotificationsFilterSubmit],
+        ("notifications-filter", "cancel") => vec![Action::NotificationsFilterCancel],
+        ("notifications-filter", "backspace") => vec![Action::NotificationsFilterBackspace],
+        ("tree-filter", "submit") => vec![Action::TreeFilterSubmit],
+        ("tree-filter", "cancel") => vec![Action::TreeFilterCancel],
+        ("tree-filter", "backspace") => vec![Action::TreeFilterBackspace],
+        ("history-filter", "submit") => vec![Action::HistoryFilterSubmit],
+        ("history-filter", "cancel") => vec![Action::HistoryFilterCancel],
+        ("history-filter", "backspace") => vec![Action::HistoryFilterBackspace],
+        ("schema-map-filter", "submit") => vec![Action::SchemaMapFilterSubmit],
+        ("schema-map-filter", "cancel") => vec![Action::SchemaMapFilterCancel],
+        ("schema-map-filter", "backspace") => vec![Action::SchemaMapFilterBackspace],
+        ("conn-form", "stop") => vec![Action::ConnFormStopTyping],
+        ("conn-form", "backspace") => vec![Action::ConnFormBackspace],
+        ("editor-search", "enter") => vec![Action::EditorKey(EditKey::Enter)],
+        ("editor-search", "cancel") => vec![Action::EditorKey(EditKey::Esc)],
+        ("editor-search", "redo-search") => vec![Action::EditorKey(EditKey::Ctrl('r'))],
+        ("editor-search", "tab") => vec![Action::EditorKey(EditKey::Tab)],
+        ("editor-search", "backspace") => vec![Action::EditorKey(EditKey::Backspace)],
+        ("help-search", "submit") => vec![Action::HelpSearchSubmit],
+        ("help-search", "cancel") => vec![Action::HelpSearchCancel],
+        ("help-search", "backspace") => vec![Action::HelpSearchBackspace],
+        ("pager-search", "submit") => vec![Action::PagerSearchSubmit],
+        ("pager-search", "cancel") => vec![Action::PagerSearchCancel],
+        ("pager-search", "toggle-regex") => vec![Action::PagerSearchToggleRegex],
+        ("pager-search", "toggle-case") => vec![Action::PagerSearchToggleCase],
+        ("pager-search", "backspace") => vec![Action::PagerSearchBackspace],
+        _ => return None,
+    };
+    Some(actions)
 }
 
 fn dispatch_scope(state: &AppState, scope: &str, id: &str, key: KeyEvent) -> Option<Vec<Action>> {
@@ -2559,5 +2587,30 @@ mod tests {
             (100, 40),
         );
         assert!(matches!(actions[0], Action::CancelQuery));
+    }
+
+    #[test]
+    fn prompt_keys_follow_global_keymap_overrides() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::SetMode(Mode::Command));
+        state
+            .keymap_overrides
+            .insert("command.submit".into(), vec!["ctrl:s".into()]);
+        state.rebuild_keymap();
+        let actions = from_event(
+            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::CommandSubmit));
+        let actions = from_event(
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(!matches!(actions[0], Action::CommandSubmit));
     }
 }

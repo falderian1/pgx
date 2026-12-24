@@ -503,6 +503,7 @@ mod tests {
         layout::Rect,
         style::Modifier,
     };
+    use std::time::{Duration, Instant};
 
     fn render_terminal(state: &EditorState, width: u16, height: u16) -> Terminal<TestBackend> {
         let backend = TestBackend::new(width, height);
@@ -518,6 +519,24 @@ mod tests {
             .backend()
             .buffer()
             .clone()
+    }
+
+    #[test]
+    fn repeated_large_buffer_renders_reuse_cached_highlighting() {
+        let text = "select id, name from users where active = true;\n".repeat(2000);
+        let state = EditorState::new(&text);
+        let started = Instant::now();
+        for _ in 0..20 {
+            let rendered = render_to_string(120, 40, |frame| {
+                render(frame, frame.area(), &state, &Theme::default(), None, true);
+            });
+            assert!(rendered.contains("select"));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "20 renders took {elapsed:?}"
+        );
     }
 
     #[test]

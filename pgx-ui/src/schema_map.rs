@@ -1938,6 +1938,18 @@ mod tests {
     }
 
     #[test]
+    fn cached_layout_reuses_until_state_changes() {
+        let graph = graph();
+        let mut state = SchemaMapState::default();
+        let first = state.cached_layout(&graph);
+        let second = state.cached_layout(&graph);
+        assert!(std::rc::Rc::ptr_eq(&first, &second));
+        state.zoom = state.zoom.saturating_add(1);
+        let third = state.cached_layout(&graph);
+        assert!(!std::rc::Rc::ptr_eq(&first, &third));
+    }
+
+    #[test]
     fn state_navigation_filtering_and_zoom() {
         let graph = graph();
         let mut state = SchemaMapState::default();
