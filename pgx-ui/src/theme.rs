@@ -386,6 +386,320 @@ fn parse_hex(value: &str) -> Option<Color> {
     Some(Color::Rgb(r, g, b))
 }
 
+/// Parse a terminal color scheme into a `Theme`.
+///
+/// Supports Xresources (`*.color0: #112233`), kitty.conf (`color0 #112233`)
+/// and Alacritty TOML (`[colors.primary]`, `[colors.normal]`,
+/// `[colors.bright]`). Background and foreground are required; missing ANSI
+/// slots keep the built-in defaults.
+///
+/// Mapping: color0 -> sidebar, color1 -> error, color2 -> success/string,
+/// color3 -> number/highlight, color4 -> accent/keyword/status,
+/// color5 -> null_value, color6 -> function, color8 -> comment/muted/border.
+pub fn from_terminal_scheme(text: &str) -> Result<Theme, String> {
+    if text.trim().is_empty() {
+        return Err("empty terminal color scheme".into());
+    }
+    let scheme = if looks_like_alacritty(text) {
+        parse_alacritty(text)?
+    } else if looks_like_xresources(text) {
+        parse_xresources(text)?
+    } else {
+        parse_kitty(text)?
+    };
+    build_theme(scheme)
+}
+
+#[derive(Default)]
+struct SchemeColors {
+    background: Option<String>,
+    foreground: Option<String>,
+    palette: [Option<String>; 16],
+}
+
+impl SchemeColors {
+    fn is_empty(&self) -> bool {
+        self.background.is_none()
+            && self.foreground.is_none()
+            && self.palette.iter().all(Option::is_none)
+    }
+
+    fn set(&mut self, key: &str, raw: &str) -> Result<(), String> {
+        let color = parse_color_value(key, raw)?;
+        match key {
+            "background" => self.background = Some(color),
+            "foreground" => self.foreground = Some(color),
+            other => {
+                let index =
+                    ansi_index(other).ok_or_else(|| format!("unknown color key: {other}"))?;
+                self.palette[index] = Some(color);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_palette(&mut self, label: &str, index: usize, raw: &str) -> Result<(), String> {
+        self.palette[index] = Some(parse_color_value(label, raw)?);
+        Ok(())
+    }
+}
+
+fn parse_color_value(label: &str, raw: &str) -> Result<String, String> {
+    normalize_color(raw).ok_or_else(|| format!("invalid color for {label}: {}", raw.trim()))
+}
+
+fn normalize_color(raw: &str) -> Option<String> {
+    let value = raw.trim().trim_matches(|ch| ch == '"' || ch == '\'').trim();
+    if let Some(rest) = value.strip_prefix("rgb:") {
+        let mut parts = rest.split('/');
+        let r = parse_rgb_component(parts.next()?)?;
+        let g = parse_rgb_component(parts.next()?)?;
+        let b = parse_rgb_component(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(format!("#{r:02x}{g:02x}{b:02x}"));
+    }
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    if !digits.is_ascii() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    match digits.len() {
+        6 => Some(format!("#{}", digits.to_ascii_lowercase())),
+        3 => {
+            let mut expanded = String::with_capacity(7);
+            expanded.push('#');
+            for ch in digits.chars() {
+                expanded.push(ch.to_ascii_lowercase());
+                expanded.push(ch.to_ascii_lowercase());
+            }
+            Some(expanded)
+        }
+        _ => None,
+    }
+}
+
+fn parse_rgb_component(component: &str) -> Option<u8> {
+    if component.is_empty()
+        || component.len() > 4
+        || !component.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let value = u32::from_str_radix(component, 16).ok()?;
+    let max = (1u32 << (4 * component.len())) - 1;
+    Some(((value * 255 + max / 2) / max) as u8)
+}
+
+fn ansi_index(key: &str) -> Option<usize> {
+    let digits = key.strip_prefix("color")?;
+    if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let index: usize = digits.parse().ok()?;
+    (index < 16).then_some(index)
+}
+
+fn canonical_key(raw: &str) -> Option<String> {
+    let key = raw.trim().to_ascii_lowercase();
+    if matches!(key.as_str(), "background" | "foreground") || ansi_index(&key).is_some() {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+fn looks_like_alacritty(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line.starts_with('[') && line.ends_with(']') && line.contains("colors")
+    })
+}
+
+fn looks_like_xresources(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('!') || line.starts_with('#') {
+            return false;
+        }
+        let Some((key, _)) = line.split_once(':') else {
+            return false;
+        };
+        let leaf = key.rsplit(['.', '*']).next().unwrap_or(key);
+        canonical_key(leaf).is_some()
+    })
+}
+
+fn parse_xresources(text: &str) -> Result<SchemeColors, String> {
+    let mut scheme = SchemeColors::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('!') || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        let leaf = raw_key.rsplit(['.', '*']).next().unwrap_or(raw_key);
+        let Some(key) = canonical_key(leaf) else {
+            continue;
+        };
+        scheme.set(&key, raw_value)?;
+    }
+    Ok(scheme)
+}
+
+fn parse_kitty(text: &str) -> Result<SchemeColors, String> {
+    let mut scheme = SchemeColors::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (raw_key, raw_value) = if let Some((key, value)) = line.split_once('=') {
+            (key, value)
+        } else {
+            let mut parts = line.splitn(2, char::is_whitespace);
+            let Some(key) = parts.next() else {
+                continue;
+            };
+            let Some(value) = parts.next() else {
+                continue;
+            };
+            (key, value)
+        };
+        let Some(key) = canonical_key(raw_key) else {
+            continue;
+        };
+        scheme.set(&key, raw_value)?;
+    }
+    Ok(scheme)
+}
+
+fn parse_alacritty(text: &str) -> Result<SchemeColors, String> {
+    let mut scheme = SchemeColors::default();
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = strip_toml_comment(line);
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let value = raw_value.trim();
+        match section.as_str() {
+            "colors.primary" if matches!(key.as_str(), "background" | "foreground") => {
+                scheme.set(&key, value)?;
+            }
+            "colors.normal" => {
+                if let Some(index) = ansi_name_index(&key) {
+                    scheme.set_palette(&key, index, value)?;
+                }
+            }
+            "colors.bright" => {
+                if let Some(index) = ansi_name_index(&key) {
+                    scheme.set_palette(&key, index + 8, value)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(scheme)
+}
+
+fn ansi_name_index(name: &str) -> Option<usize> {
+    Some(match name {
+        "black" => 0,
+        "red" => 1,
+        "green" => 2,
+        "yellow" => 3,
+        "blue" => 4,
+        "magenta" => 5,
+        "cyan" => 6,
+        "white" => 7,
+        _ => return None,
+    })
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if let Some(active) = quote {
+            if active == '"' && ch == '\\' && !escaped {
+                escaped = true;
+                continue;
+            }
+            if ch == active && !escaped {
+                quote = None;
+            }
+            escaped = false;
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            escaped = false;
+        } else if ch == '#' {
+            return &line[..index];
+        }
+    }
+    line
+}
+
+fn build_theme(scheme: SchemeColors) -> Result<Theme, String> {
+    if scheme.is_empty() {
+        return Err("unrecognized terminal color scheme".into());
+    }
+    let background = scheme
+        .background
+        .ok_or_else(|| "incomplete terminal color scheme: missing background".to_string())?;
+    let foreground = scheme
+        .foreground
+        .ok_or_else(|| "incomplete terminal color scheme: missing foreground".to_string())?;
+    let mut theme = Theme {
+        background,
+        foreground,
+        ..Default::default()
+    };
+    let palette = &scheme.palette;
+    if let Some(color) = &palette[0] {
+        theme.sidebar.clone_from(color);
+    }
+    if let Some(color) = &palette[1] {
+        theme.error.clone_from(color);
+    }
+    if let Some(color) = &palette[2] {
+        theme.success.clone_from(color);
+        theme.string.clone_from(color);
+    }
+    if let Some(color) = &palette[3] {
+        theme.number.clone_from(color);
+        theme.highlight.clone_from(color);
+    }
+    if let Some(color) = &palette[4] {
+        theme.accent.clone_from(color);
+        theme.keyword.clone_from(color);
+        theme.status.clone_from(color);
+    }
+    if let Some(color) = &palette[5] {
+        theme.null_value.clone_from(color);
+    }
+    if let Some(color) = &palette[6] {
+        theme.function.clone_from(color);
+    }
+    if let Some(color) = palette[8].as_ref().or(palette[7].as_ref()) {
+        theme.comment.clone_from(color);
+        theme.muted.clone_from(color);
+        theme.border.clone_from(color);
+    }
+    Ok(theme)
+}
+
 /// WCAG relative luminance for an sRGB triple.
 fn luminance(r: u8, g: u8, b: u8) -> f64 {
     let channel = |value: u8| {
@@ -432,7 +746,7 @@ fn readable_on(spec: &str, fallback: Color) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use super::{Theme, parse_hex};
+    use super::{Theme, from_terminal_scheme, parse_hex};
     use ratatui::style::Color;
 
     #[test]
@@ -570,6 +884,138 @@ mod tests {
         assert_eq!(
             Theme::builtin("nord").accent_text(),
             Theme::builtin("nord").accent()
+        );
+    }
+
+    #[test]
+    fn parses_xresources_scheme() {
+        let text = "\
+! comment
+*.foreground: #D4D4D4
+*.background: #1E1E1E
+*color0: #000000
+*.color1: #cc6666
+*.color2: #b5bd68
+*.color3: #f0c674
+*.color4: #81a2be
+*.color5: #aa5599
+*.color6: #8abeb7
+*.color8: #666666
+*.font: monospace
+";
+        let theme = from_terminal_scheme(text).expect("xresources scheme");
+        assert_eq!(theme.background(), Color::Rgb(0x1e, 0x1e, 0x1e));
+        assert_eq!(theme.foreground(), Color::Rgb(0xd4, 0xd4, 0xd4));
+        assert_eq!(theme.sidebar(), Color::Rgb(0x00, 0x00, 0x00));
+        assert_eq!(theme.error(), Color::Rgb(0xcc, 0x66, 0x66));
+        assert_eq!(theme.success(), Color::Rgb(0xb5, 0xbd, 0x68));
+        assert_eq!(theme.string(), Color::Rgb(0xb5, 0xbd, 0x68));
+        assert_eq!(theme.number(), Color::Rgb(0xf0, 0xc6, 0x74));
+        assert_eq!(theme.highlight(), Color::Rgb(0xf0, 0xc6, 0x74));
+        assert_eq!(theme.accent(), Color::Rgb(0x81, 0xa2, 0xbe));
+        assert_eq!(theme.keyword(), Color::Rgb(0x81, 0xa2, 0xbe));
+        assert_eq!(theme.status(), Color::Rgb(0x81, 0xa2, 0xbe));
+        assert_eq!(theme.null_value(), Color::Rgb(0xaa, 0x55, 0x99));
+        assert_eq!(theme.function(), Color::Rgb(0x8a, 0xbe, 0xb7));
+        assert_eq!(theme.comment(), Color::Rgb(0x66, 0x66, 0x66));
+        assert_eq!(theme.muted(), Color::Rgb(0x66, 0x66, 0x66));
+        assert_eq!(theme.background, "#1e1e1e");
+    }
+
+    #[test]
+    fn parses_kitty_scheme() {
+        let text = "\
+# kitty config
+background #282828
+foreground #ebdbb2
+color0 #282828
+color1 #cc241d
+color2 #98971a
+color4 #458588
+color8 #928374
+font_size 12
+";
+        let theme = from_terminal_scheme(text).expect("kitty scheme");
+        assert_eq!(theme.background, "#282828");
+        assert_eq!(theme.foreground, "#ebdbb2");
+        assert_eq!(theme.background(), Color::Rgb(0x28, 0x28, 0x28));
+        assert_eq!(theme.foreground(), Color::Rgb(0xeb, 0xdb, 0xb2));
+        assert_eq!(theme.sidebar(), Color::Rgb(0x28, 0x28, 0x28));
+        assert_eq!(theme.error(), Color::Rgb(0xcc, 0x24, 0x1d));
+        assert_eq!(theme.success(), Color::Rgb(0x98, 0x97, 0x1a));
+        assert_eq!(theme.accent(), Color::Rgb(0x45, 0x85, 0x88));
+        assert_eq!(theme.comment(), Color::Rgb(0x92, 0x83, 0x74));
+    }
+
+    #[test]
+    fn parses_alacritty_scheme() {
+        let text = r##"
+# alacritty theme
+[colors.primary]
+background = "#1d1f21" # inline comment
+foreground = '#c5c8c6'
+
+[colors.normal]
+black = "#1d1f21"
+red = "#cc6666"
+green = "#b5bd68"
+yellow = "#f0c674"
+blue = "#81a2be"
+magenta = "#aa5599"
+cyan = "#8abeb7"
+white = "#c5c8c6"
+
+[colors.bright]
+black = "#666666"
+"##;
+        let theme = from_terminal_scheme(text).expect("alacritty scheme");
+        assert_eq!(theme.background(), Color::Rgb(0x1d, 0x1f, 0x21));
+        assert_eq!(theme.foreground(), Color::Rgb(0xc5, 0xc8, 0xc6));
+        assert_eq!(theme.error(), Color::Rgb(0xcc, 0x66, 0x66));
+        assert_eq!(theme.success(), Color::Rgb(0xb5, 0xbd, 0x68));
+        assert_eq!(theme.number(), Color::Rgb(0xf0, 0xc6, 0x74));
+        assert_eq!(theme.accent(), Color::Rgb(0x81, 0xa2, 0xbe));
+        assert_eq!(theme.null_value(), Color::Rgb(0xaa, 0x55, 0x99));
+        assert_eq!(theme.function(), Color::Rgb(0x8a, 0xbe, 0xb7));
+        // Bright black supplies comment/muted when color8 is absent.
+        assert_eq!(theme.comment(), Color::Rgb(0x66, 0x66, 0x66));
+    }
+
+    #[test]
+    fn rejects_invalid_schemes() {
+        assert!(from_terminal_scheme("").unwrap_err().contains("empty"));
+        assert!(
+            from_terminal_scheme("   \n\t")
+                .unwrap_err()
+                .contains("empty")
+        );
+        assert!(
+            from_terminal_scheme("hello world\nnot a scheme")
+                .unwrap_err()
+                .contains("unrecognized")
+        );
+        assert!(
+            from_terminal_scheme("# only comments\nfont_size 14")
+                .unwrap_err()
+                .contains("unrecognized")
+        );
+        let missing_fg = "*.background: #101010\n*.color1: #ff0000\n";
+        assert!(
+            from_terminal_scheme(missing_fg)
+                .unwrap_err()
+                .contains("missing foreground")
+        );
+        let missing_bg = "foreground #ffffff\n";
+        assert!(
+            from_terminal_scheme(missing_bg)
+                .unwrap_err()
+                .contains("missing background")
+        );
+        let bad_color = "*.background: #101010\n*.foreground: nothex\n";
+        assert!(
+            from_terminal_scheme(bad_color)
+                .unwrap_err()
+                .contains("invalid color")
         );
     }
 }

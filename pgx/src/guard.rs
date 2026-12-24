@@ -30,78 +30,74 @@ pub fn classify(sql: &str) -> Option<Danger> {
 
 fn classify_statement(sql: &str) -> Option<Danger> {
     let words = keywords_with_depth(sql);
-    let has_update = words
+    let top: Vec<&str> = words
         .iter()
-        .any(|(word, _)| word == "update" || word == "merge");
-    let has_delete = words.iter().any(|(word, _)| word == "delete");
-    let has_where = words
-        .iter()
-        .any(|(word, depth)| word == "where" && *depth == 0);
-    if (has_update || has_delete) && !has_where {
+        .filter(|(_, depth)| *depth == 0)
+        .map(|(word, _)| word.as_str())
+        .collect();
+    let verb = main_verb(&top);
+    let has_where = top.contains(&"where");
+    if matches!(verb, "update" | "merge" | "delete") && !has_where {
         return Some(Danger::UnqualifiedDml);
     }
-    if words.iter().any(|(word, _)| word == "drop") {
+    if verb == "drop" {
         return Some(Danger::Drop);
     }
-    if words.iter().any(|(word, _)| word == "truncate") {
+    if verb == "truncate" {
         return Some(Danger::Truncate);
     }
     None
+}
+
+fn main_verb<'a>(top: &'a [&'a str]) -> &'a str {
+    if top.first().copied() == Some("with") {
+        top.iter()
+            .copied()
+            .find(|word| matches!(*word, "select" | "insert" | "update" | "delete" | "merge"))
+            .or_else(|| top.first().copied())
+            .unwrap_or("")
+    } else {
+        top.first().copied().unwrap_or("")
+    }
 }
 
 /// True when the statement must be rejected entirely in read-only mode:
 /// any write verb or DDL, plus session GUCs that would disable read-only.
 pub fn is_write(sql: &str) -> bool {
     const WRITE_VERBS: &[&str] = &[
-        "insert",
-        "update",
-        "delete",
-        "merge",
-        "drop",
-        "create",
-        "alter",
-        "truncate",
-        "grant",
-        "revoke",
-        "comment",
-        "refresh",
-        "reindex",
-        "vacuum",
-        "analyze",
-        "cluster",
-        "listen",
-        "unlisten",
-        "notify",
-        "call",
-        "do",
-        "into",
-        "lock",
-        "set_config",
-        "reset",
-        "discard",
+        "insert", "update", "delete", "merge", "drop", "create", "alter", "truncate", "grant",
+        "revoke", "comment", "refresh", "reindex", "vacuum", "analyze", "cluster", "listen",
+        "unlisten", "notify", "call", "do", "lock", "reset", "discard", "copy",
     ];
     pgx_db::splitter::split(sql).into_iter().any(|statement| {
         let words = keywords_with_depth(&statement.sql);
-        if words
+        let top: Vec<&str> = words
             .iter()
-            .any(|(word, _)| WRITE_VERBS.contains(&word.as_str()))
-        {
+            .filter(|(_, depth)| *depth == 0)
+            .map(|(word, _)| word.as_str())
+            .collect();
+        let verb = main_verb(&top);
+        if WRITE_VERBS.contains(&verb) {
+            if verb == "copy" {
+                return top.contains(&"from");
+            }
+            return true;
+        }
+        if verb == "select" && top.contains(&"into") {
+            return true;
+        }
+        if top.contains(&"set_config") {
             return true;
         }
         let lower = statement.sql.to_ascii_lowercase();
         if lower.contains("default_transaction_read_only")
-            && words
-                .iter()
-                .any(|(word, _)| matches!(word.as_str(), "set" | "reset"))
+            && matches!(verb, "set" | "reset" | "alter" | "discard")
         {
             return true;
         }
-        if lower.contains("session characteristics") && lower.contains("read write") {
-            return true;
-        }
-        // COPY ... FROM is a write; COPY ... TO is a read-only export.
-        if words.iter().any(|(word, _)| word == "copy")
-            && words.iter().any(|(word, _)| word == "from")
+        if lower.contains("session characteristics")
+            && lower.contains("read write")
+            && matches!(verb, "set" | "alter")
         {
             return true;
         }

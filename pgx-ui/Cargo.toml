@@ -9,6 +9,7 @@ nucleo-matcher.workspace = true
 pgx-db = { path = "../pgx-db" }
 pgx-edit = { path = "../pgx-edit" }
 ratatui.workspace = true
+regex.workspace = true
 serde.workspace = true
 unicode-width.workspace = true
 

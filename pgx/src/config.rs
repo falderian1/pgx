@@ -5,13 +5,40 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// One persisted editor tab in a connection session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SessionTab {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub cursor: usize,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// Per-connection UI state restored on connect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SessionSnapshot {
+    pub tabs: Vec<SessionTab>,
+    pub active_tab: usize,
+    pub tree_width: Option<f32>,
+    #[serde(default, alias = "editor_width")]
+    pub editor_height: Option<f32>,
+    pub last_query: Option<String>,
+    pub history_selected: usize,
+    pub history_top: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub theme: String,
     pub tree_width: f32,
-    #[serde(alias = "editor_height")]
-    pub editor_width: f32,
+    #[serde(alias = "editor_width")]
+    pub editor_height: f32,
     pub confirm_dangerous: bool,
     pub read_only: bool,
     pub zebra: bool,
@@ -23,6 +50,17 @@ pub struct Config {
     pub column_widths: BTreeMap<String, Vec<usize>>,
     /// Custom theme imported from TOML or edited via palette editor.
     pub custom_theme: Option<pgx_ui::theme::Theme>,
+    /// Per-connection restored UI session keyed by connection identity.
+    pub sessions: BTreeMap<String, SessionSnapshot>,
+    /// Most recently used export directories (newest last).
+    pub recent_export_dirs: Vec<String>,
+    /// Recently opened SQL files (newest first).
+    #[serde(default)]
+    pub recent_files: Vec<String>,
+    /// Editor keymap overrides: stable command id -> serialized key tokens.
+    pub keymap_overrides: BTreeMap<String, Vec<String>>,
+    /// Optional feature-flagged syntax hints in the editor.
+    pub syntax_hints: bool,
 }
 
 impl Default for Config {
@@ -30,7 +68,7 @@ impl Default for Config {
         Self {
             theme: "vscode".into(),
             tree_width: 0.20,
-            editor_width: 0.50,
+            editor_height: 0.50,
             confirm_dangerous: true,
             read_only: false,
             zebra: false,
@@ -39,6 +77,11 @@ impl Default for Config {
             last_connection: None,
             column_widths: BTreeMap::new(),
             custom_theme: None,
+            sessions: BTreeMap::new(),
+            recent_export_dirs: Vec::new(),
+            recent_files: Vec::new(),
+            keymap_overrides: BTreeMap::new(),
+            syntax_hints: false,
         }
     }
 }
@@ -90,13 +133,15 @@ mod tests {
                 .expect("valid config");
         assert_eq!(config.theme, "petrol");
         assert_eq!(config.tree_width, 0.3);
-        assert_eq!(config.editor_width, 0.5);
+        assert_eq!(config.editor_height, 0.5);
     }
 
     #[test]
-    fn old_editor_height_key_is_still_read_as_editor_width() {
-        let config: Config = toml::from_str("editor_height = 0.6\n").expect("legacy config");
-        assert_eq!(config.editor_width, 0.6);
+    fn old_editor_width_key_is_still_read_as_editor_height() {
+        let config: Config = toml::from_str("editor_width = 0.6\n").expect("legacy config");
+        assert_eq!(config.editor_height, 0.6);
+        let config: Config = toml::from_str("editor_height = 0.7\n").expect("new config");
+        assert_eq!(config.editor_height, 0.7);
     }
 
     #[test]
@@ -123,7 +168,7 @@ mod tests {
         let config = Config {
             theme: "nord".into(),
             tree_width: 0.31,
-            editor_width: 0.62,
+            editor_height: 0.62,
             confirm_dangerous: false,
             read_only: true,
             zebra: true,
@@ -132,6 +177,30 @@ mod tests {
             last_connection: Some("dev".into()),
             column_widths: std::collections::BTreeMap::from([("abc".into(), vec![12, 20])]),
             custom_theme: Some(pgx_ui::theme::Theme::builtin("nord")),
+            sessions: std::collections::BTreeMap::from([(
+                "u@h:5432/db?sslmode=prefer".into(),
+                super::SessionSnapshot {
+                    tabs: vec![super::SessionTab {
+                        name: "q.sql".into(),
+                        text: "select 1".into(),
+                        cursor: 3,
+                        path: Some("/tmp/q.sql".into()),
+                    }],
+                    active_tab: 0,
+                    tree_width: Some(0.25),
+                    editor_height: Some(0.55),
+                    last_query: Some("select 1".into()),
+                    history_selected: 2,
+                    history_top: 1,
+                },
+            )]),
+            recent_export_dirs: vec!["/tmp".into()],
+            recent_files: vec!["/tmp/query.sql".into()],
+            keymap_overrides: std::collections::BTreeMap::from([(
+                "undo".into(),
+                vec!["ctrl:z".into()],
+            )]),
+            syntax_hints: true,
         };
         config.save_to_path(&path).expect("save config");
         let loaded = Config::load_from_path(&path);
@@ -143,7 +212,7 @@ mod tests {
     fn missing_fields_use_defaults() {
         let config: Config = toml::from_str("theme = 'petrol'").expect("partial config");
         assert_eq!(config.tree_width, Config::default().tree_width);
-        assert_eq!(config.editor_width, 0.5);
+        assert_eq!(config.editor_height, 0.5);
     }
 
     #[test]

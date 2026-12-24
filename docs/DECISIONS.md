@@ -114,7 +114,7 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-05 — streaming — `COPY (query) TO STDOUT` via `tokio_postgres::copy_out` streamed through a `BufWriter` to disk; measured 8 KB RSS growth over a 5M-row export. Client-side `\copy` feeds `copy_in` in 64 KB chunks.
 - 2026-12-05 — deps — `bytes` and `futures-util` added to `pgx-db`: both are tokio-postgres' own copy-API surface (`CopyOutStream`/`CopyInSink` are `!Unpin`, need `StreamExt`/`SinkExt`); no new functionality beyond the locked COPY decision.
 - 2026-12-05 — pager — full text held in memory, line count cached on open; scrolling walks only the visible window. 10 MB opens and scrolls within budget. Search highlights matches, `n`/`N` jump.
-- 2026-12-05 — clipboard — arboard for local sessions; when it fails (typical over SSH) an OSC 52 base64 escape goes to stdout instead. Unsupported terminals ignore it.
+- 2026-12-05 — clipboard — on Wayland `wl-copy` is tried first; otherwise arboard for local sessions; when both fail (typical over SSH) an OSC 52 base64 escape goes to stdout instead. Unsupported terminals ignore it.
 - 2026-12-05 — tier 2 — `\i`, `\o`, `\copy` implemented in CLI and TUI (`\o` persists per session); `\watch N` immediately re-runs the tracked previous query and repeats every N seconds (cancelable); `\e` hands the buffer to `$VISUAL`/`$EDITOR`; `\pset format|null|border` drives output format, grid null marker and grid border; `\g`/`\gx` re-run tracked SQL.
 - 2026-12-05 — export keys — grid `E` and `<space>e` export the current result set as CSV next to the working directory; `<space>p` / grid `P` open the pager.
 
@@ -136,6 +136,22 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - 2026-12-16 — settings — Settings page edits live session state only (theme, widths, read-only, confirm-dangerous); not persisted to `config.toml`, matching the existing `:theme`/`:set` behavior — no config rewriting in v1.
 - 2026-12-16 — connections store — saved connections live in `$XDG_CONFIG_HOME/pgx/connections.toml` (fallback `~/.config/pgx/`), written 0600 and re-tightened on every save; passwords stored in that file because the user chose it over `.pgpass`-only, with an empty password still falling back to `~/.pgpass`; CRUD via the Connections page (`n`/`e`/`d`, delete needs two presses) and `:conn add|remove|connect`; no new crate (hand-rolled TOML via `serde` + `toml`, already in the tree).
 - 2026-12-16 — connections url-first — the form's first row is a `url`; typing or pasting `postgres://…` (or a bare `user:pass@host:port/db`) and pressing Enter parses it into host/port/user/db/sslmode/password and derives the name from the database when empty; every field stays manually editable afterwards, with a dim password-free URL preview when the row is empty; `:conn add <url>` saves by URL alone (name from dbname), `:conn add <name> <url>` still names it.
+
+## Recent UI/workflow pass
+
+- 2026-12-05 — layout — query page is stacked 1x2 beside the sidebar: editor above results; `editor_height` is the canonical config key (`editor_width` kept as legacy alias); drag divider uses persistent drag state and pixel-length splits — fixes chunky resize and matches the 1x2 request.
+- 2026-12-05 — results — multi-statement runs render as one scrollable stacked document with section headers; `z` folds/unfolds the active block; `[`/`]` jump blocks; no `results 1/N` title counter — matches the single-file results workflow.
+- 2026-12-05 — editor keys — Ctrl-Backspace/Ctrl-h deletes a word back, Ctrl-Delete a word forward, Ctrl-k deletes the current line, Ctrl-l clears the editor — faster typing without leaving Insert mode.
+- 2026-12-05 — files — `:open` with no path and `:recent` open a picker of recently opened/written SQL files, persisted in `config.toml`; `:open <path>`, `:write`, `:runfile`, `:rename` remain — file-backed tabs stay simple.
+- 2026-12-05 — psql — `\watch` without an argument defaults to 2 seconds — matches psql; history JSONL compacts at `MAX_FILE_LINES`; release profile uses thin LTO, single codegen unit, strip.
+- 2026-12-05 — packaging — `.gitignore` excludes `pkg/` and `*.pkg.tar.zst`; PKGBUILD pkgrel 18; user builds with `makepkg -sif`.
+
+## pgx-gui MVP
+
+- Dec 23 2026 — GUI — new `pgx-gui` crate using `egui`/`eframe` 0.36 with the `glow` renderer; reuses `pgx-db` (connection, SQL/meta execution, catalog, history/snippets/connections stores) and keeps the TUI `pgx` binary alongside; layout is schema tree sidebar + SQL editor + resizable results/detail panel — chosen over iced/GTK4/web for fastest native MVP and single binary.
+- Dec 23 2026 — GUI MVP scope — connection bar with URL and saved connections, lazy schema tree with filter, virtualized result grid with result tabs/copy cell/double-click copy, detail tab, Ctrl+Enter run selection/statement, Cancel; no history page/pager/export dialogs yet — deferred to follow-up after validating daily use.
+- Dec 23 2026 — GUI Fieldnote skin — implemented option 1 (`prototype/gui-option-1-fieldnote.html`): light paper/slate palette, Roboto + Caskaydia/Hack optional system fonts, custom top bar, sidebar tree with glyph rows, line-numbered syntax-highlighted editor, styled virtualized results grid with footer actions, right-hand parsed structure inspector (columns/indexes/constraints/total size) replacing the bottom detail tab; PKGBUILD pkgrel 17.
+- <PII type="DATE" id="118"/> — GUI parity — added file-backed SQL tabs/open/save/recent files, autocomplete and format, multi-page navigation (Query/History/Snippets/Pinned/Connections/Schema/Settings/Macros), history/snippets/macros persistence, result sort/filter/expanded/inspect/edit/delete staging + commit/rollback, export/copy dialog for all formats, pager, pinned compare/lineage, schema graph SVG/text export, connection CRUD/test, LISTEN notifications, help and command palette, guard/read-only modal, `\o`/`\watch`/`\c`/`\i`/`\g`/`\pset`/`\copy`/`\e` hooks; PKGBUILD pkgrel 18.
 
 ## Open
 

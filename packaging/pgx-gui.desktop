@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=pgx
+Comment=PostgreSQL GUI client
+Exec=pgx-gui %u
+Terminal=false
+Categories=Development;Database;
+MimeType=x-scheme-handler/postgres;

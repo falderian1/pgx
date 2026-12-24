@@ -31,6 +31,10 @@ pub enum Command {
     InsertText(String),
     DeleteBackward,
     DeleteForward,
+    DeleteWordBackward,
+    DeleteWordForward,
+    DeleteLine,
+    ClearEditor,
     SearchStart,
     SearchNext,
     SearchPrev,
@@ -146,8 +150,63 @@ pub fn apply(state: &mut EditorState, command: Command) {
                 }
             }
         }
+        Command::DeleteWordBackward => delete_word(state, false),
+        Command::DeleteWordForward => delete_word(state, true),
+        Command::DeleteLine => delete_line(state),
+        Command::ClearEditor => {
+            if !state.buffer.is_empty() {
+                state.pending_operator = None;
+                state.set_text("");
+            }
+        }
         // Search is driven by the app state machine with a prompt.
         Command::SearchStart | Command::SearchNext | Command::SearchPrev => {}
+    }
+}
+
+fn delete_word(state: &mut EditorState, forward: bool) {
+    let head = state.selection.head();
+    let (start, end) = if forward {
+        (head, state.buffer.word_forward(head))
+    } else {
+        (state.buffer.word_backward(head), head)
+    };
+    if start < end {
+        let mode = state.mode;
+        state.set_selection(Selection {
+            anchor: start,
+            head: end,
+        });
+        operator::apply(state, Operator::Delete);
+        state.set_mode(mode);
+    }
+}
+
+fn delete_line(state: &mut EditorState) {
+    if state.buffer.is_empty() {
+        return;
+    }
+    let line = state.buffer.line_of(state.selection.head());
+    let mut start = state.buffer.line_start(line);
+    let end = if line + 1 < state.buffer.line_count() {
+        state.buffer.line_start(line + 1)
+    } else {
+        state.buffer.len_chars()
+    };
+    if line + 1 == state.buffer.line_count() && start > 0 {
+        start -= 1;
+        if start > 0 && state.buffer.char_at(start - 1) == Some('\r') {
+            start -= 1;
+        }
+    }
+    if start < end {
+        let mode = state.mode;
+        state.set_selection(Selection {
+            anchor: start,
+            head: end,
+        });
+        operator::apply(state, Operator::Delete);
+        state.set_mode(mode);
     }
 }
 
@@ -299,6 +358,59 @@ mod tests {
         editor.set_selection(Selection::point(1));
         apply(&mut editor, Command::DeleteForward);
         assert_eq!(editor.buffer.text(), "ab");
+    }
+
+    #[test]
+    fn ctrl_backspace_and_delete_remove_words_and_preserve_mode() {
+        let mut editor = EditorState::new("select alpha beta");
+        editor.set_selection(Selection::point(17));
+        editor.set_mode(Mode::Insert);
+        apply(&mut editor, Command::DeleteWordBackward);
+        assert_eq!(editor.buffer.text(), "select alpha ");
+        assert_eq!(editor.mode, Mode::Insert);
+        apply(&mut editor, Command::DeleteWordBackward);
+        assert_eq!(editor.buffer.text(), "select ");
+        apply(&mut editor, Command::Undo);
+        assert_eq!(editor.buffer.text(), "select alpha ");
+
+        let mut editor = EditorState::new("one two three");
+        editor.set_selection(Selection::point(4));
+        editor.set_mode(Mode::Insert);
+        apply(&mut editor, Command::DeleteWordForward);
+        assert_eq!(editor.buffer.text(), "one three");
+        assert_eq!(editor.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn delete_line_removes_middle_first_and_last_lines() {
+        let mut editor = EditorState::new("one\ntwo\nthree");
+        editor.set_selection(Selection::point(4));
+        editor.set_mode(Mode::Insert);
+        apply(&mut editor, Command::DeleteLine);
+        assert_eq!(editor.buffer.text(), "one\nthree");
+        assert_eq!(editor.mode, Mode::Insert);
+
+        let mut editor = EditorState::new("one\ntwo\nthree");
+        editor.set_selection(Selection::point(0));
+        apply(&mut editor, Command::DeleteLine);
+        assert_eq!(editor.buffer.text(), "two\nthree");
+
+        let mut editor = EditorState::new("one\ntwo\nthree");
+        editor.set_selection(Selection::point(13));
+        apply(&mut editor, Command::DeleteLine);
+        assert_eq!(editor.buffer.text(), "one\ntwo");
+    }
+
+    #[test]
+    fn clear_editor_empties_buffer_and_undo_restores() {
+        let mut editor = EditorState::new("select 1;\nselect 2;");
+        editor.set_mode(Mode::Insert);
+        apply(&mut editor, Command::ClearEditor);
+        assert!(editor.buffer.is_empty());
+        assert_eq!(editor.selection.head(), 0);
+        assert_eq!(editor.mode, Mode::Insert);
+        apply(&mut editor, Command::Undo);
+        assert_eq!(editor.buffer.text(), "select 1;\nselect 2;");
     }
 
     #[test]

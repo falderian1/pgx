@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 pub enum Key {
     Char(char),
     Ctrl(char),
+    CtrlBackspace,
+    CtrlDelete,
     Alt(char),
     Enter,
     Tab,
@@ -107,6 +109,10 @@ impl Keymap {
             (vec![Key::Char('n')], Command::SearchNext),
             (vec![Key::Char('N')], Command::SearchPrev),
             (vec![Key::Delete], Command::DeleteForward),
+            (vec![Key::CtrlBackspace], Command::DeleteWordBackward),
+            (vec![Key::CtrlDelete], Command::DeleteWordForward),
+            (vec![Key::Ctrl('k')], Command::DeleteLine),
+            (vec![Key::Ctrl('l')], Command::ClearEditor),
             (vec![Key::Esc], Command::Mode(Mode::Normal)),
         ];
 
@@ -125,6 +131,37 @@ impl Keymap {
             node = node.children.entry(*key).or_default();
         }
         node.command = Some(command);
+    }
+
+    /// Rebuild a keymap from the default bindings with user overrides.
+    ///
+    /// Each override maps a stable [`command_id`] to a new key sequence.
+    pub fn with_overrides(overrides: &[(String, Vec<Key>)]) -> Self {
+        let mut keymap = Self {
+            root: Node::default(),
+        };
+        let mut seen = std::collections::HashSet::new();
+        for (sequence, command) in Self::normal().all_bindings() {
+            let id = command_id(&command);
+            let replacement = overrides
+                .iter()
+                .rev()
+                .find(|(name, _)| name == &id)
+                .map(|(_, keys)| keys);
+            if replacement.is_some() {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(keys) = replacement
+                    && !keys.is_empty()
+                {
+                    keymap.insert(keys, command);
+                }
+                continue;
+            }
+            keymap.insert(&sequence, command);
+        }
+        keymap
     }
 
     pub fn lookup(&self, sequence: &[Key]) -> Option<Command> {
@@ -172,10 +209,182 @@ impl Keymap {
     }
 }
 
+/// Stable identifier for a command, used by keymap overrides/config.
+pub fn command_id(command: &Command) -> String {
+    use crate::{command::AwaitChar, mode::Mode, motion::Motion, operator::Operator};
+    match command {
+        Command::Motion(motion) => match motion {
+            Motion::Left => "motion-left".into(),
+            Motion::Right => "motion-right".into(),
+            Motion::Up => "motion-up".into(),
+            Motion::Down => "motion-down".into(),
+            Motion::WordForward => "motion-word-forward".into(),
+            Motion::WordBackward => "motion-word-backward".into(),
+            Motion::WordEnd => "motion-word-end".into(),
+            Motion::LineStart => "motion-line-start".into(),
+            Motion::LineEnd => "motion-line-end".into(),
+            Motion::DocStart => "motion-doc-start".into(),
+            Motion::DocEnd => "motion-doc-end".into(),
+            Motion::Find(_) => "motion-find".into(),
+            Motion::Till(_) => "motion-till".into(),
+            Motion::FindBack(_) => "motion-find-back".into(),
+            Motion::TillBack(_) => "motion-till-back".into(),
+            Motion::SelectAll => "motion-select-all".into(),
+            Motion::SelectLine => "motion-select-line".into(),
+            Motion::Collapse => "motion-collapse".into(),
+        },
+        Command::Operator(operator) => match operator {
+            Operator::Delete => "operator-delete".into(),
+            Operator::Change => "operator-change".into(),
+            Operator::Yank => "operator-yank".into(),
+            Operator::Paste => "operator-paste".into(),
+            Operator::PasteBefore => "operator-paste-before".into(),
+            Operator::Indent => "operator-indent".into(),
+            Operator::Outdent => "operator-outdent".into(),
+            Operator::SwapCase => "operator-swap-case".into(),
+        },
+        Command::Mode(Mode::Normal) => "mode-normal".into(),
+        Command::Mode(Mode::Insert) => "mode-insert".into(),
+        Command::Mode(Mode::Select) => "mode-select".into(),
+        Command::InsertBefore => "insert-before".into(),
+        Command::InsertAfter => "insert-after".into(),
+        Command::InsertLineStart => "insert-line-start".into(),
+        Command::InsertLineEnd => "insert-line-end".into(),
+        Command::OpenBelow => "open-below".into(),
+        Command::OpenAbove => "open-above".into(),
+        Command::Undo => "undo".into(),
+        Command::Redo => "redo".into(),
+        Command::AwaitChar(await_char) => match await_char {
+            AwaitChar::Find => "await-find".into(),
+            AwaitChar::Till => "await-till".into(),
+            AwaitChar::FindBack => "await-find-back".into(),
+            AwaitChar::TillBack => "await-till-back".into(),
+        },
+        Command::InsertText(_) => "insert-text".into(),
+        Command::DeleteBackward => "delete-backward".into(),
+        Command::DeleteForward => "delete-forward".into(),
+        Command::DeleteWordBackward => "delete-word-backward".into(),
+        Command::DeleteWordForward => "delete-word-forward".into(),
+        Command::DeleteLine => "delete-line".into(),
+        Command::ClearEditor => "clear-editor".into(),
+        Command::SearchStart => "search-start".into(),
+        Command::SearchNext => "search-next".into(),
+        Command::SearchPrev => "search-prev".into(),
+    }
+}
+
+/// Human-readable label for a key, used in help/editors.
+pub fn key_label(key: &Key) -> String {
+    match key {
+        Key::Char(' ') => "Space".into(),
+        Key::Char(ch) => ch.to_string(),
+        Key::Ctrl(' ') => "Ctrl-Space".into(),
+        Key::Ctrl(ch) => format!("Ctrl-{ch}"),
+        Key::CtrlBackspace => "Ctrl-Backspace".into(),
+        Key::CtrlDelete => "Ctrl-Delete".into(),
+        Key::Alt(ch) => format!("Alt-{ch}"),
+        Key::Enter => "Enter".into(),
+        Key::Tab => "Tab".into(),
+        Key::Backspace => "Backspace".into(),
+        Key::Delete => "Delete".into(),
+        Key::Esc => "Esc".into(),
+        Key::Up => "Up".into(),
+        Key::Down => "Down".into(),
+        Key::Left => "Left".into(),
+        Key::Right => "Right".into(),
+        Key::Home => "Home".into(),
+        Key::End => "End".into(),
+    }
+}
+
+/// Serialize a key for `config.toml` overrides.
+pub fn key_to_config(key: &Key) -> String {
+    match key {
+        Key::Char(ch) => format!("char:{ch}"),
+        Key::Ctrl(ch) => format!("ctrl:{ch}"),
+        Key::CtrlBackspace => "ctrl-backspace".into(),
+        Key::CtrlDelete => "ctrl-delete".into(),
+        Key::Alt(ch) => format!("alt:{ch}"),
+        Key::Enter => "enter".into(),
+        Key::Tab => "tab".into(),
+        Key::Backspace => "backspace".into(),
+        Key::Delete => "delete".into(),
+        Key::Esc => "esc".into(),
+        Key::Up => "up".into(),
+        Key::Down => "down".into(),
+        Key::Left => "left".into(),
+        Key::Right => "right".into(),
+        Key::Home => "home".into(),
+        Key::End => "end".into(),
+    }
+}
+
+/// Parse a serialized key token; returns `None` for unknown tokens.
+pub fn key_from_config(token: &str) -> Option<Key> {
+    let token = token.trim();
+    if let Some(rest) = token.strip_prefix("char:") {
+        return rest.chars().next().map(Key::Char);
+    }
+    if let Some(rest) = token.strip_prefix("ctrl:") {
+        return rest.chars().next().map(Key::Ctrl);
+    }
+    if let Some(rest) = token.strip_prefix("alt:") {
+        return rest.chars().next().map(Key::Alt);
+    }
+    Some(match token.to_ascii_lowercase().as_str() {
+        "enter" => Key::Enter,
+        "tab" => Key::Tab,
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "ctrl-backspace" => Key::CtrlBackspace,
+        "ctrl-delete" => Key::CtrlDelete,
+        "esc" | "escape" => Key::Esc,
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "home" => Key::Home,
+        "end" => Key::End,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Key, Keymap};
+    use super::*;
     use crate::{command::Command, motion::Motion};
+
+    #[test]
+    fn key_config_roundtrip() {
+        for key in [
+            Key::Char('w'),
+            Key::Ctrl('r'),
+            Key::CtrlBackspace,
+            Key::CtrlDelete,
+            Key::Alt('x'),
+            Key::Enter,
+            Key::Esc,
+            Key::Left,
+        ] {
+            let token = key_to_config(&key);
+            assert_eq!(key_from_config(&token), Some(key));
+        }
+        assert_eq!(key_from_config("nope"), None);
+    }
+
+    #[test]
+    fn overrides_replace_command_binding_and_drop_conflicts() {
+        let id = command_id(&Command::Motion(Motion::WordForward));
+        let keymap = Keymap::with_overrides(&[(id, vec![Key::Char('W')])]);
+        assert!(!matches!(
+            keymap.lookup(&[Key::Char('w')]),
+            Some(Command::Motion(Motion::WordForward))
+        ));
+        assert!(matches!(
+            keymap.lookup(&[Key::Char('W')]),
+            Some(Command::Motion(Motion::WordForward))
+        ));
+    }
 
     #[test]
     fn resolves_single_and_multi_key_bindings() {

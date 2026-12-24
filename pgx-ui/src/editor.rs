@@ -13,6 +13,17 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+/// Border color for the editor block: highlighted in interactive insert mode.
+pub fn border_color(state: &EditorState, theme: &Theme, focused: bool) -> ratatui::style::Color {
+    if !focused {
+        theme.border()
+    } else if state.mode == Mode::Insert {
+        theme.highlight()
+    } else {
+        theme.accent()
+    }
+}
+
 /// Render the editor with line numbers, selection, cursor, and SQL highlighting.
 pub fn render(
     frame: &mut Frame<'_>,
@@ -22,11 +33,7 @@ pub fn render(
     error_pos: Option<usize>,
     focused: bool,
 ) {
-    let border = if focused {
-        theme.accent()
-    } else {
-        theme.border()
-    };
+    let border = border_color(state, theme, focused);
     let mut title = if state.left_col > 0 && !state.wrap {
         format!("editor · col {}", state.left_col + 1)
     } else {
@@ -399,14 +406,63 @@ pub fn char_at_point(state: &EditorState, area: Rect, x: u16, y: u16, scroll: us
     if x < inner.x || y < inner.y || x >= inner.x + inner.width || y >= inner.y + inner.height {
         return state.selection.head();
     }
+    let gutter = gutter_width(state.buffer.line_count());
+    let column = usize::from(x - inner.x).saturating_sub(gutter);
+    if state.wrap {
+        let text_w = usize::from(inner.width).saturating_sub(gutter).max(1);
+        let target_row = (y - inner.y) as usize;
+        let mut row = 0usize;
+        for line in scroll..state.buffer.line_count() {
+            let start = state.buffer.line_start(line);
+            let end = state.buffer.line_end(line);
+            let chars: Vec<char> = state.buffer.slice(start, end).chars().collect();
+            let mut visual = 0usize;
+            let mut row_visual = 0usize;
+            let mut row_start = 0usize;
+            for (index, ch) in chars.iter().enumerate() {
+                let width = char_display_width(*ch, visual);
+                if row_visual > 0 && row_visual + width > text_w {
+                    if row == target_row {
+                        return wrapped_index(&chars, start, row_start, index, column);
+                    }
+                    row += 1;
+                    row_start = index;
+                    row_visual = 0;
+                    if row > target_row {
+                        return start;
+                    }
+                }
+                visual += width;
+                row_visual += width;
+            }
+            if row == target_row {
+                return wrapped_index(&chars, start, row_start, chars.len(), column);
+            }
+            row += 1;
+            if row > target_row {
+                return start;
+            }
+        }
+        return state.buffer.len_chars();
+    }
     let line = scroll + (y - inner.y) as usize;
     if line >= state.buffer.line_count() {
         return state.buffer.len_chars();
     }
-    let gutter = gutter_width(state.buffer.line_count());
-    let column = usize::from(x - inner.x).saturating_sub(gutter);
     let target = state.left_col + column;
     state.buffer.char_at_visual_column(line, target)
+}
+
+fn wrapped_index(chars: &[char], line_start: usize, from: usize, to: usize, cell: usize) -> usize {
+    let mut used = 0usize;
+    for (offset, ch) in chars[from..to].iter().enumerate() {
+        let width = char_display_width(*ch, used);
+        if used + width > cell {
+            return line_start + from + offset;
+        }
+        used += width;
+    }
+    line_start + to
 }
 
 /// Width in cells of the line-number gutter (at least three digits + space).
@@ -508,6 +564,20 @@ mod tests {
         let area = Rect::new(0, 0, 30, 5);
         let start = state.buffer.line_start(1);
         assert_eq!(char_at_point(&state, area, 1 + 4 + 4, 2, 0), start + 3);
+    }
+
+    #[test]
+    fn editing_mode_uses_distinct_border_color() {
+        let theme = Theme::default();
+        let mut state = EditorState::new("select 1");
+        assert_eq!(super::border_color(&state, &theme, true), theme.accent());
+        assert_eq!(super::border_color(&state, &theme, false), theme.border());
+        state.set_mode(Mode::Insert);
+        assert_eq!(super::border_color(&state, &theme, true), theme.highlight());
+        assert_ne!(theme.highlight(), theme.accent());
+        assert_eq!(super::border_color(&state, &theme, false), theme.border());
+        let buffer = render_buffer(&state, 20, 4);
+        assert_eq!(buffer[(0, 0)].fg, theme.highlight());
     }
 
     #[test]

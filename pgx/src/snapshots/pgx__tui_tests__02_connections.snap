@@ -29,6 +29,6 @@ expression: self.screen()
 │                  ││                                                                              │
 │                  ││                                                                              │
 └──────────────────┘└──────────────────────────────────────────────────────────────────────────────┘
- j/k move · Enter connect · n new · e edit · d delete · r reconnect                                 
+ j/k move · Enter connect · n new · e edit · d delete · r reconnect · D dup · R rename · t test …   
  NORMAL sidebar idle not connected ready                                                            
 :

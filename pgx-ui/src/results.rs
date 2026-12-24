@@ -5,7 +5,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 use std::collections::HashSet;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -17,6 +17,8 @@ pub struct GridState {
     pub top: usize,
     pub widths: Vec<usize>,
     pub sort: Option<(usize, bool)>,
+    /// Snapshot of rows before client-side sort, for restoring original order.
+    pub original_rows: Option<Vec<Vec<Option<String>>>>,
     pub zebra: bool,
     pub show_rownums: bool,
     pub row_digits: usize,
@@ -31,6 +33,14 @@ pub struct GridState {
     pub border: u8,
     /// Catalog detail lines render wrapped inside the results pane, not as a grid.
     pub detail_mode: bool,
+    /// Vertical scroll offset for the combined multi-statement result view.
+    pub combined_scroll: usize,
+    /// Result blocks folded to just their header in the combined view.
+    pub collapsed_sets: HashSet<usize>,
+    /// Content scroll for expanded rows and the inspector popup.
+    pub detail_scroll: usize,
+    /// Keep the viewport where the wheel put it instead of following the row.
+    pub manual_scroll: bool,
 }
 
 impl Default for GridState {
@@ -41,6 +51,7 @@ impl Default for GridState {
             top: 0,
             widths: Vec::new(),
             sort: None,
+            original_rows: None,
             zebra: false,
             show_rownums: false,
             row_digits: 1,
@@ -53,6 +64,10 @@ impl Default for GridState {
             null_text: "null".into(),
             border: 1,
             detail_mode: false,
+            combined_scroll: 0,
+            collapsed_sets: HashSet::new(),
+            detail_scroll: 0,
+            manual_scroll: false,
         }
     }
 }
@@ -84,19 +99,52 @@ impl GridState {
         }
     }
 
+    pub fn normalize_col(&mut self, columns: usize) {
+        if columns == 0 {
+            self.col = 0;
+            return;
+        }
+        self.col = self.col.min(columns.saturating_sub(1));
+        if !self.hidden_columns.contains(&self.col) {
+            return;
+        }
+        if let Some(next) = (self.col..columns).find(|column| !self.hidden_columns.contains(column))
+        {
+            self.col = next;
+        } else if let Some(prev) = (0..self.col)
+            .rev()
+            .find(|column| !self.hidden_columns.contains(column))
+        {
+            self.col = prev;
+        } else {
+            self.col = 0;
+        }
+    }
+
     pub fn clamp(&mut self, rows: usize, columns: usize, height: usize) {
         self.ensure_widths(columns);
         self.row_digits = row_digits(rows);
         self.row = self.row.min(rows.saturating_sub(1));
-        self.col = self.col.min(columns.saturating_sub(1));
+        self.normalize_col(columns);
         let visible = height.saturating_sub(2).max(1);
-        if self.row < self.top {
-            self.top = self.row;
-        }
-        if self.row >= self.top + visible {
-            self.top = self.row - visible + 1;
+        if !self.manual_scroll {
+            if self.row < self.top {
+                self.top = self.row;
+            }
+            if self.row >= self.top + visible {
+                self.top = self.row - visible + 1;
+            }
         }
         self.top = self.top.min(rows.saturating_sub(visible));
+    }
+
+    /// Scroll the visible window without moving the selected cell.
+    pub fn scroll_view(&mut self, rows: usize, height: usize, delta: i32) {
+        let visible = height.saturating_sub(2).max(1);
+        let max_top = rows.saturating_sub(visible);
+        let next = (self.top as i32 + delta).clamp(0, max_top as i32);
+        self.top = next as usize;
+        self.manual_scroll = true;
     }
 
     pub fn cell_at_point(&self, area: Rect, x: u16, y: u16) -> Option<(usize, usize)> {
@@ -222,6 +270,134 @@ fn resolved_widths(state: &GridState, set: &ResultSet) -> Vec<usize> {
 /// Sticky row-number gutter width (includes a separator).
 fn row_gutter(show: bool, rows: usize) -> usize {
     if show { row_digits(rows) + 3 } else { 0 }
+}
+
+/// Layout of one result block in the combined multi-statement results view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CombinedBlock {
+    pub set: usize,
+    /// First rendered line of this block, relative to the combined document.
+    pub start: usize,
+    /// Total lines occupied, including the trailing blank separator.
+    pub height: usize,
+    /// First rendered line of a spilled tabular row (`start + 2` for tables).
+    pub rows_start: usize,
+    /// Number of rows visible after client-side row filtering.
+    pub row_count: usize,
+    /// Folded to just its section header.
+    pub collapsed: bool,
+}
+
+/// Compute vertical layout for all result sets shown as one scrollable document.
+pub fn combined_blocks(sets: &[ResultSet], state: &GridState) -> Vec<CombinedBlock> {
+    let mut blocks = Vec::with_capacity(sets.len());
+    let mut cursor = 0usize;
+    for (index, set) in sets.iter().enumerate() {
+        let collapsed = state.collapsed_sets.contains(&index);
+        let row_count = visible_row_indices(set, state).len();
+        let tabular = !set.columns.is_empty();
+        let rows_start = if tabular && !collapsed {
+            cursor + 2
+        } else {
+            cursor + 1
+        };
+        let body = if tabular && !collapsed {
+            1 + row_count + usize::from(set.truncated)
+        } else {
+            0
+        };
+        let gap = usize::from(index + 1 < sets.len());
+        let height = 1 + body + gap;
+        blocks.push(CombinedBlock {
+            set: index,
+            start: cursor,
+            height,
+            rows_start,
+            row_count,
+            collapsed,
+        });
+        cursor += height;
+    }
+    blocks
+}
+
+/// Total rendered line count of all result sets.
+pub fn combined_line_count(sets: &[ResultSet], state: &GridState) -> usize {
+    combined_blocks(sets, state)
+        .last()
+        .map_or(0, |block| block.start + block.height)
+}
+
+/// Map a click inside the combined multi-statement results view to
+/// `(set index, data row, column)`.
+pub fn combined_cell_at_point(
+    sets: &[ResultSet],
+    active: usize,
+    state: &GridState,
+    area: Rect,
+    x: u16,
+    y: u16,
+) -> Option<(usize, usize, usize)> {
+    let inner = grid_inner(area, state.border);
+    if x < inner.x || y < inner.y || x >= inner.x + inner.width || y >= inner.y + inner.height {
+        return None;
+    }
+    let blocks = combined_blocks(sets, state);
+    let total = blocks.last().map_or(0, |block| block.start + block.height);
+    let visible = usize::from(inner.height).max(1);
+    let scroll = state.combined_scroll.min(total.saturating_sub(visible));
+    let line = scroll + usize::from(y - inner.y);
+    let block = blocks
+        .iter()
+        .find(|block| line >= block.start && line < block.start + block.height)?;
+    let set = sets.get(block.set)?;
+    if set.columns.is_empty() || block.collapsed || block.row_count == 0 {
+        return None;
+    }
+    let rel = line - block.start;
+    if rel < 2 {
+        return None;
+    }
+    let row_pos = rel - 2;
+    if row_pos >= block.row_count {
+        return None;
+    }
+    let rows = visible_row_indices(set, state);
+    let row = *rows.get(row_pos)?;
+    let is_active = block.set == active;
+    let widths = if is_active {
+        resolved_widths(state, set)
+    } else {
+        auto_fit_widths(set)
+    };
+    let gutter = row_gutter(state.show_rownums, set.rows.len());
+    if usize::from(x - inner.x) < gutter {
+        return None;
+    }
+    let available = usize::from(inner.width).saturating_sub(gutter);
+    let active_col = if is_active {
+        state.col.min(set.columns.len().saturating_sub(1))
+    } else {
+        0
+    };
+    let columns = visible_columns_filtered(
+        &widths,
+        active_col,
+        state.frozen,
+        available,
+        &state.hidden_columns,
+    );
+    let relative = usize::from(x - inner.x) - gutter;
+    let mut offset = 0usize;
+    for index in columns {
+        let span = column_span(&widths, index, state.frozen);
+        if relative < offset + span {
+            return Some((block.set, row, index));
+        }
+        offset += span;
+    }
+    let last = set.columns.len().saturating_sub(1);
+    Some((block.set, row, last))
 }
 
 /// Original row indices that should be rendered (all rows, or only matches
@@ -367,11 +543,9 @@ pub fn render(
         theme.border()
     };
     let base_title = if state.detail_mode {
-        "detail".to_owned()
-    } else if sets.len() > 1 {
-        format!("results {}/{}", active + 1, sets.len())
+        "detail"
     } else {
-        "results".to_owned()
+        "results"
     };
     let (borders, border_type) = match state.border {
         0 => (Borders::NONE, ratatui::widgets::BorderType::Plain),
@@ -395,21 +569,29 @@ pub fn render(
             available,
             &state.hidden_columns,
         );
-        let scroll_columns: usize = (0..set.columns.len())
+        let scroll_columns: Vec<usize> = (0..set.columns.len())
             .filter(|index| !state.hidden_columns.contains(index))
-            .count();
-        if columns.len() < scroll_columns && !columns.is_empty() {
+            .collect();
+        if columns.len() < scroll_columns.len() && !columns.is_empty() {
+            let first = scroll_columns
+                .iter()
+                .position(|column| *column == columns[0])
+                .map_or(1, |position| position + 1);
+            let last = scroll_columns
+                .iter()
+                .rposition(|column| *column == columns[columns.len() - 1])
+                .map_or(first, |position| position + 1);
             format!(
                 "{base_title} · cols {}-{}/{}",
-                columns[0] + 1,
-                columns[columns.len() - 1] + 1,
-                set.columns.len()
+                first,
+                last,
+                scroll_columns.len()
             )
         } else {
-            base_title
+            base_title.to_owned()
         }
     } else {
-        base_title
+        base_title.to_owned()
     };
     let block = Block::default()
         .borders(borders)
@@ -418,6 +600,11 @@ pub fn render(
         .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()).bg(theme.background()));
     frame.render_widget(block, area);
+
+    if sets.len() > 1 && !state.detail_mode && !state.expanded {
+        render_combined_content(frame, area, inner, sets, active, state, theme);
+        return;
+    }
 
     let Some(set) = selected_set else {
         let lines = if inner.width >= 24 {
@@ -466,6 +653,22 @@ pub fn render(
         return;
     };
 
+    if set.columns.is_empty() {
+        let text = if set.command_tag.trim().is_empty() {
+            "OK"
+        } else {
+            set.command_tag.as_str()
+        };
+        let line = Line::from(Span::styled(
+            text.to_owned(),
+            Style::new().fg(theme.foreground()),
+        ));
+        frame.render_widget(
+            Paragraph::new(line).wrap(ratatui::widgets::Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
     let widths = resolved_widths(state, set);
     if state.detail_mode {
         let lines: Vec<ratatui::text::Line> = set
@@ -473,7 +676,21 @@ pub fn render(
             .iter()
             .skip(state.top)
             .filter_map(|row| row.first().and_then(|cell| cell.as_deref()))
-            .map(ratatui::text::Line::from)
+            .map(|text| {
+                let style = if !text.is_empty() && !text.starts_with(' ') {
+                    Style::new().fg(theme.accent()).add_modifier(Modifier::BOLD)
+                } else if text.starts_with("  ")
+                    && !text.starts_with("    ")
+                    && !text.trim_end().ends_with(':')
+                {
+                    Style::new()
+                        .fg(theme.foreground())
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme.foreground())
+                };
+                ratatui::text::Line::from(Span::styled(text.to_owned(), style))
+            })
             .collect();
         let paragraph = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
         frame.render_widget(paragraph, inner);
@@ -590,31 +807,7 @@ pub fn render(
     }
     frame.render_widget(Paragraph::new(lines), inner);
     if state.border != 0 && !columns.is_empty() {
-        let (pin_w, start_col) = if state.frozen && columns.first() == Some(&0) && columns.len() > 1
-        {
-            (column_span(&widths, 0, state.frozen), 1)
-        } else {
-            (0, 0)
-        };
-        let shown: Vec<usize> = (0..set.columns.len())
-            .filter(|index| !state.hidden_columns.contains(index))
-            .collect();
-        let content_w: usize = shown
-            .iter()
-            .map(|&index| column_span(&widths, index, state.frozen))
-            .sum();
-        let view_w = available.saturating_sub(pin_w);
-        let first = columns.get(start_col).copied().unwrap_or(start_col);
-        let offset: usize = shown
-            .iter()
-            .copied()
-            .take_while(|&index| index < first)
-            .skip(usize::from(pin_w > 0))
-            .map(|index| column_span(&widths, index, state.frozen))
-            .sum();
-        if view_w > 0 {
-            crate::scroll::render_horizontal(frame, area, offset, view_w, content_w, theme);
-        }
+        render_horizontal_scrollbar(frame, area, set, state, &widths, &columns, available, theme);
     }
 }
 
@@ -639,6 +832,232 @@ fn display_cell(value: &str) -> String {
     }
 }
 
+fn render_combined_content(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    inner: Rect,
+    sets: &[ResultSet],
+    active: usize,
+    state: &GridState,
+    theme: &Theme,
+) {
+    let blocks = combined_blocks(sets, state);
+    let total = blocks.last().map_or(0, |block| block.start + block.height);
+    let visible = usize::from(inner.height).max(1);
+    let scroll = state.combined_scroll.min(total.saturating_sub(visible));
+    let end = scroll.saturating_add(visible);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible);
+    for block in &blocks {
+        if block.start >= end {
+            break;
+        }
+        if block.start + block.height <= scroll {
+            continue;
+        }
+        let set = &sets[block.set];
+        let is_active = block.set == active;
+        let mut row_state = state.clone();
+        if !is_active {
+            row_state.sort = None;
+            row_state.col = 0;
+        }
+        let summary = if set.columns.is_empty() {
+            if set.command_tag.trim().is_empty() {
+                "OK".to_owned()
+            } else {
+                set.command_tag.clone()
+            }
+        } else {
+            format!("{} rows", block.row_count)
+        };
+        let section = Line::from(Span::styled(
+            if block.collapsed {
+                format!("▸ result {} · {} (folded)", block.set + 1, summary)
+            } else {
+                format!("── result {} · {} ──", block.set + 1, summary)
+            },
+            Style::new()
+                .fg(if is_active {
+                    theme.accent()
+                } else {
+                    theme.muted()
+                })
+                .add_modifier(Modifier::BOLD),
+        ));
+        let widths = if is_active {
+            resolved_widths(state, set)
+        } else {
+            auto_fit_widths(set)
+        };
+        let gutter = row_gutter(state.show_rownums, set.rows.len());
+        let digits = row_digits(set.rows.len());
+        let active_col = if is_active {
+            state.col.min(set.columns.len().saturating_sub(1))
+        } else {
+            0
+        };
+        let available = usize::from(inner.width).saturating_sub(gutter);
+        let columns = if set.columns.is_empty() {
+            Vec::new()
+        } else {
+            visible_columns_filtered(
+                &widths,
+                active_col,
+                state.frozen,
+                available,
+                &state.hidden_columns,
+            )
+        };
+        let mut numeric = vec![false; widths.len()];
+        for &index in &columns {
+            if index < set.columns.len() {
+                numeric[index] = grid::numeric_column(&set.rows, index);
+            }
+        }
+        let row_indices = visible_row_indices(set, state);
+        for rel in 0..block.height {
+            let line_no = block.start + rel;
+            if line_no < scroll || line_no >= end {
+                continue;
+            }
+            let line = if rel == 0 {
+                section.clone()
+            } else if set.columns.is_empty() {
+                Line::from("")
+            } else if rel == 1 {
+                let header = build_visible_line(
+                    &set.columns,
+                    &[],
+                    &widths,
+                    &numeric,
+                    &row_state,
+                    theme,
+                    true,
+                    None,
+                    &columns,
+                    None,
+                );
+                if gutter > 0 {
+                    with_row_gutter(header, format!(" {:>digits$} │", "#"), theme)
+                } else {
+                    header
+                }
+            } else if rel < 2 + block.row_count {
+                let row_pos = rel - 2;
+                let Some(&index) = row_indices.get(row_pos) else {
+                    continue;
+                };
+                let Some(row) = set.rows.get(index) else {
+                    continue;
+                };
+                let mut values = Vec::with_capacity(row.len());
+                let mut nulls = Vec::with_capacity(row.len());
+                for value in row {
+                    match value {
+                        Some(value) => {
+                            values.push(value.clone());
+                            nulls.push(false);
+                        }
+                        None => {
+                            values.push(state.null_text.clone());
+                            nulls.push(true);
+                        }
+                    }
+                }
+                let highlight = if !state.query.is_empty()
+                    && values.iter().any(|value| {
+                        value
+                            .to_ascii_lowercase()
+                            .contains(&state.query.to_ascii_lowercase())
+                    }) {
+                    Some(theme.highlight())
+                } else {
+                    None
+                };
+                let line = build_visible_line(
+                    &values,
+                    &nulls,
+                    &widths,
+                    &numeric,
+                    &row_state,
+                    theme,
+                    false,
+                    highlight,
+                    &columns,
+                    Some(index),
+                );
+                if gutter > 0 {
+                    with_row_gutter(line, format!(" {:>digits$} │", index + 1), theme)
+                } else {
+                    line
+                }
+            } else if set.truncated && rel == 2 + block.row_count {
+                Line::from(Span::styled(
+                    " truncated — press space e to export all",
+                    Style::new().fg(theme.accent_text()),
+                ))
+            } else {
+                Line::from("")
+            };
+            lines.push(line);
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+    if state.border != 0
+        && let Some(set) = sets.get(active)
+        && !set.columns.is_empty()
+    {
+        let widths = resolved_widths(state, set);
+        let gutter = row_gutter(state.show_rownums, set.rows.len());
+        let available = usize::from(inner.width).saturating_sub(gutter);
+        let columns = visible_columns_filtered(
+            &widths,
+            state.col.min(set.columns.len().saturating_sub(1)),
+            state.frozen,
+            available,
+            &state.hidden_columns,
+        );
+        render_horizontal_scrollbar(frame, area, set, state, &widths, &columns, available, theme);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_horizontal_scrollbar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    set: &ResultSet,
+    state: &GridState,
+    widths: &[usize],
+    columns: &[usize],
+    available: usize,
+    theme: &Theme,
+) {
+    let (pin_w, start_col) = if state.frozen && columns.first() == Some(&0) && columns.len() > 1 {
+        (column_span(widths, 0, state.frozen), 1)
+    } else {
+        (0, 0)
+    };
+    let shown: Vec<usize> = (0..set.columns.len())
+        .filter(|index| !state.hidden_columns.contains(index))
+        .collect();
+    let content_w: usize = shown
+        .iter()
+        .map(|&index| column_span(widths, index, state.frozen))
+        .sum();
+    let view_w = available.saturating_sub(pin_w);
+    let first = columns.get(start_col).copied().unwrap_or(start_col);
+    let offset: usize = shown
+        .iter()
+        .copied()
+        .take_while(|&index| index < first)
+        .skip(usize::from(pin_w > 0))
+        .map(|index| column_span(widths, index, state.frozen))
+        .sum();
+    if view_w > 0 {
+        crate::scroll::render_horizontal(frame, area, offset, view_w, content_w, theme);
+    }
+}
+
 fn render_expanded(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -650,6 +1069,15 @@ fn render_expanded(
         frame.render_widget(Paragraph::new("No row"), area);
         return;
     };
+    let available = usize::from(area.width).max(1);
+    let label_cap = (available / 3).clamp(4, 20);
+    let label_width = set
+        .columns
+        .iter()
+        .map(|column| UnicodeWidthStr::width(column.as_str()))
+        .max()
+        .unwrap_or(0)
+        .clamp(4, label_cap);
     let mut lines = Vec::new();
     for (index, column) in set.columns.iter().enumerate() {
         let value = row
@@ -657,12 +1085,35 @@ fn render_expanded(
             .and_then(|cell| cell.as_ref())
             .map(|text| display_cell(text))
             .unwrap_or_else(|| state.null_text.clone());
+        let width = UnicodeWidthStr::width(column.as_str());
+        let label = if width > label_width {
+            let mut cut = String::new();
+            let mut used = 0usize;
+            for ch in column.chars() {
+                let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used + ch_width > label_width.saturating_sub(1) {
+                    break;
+                }
+                cut.push(ch);
+                used += ch_width;
+            }
+            cut.push('…');
+            cut
+        } else {
+            let mut padded = column.clone();
+            padded.push_str(&" ".repeat(label_width - width));
+            padded
+        };
         lines.push(Line::from(vec![
-            Span::styled(format!("{column:<12}"), Style::new().fg(theme.keyword())),
+            Span::styled(label, Style::new().fg(theme.keyword())),
+            Span::styled("  ", Style::new()),
             Span::styled(value, Style::new().fg(theme.foreground())),
         ]));
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((state.detail_scroll.min(u16::MAX as usize) as u16, 0));
+    frame.render_widget(paragraph, area);
 }
 
 pub fn render_inspector(
@@ -689,6 +1140,7 @@ pub fn render_inspector(
     frame.render_widget(ratatui::widgets::Clear, area);
     let widget = Paragraph::new(value)
         .wrap(ratatui::widgets::Wrap { trim: false })
+        .scroll((state.detail_scroll.min(u16::MAX as usize) as u16, 0))
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -784,7 +1236,7 @@ fn grid_inner(area: Rect, border: u8) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use super::{GridState, render, render_inspector};
+    use super::{GridState, combined_line_count, render, render_inspector};
     use crate::{testing::render_to_string, theme::Theme};
     use pgx_db::result::ResultSet;
     use std::time::{Duration, Instant};
@@ -1024,15 +1476,84 @@ mod tests {
     }
 
     #[test]
-    fn multiple_result_sets_show_active_set_and_counter() {
+    fn command_only_result_renders_command_tag_in_grid() {
+        let mut set = ResultSet::new("UPDATE 3".into(), Duration::from_millis(2));
+        set.command_tag = "UPDATE 3".into();
+        let rendered = render_to_string(50, 6, |frame| {
+            render(
+                frame,
+                frame.area(),
+                std::slice::from_ref(&set),
+                0,
+                &GridState::default(),
+                &Theme::default(),
+                true,
+            );
+        });
+        assert!(rendered.contains("UPDATE 3"), "{rendered}");
+    }
+
+    #[test]
+    fn multiple_result_sets_render_as_one_scrollable_stack() {
         let first = sample();
         let mut second = sample();
         second.columns = vec!["second".into()];
         second.rows = vec![vec![Some("42".into())]];
-        let mut state = GridState::default();
-        state.ensure_widths(1);
+        let state = GridState::default();
         let sets = vec![first, second];
+        let rendered = render_to_string(60, 14, |frame| {
+            render(
+                frame,
+                frame.area(),
+                &sets,
+                0,
+                &state,
+                &Theme::default(),
+                true,
+            );
+        });
+        assert!(!rendered.contains("results 2/2"), "rendered:\n{rendered}");
+        assert!(rendered.contains("result 1"), "rendered:\n{rendered}");
+        assert!(rendered.contains("result 2"), "rendered:\n{rendered}");
+        assert!(rendered.contains("second"), "rendered:\n{rendered}");
+        assert!(rendered.contains("42"), "rendered:\n{rendered}");
+
+        // Scrolling into the second block keeps it visible in the same pane.
+        let scrolled = GridState {
+            combined_scroll: 6,
+            ..GridState::default()
+        };
         let rendered = render_to_string(60, 8, |frame| {
+            render(
+                frame,
+                frame.area(),
+                &sets,
+                1,
+                &scrolled,
+                &Theme::default(),
+                true,
+            );
+        });
+        assert!(rendered.contains("result 2"), "rendered:\n{rendered}");
+        assert!(rendered.contains("second"), "rendered:\n{rendered}");
+        assert!(rendered.contains("42"), "rendered:\n{rendered}");
+        assert!(!rendered.contains("result 1"), "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn folded_result_block_shows_header_only() {
+        let first = sample();
+        let mut second = sample();
+        second.columns = vec!["second".into()];
+        second.rows = vec![vec![Some("777".into())]];
+        let sets = vec![first, second];
+        let mut state = GridState::default();
+        state.ensure_widths(3);
+        let expanded_lines = combined_line_count(&sets, &state);
+        state.collapsed_sets.insert(1);
+        let folded_lines = combined_line_count(&sets, &state);
+        assert!(folded_lines < expanded_lines);
+        let rendered = render_to_string(60, 14, |frame| {
             render(
                 frame,
                 frame.area(),
@@ -1043,9 +1564,10 @@ mod tests {
                 true,
             );
         });
-        assert!(rendered.contains("results 2/2"), "rendered:\n{rendered}");
-        assert!(rendered.contains("second"), "rendered:\n{rendered}");
-        assert!(rendered.contains("42"), "rendered:\n{rendered}");
+        assert!(rendered.contains("result 2"), "rendered:\n{rendered}");
+        assert!(rendered.contains("folded"), "rendered:\n{rendered}");
+        assert!(!rendered.contains("second"), "rendered:\n{rendered}");
+        assert!(!rendered.contains("777"), "rendered:\n{rendered}");
     }
 
     #[test]

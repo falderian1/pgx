@@ -66,8 +66,6 @@ impl TabsState {
     pub fn close_active(&mut self) -> usize {
         if self.tabs.len() <= 1 {
             if let Some(tab) = self.tabs.first_mut() {
-                tab.text.clear();
-                tab.cursor = 0;
                 tab.name = "buffer 1".into();
                 tab.path = None;
             }
@@ -329,7 +327,9 @@ mod tests {
         tabs.sync_active("select 1", 3);
         tabs.close_active();
         assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs.active_tab().map(|t| t.text.as_str()), Some(""));
+        assert_eq!(tabs.active_tab().map(|t| t.name.as_str()), Some("buffer 1"));
+        assert_eq!(tabs.active_tab().map(|t| t.text.as_str()), Some("select 1"));
+        assert_eq!(tabs.active_tab().map(|t| t.cursor), Some(3));
     }
 
     #[test]

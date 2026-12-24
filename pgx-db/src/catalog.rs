@@ -488,7 +488,7 @@ impl DbConnection {
             out.push_str("Indexes:\n");
             for row in &set.rows {
                 let def = cell_str(row, &set.columns, "def").unwrap_or_default();
-                out.push_str(&format!("    {def}\n"));
+                push_indented(&mut out, &def);
             }
         }
 
@@ -534,36 +534,83 @@ impl DbConnection {
     }
 }
 
-/// Render the four-column relation detail table with aligned rows.
+/// Render relation columns as readable per-column cards. Long defaults are
+/// wrapped so they do not push the whole table off-screen.
 fn format_relation_columns(rows: &[[String; 4]]) -> String {
-    let width = |index: usize, header: &str| {
-        rows.iter()
-            .map(|row| row[index].chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(header.len())
-    };
-    let name_w = width(0, "Column");
-    let type_w = width(1, "Type");
-    let null_w = width(2, "Nullable");
-    let mut out = format!(
-        "{:<name_w$}  {:<type_w$}  {:<null_w$}  Default\n",
-        "Column", "Type", "Nullable"
-    );
+    let mut out = String::from("Columns:\n");
     for row in rows {
-        if row[3].is_empty() {
-            out.push_str(&format!(
-                "{:<name_w$}  {:<type_w$}  {:<null_w$}\n",
-                row[0], row[1], row[2]
-            ));
+        out.push_str(&format!("  {}\n", row[0]));
+        out.push_str(&format!("    type:    {}\n", row[1]));
+        let nullable = if row[2].is_empty() {
+            "nullable"
         } else {
-            out.push_str(&format!(
-                "{:<name_w$}  {:<type_w$}  {:<null_w$}  {}\n",
-                row[0], row[1], row[2], row[3]
-            ));
+            row[2].as_str()
+        };
+        out.push_str(&format!("    null:    {nullable}\n"));
+        if !row[3].is_empty() {
+            out.push_str("    default: ");
+            push_wrapped(&mut out, &row[3], "             ", 96);
         }
     }
     out
+}
+
+/// Append `value` with line wrapping. First line continues after the caller's
+/// prefix; continuation lines use `indent`.
+fn push_wrapped(out: &mut String, value: &str, indent: &str, width: usize) {
+    let width = width.max(24);
+    let mut current = String::new();
+    let mut line_len = 0usize;
+    let mut first = true;
+    let flush = |out: &mut String, current: &mut String, first: &mut bool| {
+        if *first {
+            *first = false;
+        } else {
+            out.push_str(indent);
+        }
+        out.push_str(current);
+        out.push('\n');
+        current.clear();
+    };
+    for word in value.split_whitespace() {
+        let word_len = word.chars().count();
+        let extra = usize::from(!current.is_empty());
+        if line_len + extra + word_len > width && !current.is_empty() {
+            flush(out, &mut current, &mut first);
+            line_len = 0;
+        }
+        if word_len > width && current.is_empty() {
+            let mut chunk = String::new();
+            for ch in word.chars() {
+                chunk.push(ch);
+                if chunk.chars().count() >= width {
+                    current = std::mem::take(&mut chunk);
+                    flush(out, &mut current, &mut first);
+                    line_len = 0;
+                }
+            }
+            if !chunk.is_empty() {
+                current = chunk;
+                line_len = current.chars().count();
+            }
+            continue;
+        }
+        if !current.is_empty() {
+            current.push(' ');
+            line_len += 1;
+        }
+        current.push_str(word);
+        line_len += word_len;
+    }
+    if !current.is_empty() {
+        flush(out, &mut current, &mut first);
+    }
+}
+
+/// Append a wrapped entry under a section heading (`Indexes:`, etc.).
+fn push_indented(out: &mut String, value: &str) {
+    out.push_str("  ");
+    push_wrapped(out, value, "    ", 96);
 }
 
 /// Append non-FK constraints under `Constraints:` and FKs under
@@ -583,13 +630,13 @@ fn append_constraints(out: &mut String, rows: &[Vec<Option<String>>], columns: &
     if !others.is_empty() {
         out.push_str("Constraints:\n");
         for def in others {
-            out.push_str(&format!("    {def}\n"));
+            push_indented(out, &def);
         }
     }
     if !foreign.is_empty() {
         out.push_str("Foreign-key constraints:\n");
         for def in foreign {
-            out.push_str(&format!("    {def}\n"));
+            push_indented(out, &def);
         }
     }
 }
@@ -815,8 +862,8 @@ mod tests {
         let mut out = String::new();
         append_constraints(&mut out, &rows, &columns);
         assert!(out.starts_with("Constraints:\n"));
-        assert!(out.contains("    PRIMARY KEY (id)\n"));
-        assert!(out.contains("    CHECK (status <> '')\n"));
+        assert!(out.contains("  PRIMARY KEY (id)\n"));
+        assert!(out.contains("  CHECK (status <> '')\n"));
         let fk_at = out.find("Foreign-key constraints:").expect("fk heading");
         assert!(fk_at > out.find("Constraints:").expect("constraints heading"));
     }
@@ -845,10 +892,37 @@ mod tests {
         ];
         let text = format_relation_columns(&rows);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("Column"));
-        assert_eq!(lines[1].find("integer"), lines[2].find("integer"));
-        assert!(lines[1].contains("nextval('users_id_seq'::regclass)"));
-        assert!(lines[2].trim_end().ends_with("not null"));
+        assert_eq!(lines[0], "Columns:");
+        assert!(lines.contains(&"  id"), "{text}");
+        assert!(lines.contains(&"  user_id"), "{text}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.trim_start().starts_with("type:    integer"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.trim_start().starts_with("null:    not null"))
+        );
+        assert!(text.contains("default: nextval('users_id_seq'::regclass)"));
+        assert!(!text.contains("Column  Type"), "{text}");
+    }
+
+    #[test]
+    fn long_defaults_wrap_with_continuation_indent() {
+        let long = concat!(
+            "nextval('\"messages-manage-service\".migrations_id_seq'::regclass) ",
+            "nextval('\"messages-manage-service\".migrations_id_seq'::regclass)"
+        );
+        let rows = vec![[
+            "id".to_owned(),
+            "integer".to_owned(),
+            "not null".to_owned(),
+            long.to_owned(),
+        ]];
+        let text = format_relation_columns(&rows);
+        assert!(text.lines().count() > 5, "{text}");
+        assert!(text.lines().any(|line| line.starts_with("             ")));
     }
 }

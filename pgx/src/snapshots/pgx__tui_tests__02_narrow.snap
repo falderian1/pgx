@@ -4,21 +4,21 @@ expression: self.screen()
 ---
  pgx  Query  History  Connections  Settings  Schema         
      ───────                                                
-┌schema────┐ ▌ buffer 1  +          ▌DATA  MESSAGES         
-│          │┌editor────────────────┐┌results───────────────┐
-│          ││  1 -- pgx            ││No results            │
-│          ││  2 select 1;         ││                      │
-│          ││  3                   ││:connect <url>        │
-│          ││                      ││Alt-Enter run         │
-│          ││                      ││? help · Space menu   │
-│          ││                      ││                      │
-│          ││                      ││                      │
-│          ││                      ││                      │
-│          ││                      ││                      │
-│          ││                      ││                      │
-│          ││                      ││                      │
-│          ││                      ││                      │
-└──────────┘└──────────────────────┘└──────────────────────┘
+┌schema────┐ ▌ buffer 1  +               Space w closes tab 
+│          │┌editor────────────────────────────────────────┐
+│          ││  1 -- pgx                                    │
+│          ││  2 select 1;                                 │
+│          ││  3                                           │
+│          ││                                              │
+│          ││                                              │
+│          │└──────────────────────────────────────────────┘
+│          │▌DATA  MESSAGES                                 
+│          │┌results───────────────────────────────────────┐
+│          ││No results                                    │
+│          ││                                              │
+│          ││connect  :connect <url>                       │
+│          ││run      Alt-Enter / Space r                  │
+└──────────┘└──────────────────────────────────────────────┘
  i insert · Alt-Enter run · Space menu · : command …        
  NORMAL editor idle not connected ready   Ln 3, Col 1 · SQL 
 :

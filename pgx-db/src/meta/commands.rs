@@ -138,9 +138,12 @@ async fn run_meta(
             Some(path) if path == "-" => Outcome::Output(None),
             Some(path) => Outcome::Output(Some(path.clone())),
         },
-        "watch" => match command.args.first().and_then(|value| value.parse().ok()) {
-            Some(count) if count > 0 => Outcome::Watch(count),
-            _ => Outcome::Error("\\watch requires a positive number".into()),
+        "watch" => match command.args.first() {
+            None => Outcome::Watch(2),
+            Some(value) => match value.parse::<u32>() {
+                Ok(count) if count > 0 => Outcome::Watch(count),
+                _ => Outcome::Error("\\watch requires a positive number".into()),
+            },
         },
         "e" => Outcome::Edit,
         "copy" => {
@@ -509,8 +512,8 @@ mod tests {
     #[tokio::test]
     async fn watch_o_and_edit_map_to_outcomes() {
         assert!(matches!(run("watch", &["2"]).await.0, Outcome::Watch(2)));
+        assert!(matches!(run("watch", &[]).await.0, Outcome::Watch(2)));
         assert!(matches!(run("watch", &["0"]).await.0, Outcome::Error(_)));
-        assert!(matches!(run("watch", &[]).await.0, Outcome::Error(_)));
         assert!(matches!(run("o", &[]).await.0, Outcome::Output(None)));
         assert!(matches!(run("o", &["-"]).await.0, Outcome::Output(None)));
         assert!(matches!(

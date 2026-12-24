@@ -66,10 +66,36 @@ pub async fn copy_csv_from_file(
     table: &str,
     path: &Path,
 ) -> Result<u64, DbError> {
+    copy_from_file(connection, table, path, crate::export::Format::Csv, &[]).await
+}
+
+/// Client-side `\copy` import for CSV/TSV files with optional column mapping.
+pub async fn copy_from_file(
+    connection: &DbConnection,
+    table: &str,
+    path: &Path,
+    format: crate::export::Format,
+    columns: &[String],
+) -> Result<u64, DbError> {
     let file = File::open(path)
         .map_err(|error| DbError::msg(format!("cannot read {}: {error}", path.display())))?;
     let mut reader = std::io::BufReader::new(file);
-    let copy_sql = format!("COPY {table} FROM STDIN WITH (FORMAT csv, HEADER true)");
+    let delimiter = match format {
+        crate::export::Format::Tsv => "E'\\t'",
+        _ => "','",
+    };
+    let column_list = if columns.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", columns.join(", "))
+    };
+    let copy_sql = if column_list.is_empty() {
+        format!("COPY {table} FROM STDIN WITH (FORMAT csv, HEADER true, DELIMITER {delimiter})")
+    } else {
+        format!(
+            "COPY {table}{column_list} FROM STDIN WITH (FORMAT csv, HEADER true, DELIMITER {delimiter})"
+        )
+    };
     let mut sink = std::pin::pin!(
         connection
             .copy_in_sink(&copy_sql)

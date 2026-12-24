@@ -13,6 +13,7 @@ pub mod motion;
 pub mod operator;
 pub mod register;
 pub mod selection;
+pub mod syntax;
 pub mod undo;
 
 #[cfg(test)]

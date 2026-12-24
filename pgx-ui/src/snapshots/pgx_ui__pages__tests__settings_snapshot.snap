@@ -8,7 +8,7 @@ expression: rendered
 │  Sidebar width           20%                                       │
 │    schema panel share of width (h/l adjust, drag border)           │
 │  Editor / results split  editor 50%                                │
-│    editor share beside results (h/l adjust, drag border)           │
+│    editor share above results (h/l adjust, drag border)            │
 │▸ Read-only               [ ] off                                   │
 │    reject writes; SET default_transaction_read_only on connect     │
 │  Confirm dangerous       [x] on                                    │

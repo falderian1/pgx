@@ -1,5 +1,11 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
+/// Minimum and maximum fractions for the sidebar and editor split.
+pub const TREE_WIDTH_MIN: f32 = 0.12;
+pub const TREE_WIDTH_MAX: f32 = 0.45;
+pub const EDITOR_HEIGHT_MIN: f32 = 0.25;
+pub const EDITOR_HEIGHT_MAX: f32 = 0.75;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     Tree,
@@ -17,11 +23,18 @@ impl Pane {
     }
 }
 
+/// Draggable split divider on the query page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Divider {
+    Tree,
+    Editor,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutState {
     pub tree_width: f32,
-    /// Editor share of the width to the right of the sidebar; the rest is results.
-    pub editor_width: f32,
+    /// Editor share of the height to the right of the sidebar; the rest is results.
+    pub editor_height: f32,
     /// Temporarily show only the focused SQL pane; cleared on page switch.
     pub maximized: Option<Pane>,
 }
@@ -30,7 +43,7 @@ impl Default for LayoutState {
     fn default() -> Self {
         Self {
             tree_width: 0.20,
-            editor_width: 0.50,
+            editor_height: 0.50,
             maximized: None,
         }
     }
@@ -55,8 +68,8 @@ pub struct LayoutRects {
     pub command: Rect,
 }
 
-/// Split the terminal VS Code-style: page tabs on top, three columns
-/// (sidebar | editor | results), then hint, status bar and command line.
+/// Split the terminal VS Code-style: page tabs on top, sidebar + stacked editor/results,
+/// then hint, status bar and command line.
 pub fn compute(area: Rect, state: &LayoutState) -> LayoutRects {
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -102,16 +115,25 @@ pub fn compute(area: Rect, state: &LayoutState) -> LayoutRects {
         };
     }
 
-    let tree_pct = (state.tree_width.clamp(0.12, 0.45) * 100.0) as u16;
+    let tree_w = ((f32::from(outer[1].width)
+        * state.tree_width.clamp(TREE_WIDTH_MIN, TREE_WIDTH_MAX))
+    .round() as u16)
+        .min(outer[1].width.saturating_sub(1));
     let columns = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(tree_pct), Constraint::Min(1)])
+        .constraints([Constraint::Length(tree_w), Constraint::Min(1)])
         .split(outer[1]);
 
-    let editor_pct = (state.editor_width.clamp(0.25, 0.75) * 100.0) as u16;
+    let work_h = columns[1].height;
+    let editor_h = ((f32::from(work_h)
+        * state
+            .editor_height
+            .clamp(EDITOR_HEIGHT_MIN, EDITOR_HEIGHT_MAX))
+    .round() as u16)
+        .min(work_h.saturating_sub(1));
     let work = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(editor_pct), Constraint::Min(1)])
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(editor_h), Constraint::Min(1)])
         .split(columns[1]);
 
     let editor_split = Layout::default()
@@ -126,8 +148,8 @@ pub fn compute(area: Rect, state: &LayoutState) -> LayoutRects {
     let main = Rect {
         x: work[0].x,
         y: work[0].y,
-        width: work[0].width + work[1].width,
-        height: work[0].height,
+        width: work[0].width,
+        height: work[0].height + work[1].height,
     };
 
     LayoutRects {
@@ -188,7 +210,7 @@ mod tests {
     use ratatui::layout::Rect;
 
     #[test]
-    fn produces_side_by_side_panes_and_footer_rows() {
+    fn produces_stacked_query_panes_and_footer_rows() {
         let rects: LayoutRects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
         assert!(rects.tabs.height == 2);
         assert!(rects.tree.width > 0);
@@ -196,22 +218,35 @@ mod tests {
         assert!(rects.editor.height > 0);
         assert!(rects.panel_tabs.height == 1);
         assert!(rects.results.height > 0);
-        assert_eq!(rects.editor_tabs.y, rects.panel_tabs.y);
-        assert_eq!(rects.editor.y, rects.results.y);
-        assert!(rects.results.x >= rects.editor.x + rects.editor.width);
+        assert_eq!(rects.editor_tabs.width, rects.panel_tabs.width);
+        assert_eq!(rects.editor.x, rects.results.x);
+        assert!(rects.results.y >= rects.editor.y + rects.editor.height);
         assert_eq!(rects.main.y, rects.editor_tabs.y);
         assert_eq!(rects.main.x, rects.editor_tabs.x);
-        assert_eq!(
-            rects.main.width,
-            rects.editor_tabs.width + rects.panel_tabs.width
-        );
+        assert_eq!(rects.main.width, rects.editor_tabs.width);
         assert_eq!(
             rects.main.height,
-            rects.editor_tabs.height + rects.editor.height
+            rects.editor_tabs.height
+                + rects.editor.height
+                + rects.panel_tabs.height
+                + rects.results.height
         );
         assert_eq!(rects.hint.height, 1);
         assert_eq!(rects.status.height, 1);
         assert_eq!(rects.command.height, 1);
+    }
+
+    #[test]
+    fn editor_split_moves_in_single_row_steps() {
+        let area = Rect::new(0, 0, 100, 40);
+        let mut state = LayoutState::default();
+        let base = compute(area, &state);
+        state.editor_height = 19.0 / f32::from(base.main.height);
+        let rects = compute(area, &state);
+        assert_eq!(rects.panel_tabs.y, base.main.y + 19);
+        assert_eq!(rects.editor_tabs.y, base.main.y);
+        assert_eq!(rects.results.y, rects.panel_tabs.y + 1);
+        assert!(rects.editor.width < 100);
     }
 
     #[test]
@@ -251,7 +286,7 @@ mod tests {
         assert_eq!(pane_at(&rects, 1, rects.tree.y + 1), Some(Pane::Tree));
         assert_eq!(pane_at(&rects, 50, rects.editor.y + 2), Some(Pane::Editor));
         assert_eq!(
-            pane_at(&rects, 70, rects.results.y + 2),
+            pane_at(&rects, 50, rects.results.y + 2),
             Some(Pane::Results)
         );
         assert_eq!(pane_at(&rects, 50, 38), None);

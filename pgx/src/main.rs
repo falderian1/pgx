@@ -32,7 +32,13 @@ use pgx_ui::{
     theme::Theme,
     tree, which_key,
 };
-use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect};
+use ratatui::{
+    Frame, Terminal,
+    backend::CrosstermBackend,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+};
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM},
     iterator::Signals,
@@ -69,6 +75,7 @@ struct ConnectOutcome {
     result: Result<(DbConnection, ConnectionConfig), String>,
     prefix: String,
     reconnect: bool,
+    generation: u64,
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -122,7 +129,8 @@ fn spawn_connect(
     read_only: bool,
     prefix: impl Into<String>,
     reconnect: bool,
-) {
+    generation: u64,
+) -> tokio::task::JoinHandle<()> {
     let tx = tx.clone();
     let prefix = prefix.into();
     tokio::spawn(async move {
@@ -131,8 +139,9 @@ fn spawn_connect(
             result,
             prefix,
             reconnect,
+            generation,
         });
-    });
+    })
 }
 
 #[tokio::main]
@@ -169,23 +178,28 @@ async fn real_main() -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, DbEvent)>();
     let (connect_tx, mut connect_rx) = mpsc::unbounded_channel::<ConnectOutcome>();
     let mut session: u64 = 1;
+    let mut connect_generation: u64 = 0;
+    let mut connect_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut copy_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut db: Option<DbConnection> = None;
     let mut connecting = !use_startup_picker;
     if !use_startup_picker {
-        spawn_connect(
+        connect_generation = connect_generation.wrapping_add(1);
+        connect_handle = Some(spawn_connect(
             &connect_tx,
             connection_config.clone(),
             cli_read_only,
             "connect failed",
             false,
-        );
+            connect_generation,
+        ));
     }
 
     let mut state = AppState {
         config_path: Config::path(),
         layout: pgx_ui::layout::LayoutState {
             tree_width: config.tree_width,
-            editor_width: config.editor_width,
+            editor_height: config.editor_height,
             ..Default::default()
         },
         confirm_dangerous: config.confirm_dangerous,
@@ -198,8 +212,19 @@ async fn real_main() -> Result<()> {
         last_connection: config.last_connection.clone(),
         column_widths: config.column_widths.clone(),
         custom_theme: config.custom_theme.clone(),
+        sessions: config.sessions.clone(),
+        recent_export_dirs: config.recent_export_dirs.clone(),
+        recent_files: config.recent_files.clone(),
+        keymap_overrides: config.keymap_overrides.clone(),
+        syntax_hints: config.syntax_hints,
+        connect_label: connection_config.masked(),
         ..AppState::default()
     };
+    state.rebuild_keymap();
+    if let Some(macros_path) = pgx_db::macros::Macros::default_path() {
+        state.macros = pgx_db::macros::Macros::load(&macros_path);
+        state.macros_path = Some(macros_path);
+    }
     // History and snippets load off the event loop before the UI starts;
     // both are small files and failures degrade to empty state.
     if let Some(path) = state.history_path.clone() {
@@ -230,6 +255,8 @@ async fn real_main() -> Result<()> {
     } else {
         "connecting...".into()
     };
+    state.connecting = !use_startup_picker;
+    state.connect_started = (!use_startup_picker).then(std::time::Instant::now);
     let theme = if config.theme == "custom" {
         config.custom_theme.clone().unwrap_or_default()
     } else {
@@ -279,7 +306,14 @@ async fn real_main() -> Result<()> {
             }
         }
         while let Ok(outcome) = connect_rx.try_recv() {
+            if outcome.generation != connect_generation {
+                continue;
+            }
             connecting = false;
+            connect_handle = None;
+            state.connecting = false;
+            state.connect_started = None;
+            state.pending_cancel_connect = false;
             match outcome.result {
                 Ok((connection, config)) => {
                     if let Some(old) = db.as_ref() {
@@ -339,12 +373,20 @@ async fn real_main() -> Result<()> {
             state.dirty = true;
         }
 
+        if state.connecting {
+            state.dirty = true;
+        }
         if state.dirty {
             terminal.draw(|frame| draw(frame, &state))?;
             state.dirty = false;
         }
 
-        if ct_event::poll(Duration::from_millis(200))? {
+        let poll_ms = if notify_rx.is_some() || state.connecting {
+            50
+        } else {
+            200
+        };
+        if ct_event::poll(Duration::from_millis(poll_ms))? {
             let event = ct_event::read()?;
             if matches!(
                 &event,
@@ -402,12 +444,12 @@ async fn real_main() -> Result<()> {
                 if let Some(clipboard_text) = state.pending_clipboard.take()
                     && !clipboard_text.is_empty()
                 {
-                    // arboard for the local session; OSC 52 escape for SSH
-                    // sessions where no clipboard server exists.
-                    let copied = clipboard
-                        .as_mut()
-                        .map(|clip| clip.set_text(clipboard_text.clone()).is_ok())
-                        .unwrap_or(false);
+                    // Prefer wl-copy on Wayland, then arboard for local X11,
+                    // then OSC 52 for SSH sessions with no clipboard daemon.
+                    let copied = (wayland_session() && wl_copy(&clipboard_text))
+                        || clipboard
+                            .as_mut()
+                            .is_some_and(|clip| clip.set_text(clipboard_text.clone()).is_ok());
                     if !copied {
                         osc52_copy(&clipboard_text);
                     }
@@ -423,7 +465,7 @@ async fn real_main() -> Result<()> {
         }
 
         if let Some(channels) = state.pending_listen.take() {
-            match pgx_db::notify::start(&connection_config, &channels).await {
+            match pgx_db::notify::start(&connection_config, &channels) {
                 Ok((receiver, task)) => {
                     if let Some(previous) = notify_task.take() {
                         previous.abort();
@@ -464,6 +506,22 @@ async fn real_main() -> Result<()> {
             }
         }
 
+        if state.pending_cancel_connect {
+            state.pending_cancel_connect = false;
+            if connecting {
+                if let Some(task) = connect_handle.take() {
+                    task.abort();
+                }
+                connect_generation = connect_generation.wrapping_add(1);
+                connecting = false;
+                state.connecting = false;
+                state.connect_started = None;
+                state.connect_label.clear();
+                state.status_message = "connect cancelled".into();
+                state.dirty = true;
+            }
+        }
+
         if state.pending_reconnect {
             state.pending_reconnect = false;
             if connecting {
@@ -471,9 +529,20 @@ async fn real_main() -> Result<()> {
                 state.dirty = true;
             } else {
                 connecting = true;
+                connect_generation = connect_generation.wrapping_add(1);
                 let config = connection_config.clone();
                 let read_only = state.read_only;
-                spawn_connect(&connect_tx, config, read_only, "reconnect failed", true);
+                state.connecting = true;
+                state.connect_started = Some(std::time::Instant::now());
+                state.connect_label = config.masked();
+                connect_handle = Some(spawn_connect(
+                    &connect_tx,
+                    config,
+                    read_only,
+                    "reconnect failed",
+                    true,
+                    connect_generation,
+                ));
                 state.status_message = "reconnecting...".into();
                 state.dirty = true;
             }
@@ -485,15 +554,20 @@ async fn real_main() -> Result<()> {
                 state.dirty = true;
             } else {
                 connecting = true;
+                connect_generation = connect_generation.wrapping_add(1);
                 let config = entry.to_config();
                 let read_only = state.read_only;
-                spawn_connect(
+                state.connecting = true;
+                state.connect_started = Some(std::time::Instant::now());
+                state.connect_label = format!("{} ({})", entry.name, entry.handle());
+                connect_handle = Some(spawn_connect(
                     &connect_tx,
                     config,
                     read_only,
                     format!("connect failed: {}", entry.name),
                     false,
-                );
+                    connect_generation,
+                ));
                 state.status_message = format!("connecting {}", entry.name);
                 state.dirty = true;
             }
@@ -507,8 +581,19 @@ async fn real_main() -> Result<()> {
                 match ConnectionConfig::from_target(&url, Some(&connection_config)) {
                     Ok(parsed) => {
                         connecting = true;
+                        connect_generation = connect_generation.wrapping_add(1);
                         let read_only = state.read_only;
-                        spawn_connect(&connect_tx, parsed, read_only, "connect failed", false);
+                        state.connecting = true;
+                        state.connect_started = Some(std::time::Instant::now());
+                        state.connect_label = parsed.masked();
+                        connect_handle = Some(spawn_connect(
+                            &connect_tx,
+                            parsed,
+                            read_only,
+                            "connect failed",
+                            false,
+                            connect_generation,
+                        ));
                         state.status_message = "connecting...".into();
                         state.dirty = true;
                     }
@@ -709,6 +794,206 @@ async fn real_main() -> Result<()> {
                 state.status_message = "not connected".into();
                 state.dirty = true;
             }
+        }
+
+        if state.pending_cancel_copy {
+            state.pending_cancel_copy = false;
+            if let Some(task) = copy_handle.take() {
+                task.abort();
+            }
+            state.copy_running = false;
+            state.status_message = "copy cancelled".into();
+            state.toasts.show("copy cancelled", 10);
+            state.dirty = true;
+        }
+
+        if let Some(request) = state.pending_copy.take() {
+            if state.read_only && request.direction == action::CopyDirection::Import {
+                state.status_message = r"read-only: \copy import rejected".into();
+                state.toasts.show(r"read-only: \copy import rejected", 20);
+                state.dirty = true;
+            } else if let Some(connection) = db.as_ref() {
+                let connection = connection.clone();
+                let sender = EventSender {
+                    session,
+                    tx: tx.clone(),
+                };
+                state.copy_running = true;
+                copy_handle = Some(tokio::spawn(async move {
+                    let path = std::path::PathBuf::from(&request.path);
+                    let result = match request.direction {
+                        action::CopyDirection::Import => {
+                            let columns: Vec<String> = request
+                                .columns
+                                .split(',')
+                                .map(|column| column.trim().to_owned())
+                                .filter(|column| !column.is_empty())
+                                .collect();
+                            pgx_db::copy::copy_from_file(
+                                &connection,
+                                &request.table,
+                                &path,
+                                request.format,
+                                &columns,
+                            )
+                            .await
+                            .map_err(|error| error.message())
+                            .map(|count| format!("imported {count} bytes into {}", request.table))
+                        }
+                        action::CopyDirection::Export => {
+                            let query = format!("SELECT * FROM {}", request.table);
+                            match request.format {
+                                pgx_db::export::Format::Csv | pgx_db::export::Format::Tsv => {
+                                    pgx_db::copy::copy_query_to_file(
+                                        &connection,
+                                        &query,
+                                        &path,
+                                        request.format,
+                                    )
+                                    .await
+                                    .map_err(|error| error.message())
+                                    .map(|chunks| {
+                                        format!(
+                                            "exported {} to {} ({chunks} chunks)",
+                                            request.table, request.path
+                                        )
+                                    })
+                                }
+                                format => connection
+                                    .run(&query, 50_000)
+                                    .await
+                                    .map_err(|error| error.message())
+                                    .and_then(|sets| {
+                                        let set = sets.first().cloned().unwrap_or_else(|| {
+                                            let mut set = ResultSet::new(
+                                                query.clone(),
+                                                std::time::Duration::ZERO,
+                                            );
+                                            set.columns = vec!["result".into()];
+                                            set
+                                        });
+                                        std::fs::File::create(&path)
+                                            .map_err(|error| error.to_string())
+                                            .and_then(|mut file| {
+                                                let table = request.table.clone();
+                                                if format == pgx_db::export::Format::Sql {
+                                                    pgx_db::export::write_inserts_as(
+                                                        &mut file, &table, &set,
+                                                    )
+                                                    .map_err(|error| error.to_string())
+                                                } else {
+                                                    pgx_db::export::write_set(
+                                                        &mut file, &set, format,
+                                                    )
+                                                    .map_err(|error| error.to_string())
+                                                }
+                                            })
+                                            .map(|()| {
+                                                format!(
+                                                    "exported {} rows to {}",
+                                                    set.rows.len(),
+                                                    request.path
+                                                )
+                                            })
+                                    }),
+                            }
+                        }
+                    };
+                    let event = match result {
+                        Ok(message) => DbEvent::CopyDone { ok: true, message },
+                        Err(message) => DbEvent::CopyDone { ok: false, message },
+                    };
+                    let _ = sender.send(event);
+                }));
+                state.dirty = true;
+            } else {
+                state.status_message = "not connected".into();
+                state.dirty = true;
+            }
+        }
+
+        if let Some(entry) = state.pending_conn_test.take() {
+            let sender = EventSender {
+                session,
+                tx: tx.clone(),
+            };
+            tokio::spawn(async move {
+                let name = entry.name.clone();
+                let result = connect_task(entry.to_config(), true).await;
+                let event = match result {
+                    Ok(_) => DbEvent::ConnTestResult {
+                        name,
+                        ok: true,
+                        message: format!("{} reachable · read-only probe closed", entry.handle()),
+                    },
+                    Err(error) => DbEvent::ConnTestResult {
+                        name,
+                        ok: false,
+                        message: error,
+                    },
+                };
+                let _ = sender.send(event);
+            });
+            state.dirty = true;
+        }
+
+        if let Some(request) = state.pending_schema_diff.take() {
+            let resolve = |value: &str| -> Result<(ConnectionConfig, String), String> {
+                if let Some(entry) = state.connections.get(value) {
+                    Ok((entry.to_config(), entry.name.clone()))
+                } else {
+                    let config = ConnectionConfig::from_target(value, Some(&connection_config))
+                        .map_err(|error| error.message())?;
+                    let label = config.masked();
+                    Ok((config, label))
+                }
+            };
+            match (resolve(&request.left), resolve(&request.right)) {
+                (Ok((left_config, left_label)), Ok((right_config, right_label))) => {
+                    let sender = EventSender {
+                        session,
+                        tx: tx.clone(),
+                    };
+                    tokio::spawn(async move {
+                        let event = match (
+                            connect_task(left_config, true).await,
+                            connect_task(right_config, true).await,
+                        ) {
+                            (Ok((left_conn, _)), Ok((right_conn, _))) => {
+                                match (
+                                    left_conn.load_schema_snapshot().await,
+                                    right_conn.load_schema_snapshot().await,
+                                ) {
+                                    (Ok(left), Ok(right)) => {
+                                        let text = pgx_db::schema_diff::diff(
+                                            &left,
+                                            &right,
+                                            &left_label,
+                                            &right_label,
+                                        );
+                                        DbEvent::SchemaDiff { ok: true, text }
+                                    }
+                                    (Err(error), _) | (_, Err(error)) => DbEvent::SchemaDiff {
+                                        ok: false,
+                                        text: error.message(),
+                                    },
+                                }
+                            }
+                            (Err(error), _) | (_, Err(error)) => DbEvent::SchemaDiff {
+                                ok: false,
+                                text: error,
+                            },
+                        };
+                        let _ = sender.send(event);
+                    });
+                    state.status_message = "loading schema diff".into();
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    state.status_message = format!("schema diff failed: {error}");
+                    state.toasts.show(&state.status_message.clone(), 25);
+                }
+            }
+            state.dirty = true;
         }
 
         if let Some(request) = state.pending_run.take() {
@@ -1082,6 +1367,36 @@ fn run_editor(text: &str, path: &std::path::Path, editor: &str) -> Result<Option
     outcome
 }
 
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+/// Copy through `wl-copy` on Wayland; returns false when it is unavailable
+/// or fails so the caller can fall back to arboard or OSC 52.
+fn wl_copy(text: &str) -> bool {
+    wl_copy_with("wl-copy", text)
+}
+
+fn wl_copy_with(program: &str, text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new(program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let wrote = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    let succeeded = child.wait().is_ok_and(|status| status.success());
+    wrote && succeeded
+}
+
 /// OSC 52 clipboard escape: works over SSH where no clipboard daemon runs.
 ///
 /// Emits `CSI 52;c;<base64>;BEL` on stdout. Terminals that do not support
@@ -1254,9 +1569,9 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
     let tab_hint = if state.connected {
         let handle = pgx_ui::pages::handle_from_label(&state.connection_label);
         let short: String = handle.chars().take(22).collect();
-        format!("{short} · Space w")
+        format!("{short} · Space w closes tab")
     } else {
-        "Space w close".to_owned()
+        "Space w closes tab".to_owned()
     };
 
     if state.help_open {
@@ -1283,33 +1598,6 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         return;
     }
 
-    // EXPLAIN viewer: when the current result is a single-column detail
-    // set whose header mentions a plan, render the plan tree instead.
-    if state.grid.inspecting
-        && let Some(set) = state.active_set()
-        && set.columns.len() == 1
-    {
-        let text: String = set
-            .rows
-            .iter()
-            .filter_map(|row| row.first().and_then(|cell| cell.clone()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.contains("cost=") {
-            let lines = pgx_ui::explain::build(&text);
-            let slow = pgx_ui::explain::slowest(&lines);
-            pgx_ui::explain::render_scrolled(
-                frame,
-                frame.area(),
-                &lines,
-                slow,
-                theme,
-                state.grid.row,
-            );
-            return;
-        }
-    }
-
     pgx_ui::pages::render_tabs(frame, rects.tabs, state.page, theme);
 
     match state.page {
@@ -1323,7 +1611,12 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
                 state.error_caret,
                 state.focus == Pane::Editor,
             );
-            let meta = match state.results.first() {
+            let meta = match state
+                .results
+                .get(state.result_index)
+                .or_else(|| state.results.first())
+                .or(state.results.last())
+            {
                 Some(set) => {
                     format!("{} rows · {} ms", set.rows.len(), set.elapsed.as_millis())
                 }
@@ -1353,9 +1646,33 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
                         x: rects.results.x + 2,
                         y: rects.results.y + 2,
                         width: rects.results.width.saturating_sub(4).min(70),
-                        height: rects.results.height.saturating_sub(4).min(16),
+                        height: rects.results.height.saturating_sub(4),
                     };
-                    results::render_inspector(frame, popup, set, &state.grid, theme);
+                    let plan_text = if set.columns.len() == 1 {
+                        let text: String = set
+                            .rows
+                            .iter()
+                            .filter_map(|row| row.first().and_then(|cell| cell.clone()))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        text.contains("cost=").then_some(text)
+                    } else {
+                        None
+                    };
+                    if let Some(text) = plan_text {
+                        let lines = pgx_ui::explain::build(&text);
+                        let slow = pgx_ui::explain::slowest(&lines);
+                        pgx_ui::explain::render_scrolled(
+                            frame,
+                            popup,
+                            &lines,
+                            slow,
+                            theme,
+                            state.grid.detail_scroll,
+                        );
+                    } else {
+                        results::render_inspector(frame, popup, set, &state.grid, theme);
+                    }
                 }
             } else {
                 use ratatui::{
@@ -1537,7 +1854,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
                 pgx_ui::pages::SettingsView {
                     theme_name: &state.theme_name,
                     tree_width: state.layout.tree_width,
-                    editor_width: state.layout.editor_width,
+                    editor_height: state.layout.editor_height,
                     read_only: state.read_only,
                     confirm_dangerous: state.confirm_dangerous,
                     zebra: state.grid.zebra,
@@ -1601,6 +1918,21 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
     }
     details.push(conn_short.as_str());
     details.push(state.status_message.as_str());
+    let macro_badge = state
+        .macro_recording
+        .as_ref()
+        .map(|recording| format!("REC {}", recording.name));
+    if let Some(badge) = macro_badge.as_deref() {
+        details.push(badge);
+    }
+    let notify_badge =
+        (state.notifications_unseen > 0).then(|| format!("notify {}", state.notifications_unseen));
+    if let Some(badge) = notify_badge.as_deref() {
+        details.push(badge);
+    }
+    if state.copy_running {
+        details.push("copy running");
+    }
     let right: String = match state.page {
         pgx_ui::pages::Page::Sql => {
             if state.focus == Pane::Results {
@@ -1635,7 +1967,35 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         &details,
         &right,
     );
-    pgx_ui::hints::render(frame, rects.hint, state.context_hints(), theme);
+    let hint_line: String;
+    let hint_text = if state.syntax_hints
+        && state.page == pgx_ui::pages::Page::Sql
+        && state.focus == Pane::Editor
+        && state.mode != action::Mode::Command
+        && state.export_dialog.is_none()
+        && state.copy_wizard.is_none()
+        && state.snippet_manager.is_none()
+        && state.keymap_editor.is_none()
+        && state.macro_manager.is_none()
+        && state.pending_confirm.is_none()
+    {
+        let head = state.editor.selection.head();
+        let before = state.editor.buffer.slice(0, head);
+        let base = state.context_hints().to_owned();
+        match pgx_edit::syntax::hint(&before) {
+            Some(suggestion) => {
+                hint_line = format!("{base} · hint: {suggestion}");
+                hint_line.as_str()
+            }
+            None => {
+                hint_line = base;
+                hint_line.as_str()
+            }
+        }
+    } else {
+        state.context_hints()
+    };
+    pgx_ui::hints::render(frame, rects.hint, hint_text, theme);
     let (command_active, command_prompt, command_buffer) =
         if let Some(prompt) = &state.data_edit_prompt {
             (true, format!("{}: ", prompt.column), state.command.as_str())
@@ -1717,6 +2077,46 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         }
     }
 
+    if state.connecting && area.width >= 20 && area.height >= 6 {
+        let width = 72.min(area.width.saturating_sub(4));
+        let height = 3.min(area.height.saturating_sub(2));
+        let x = area.x + (area.width.saturating_sub(width)) / 2;
+        let y = rects.tabs.y + rects.tabs.height;
+        let banner = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        frame.render_widget(ratatui::widgets::Clear, banner);
+        let spinner = ["◐", "◓", "◑", "◒"][(state
+            .connect_started
+            .map(|started| started.elapsed().as_millis() / 120)
+            .unwrap_or(0)
+            % 4) as usize];
+        let elapsed = state
+            .connect_started
+            .map(|started| started.elapsed().as_secs())
+            .unwrap_or(0);
+        let label = if state.connect_label.is_empty() {
+            "server"
+        } else {
+            state.connect_label.as_str()
+        };
+        let message = format!("connecting to {label} {elapsed}s · Esc cancel");
+        let widget = ratatui::widgets::Paragraph::new(Line::from(vec![
+            Span::styled(format!(" {spinner} "), Style::new().fg(theme.accent())),
+            Span::styled(message, Style::new().fg(theme.foreground())),
+        ]))
+        .block(
+            ratatui::widgets::Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .border_style(Style::new().fg(theme.accent()))
+                .style(Style::new().bg(theme.background())),
+        );
+        frame.render_widget(widget, banner);
+    }
+
     if state.connection_lost && area.width >= 20 && area.height >= 6 {
         let width = 72.min(area.width.saturating_sub(4));
         let height = 3.min(area.height.saturating_sub(2));
@@ -1759,6 +2159,306 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         frame.render_widget(widget, banner);
     }
 
+    if let Some(request) = &state.pending_confirm {
+        let danger = crate::guard::classify(&request.sql)
+            .map(|danger| format!("{danger:?}"))
+            .unwrap_or_else(|| "flagged statement".into());
+        let summary: String = request.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clipped: String = summary.chars().take(180).collect();
+        let lines = vec![
+            Line::from(Span::styled(
+                format!("⚠ {danger}"),
+                Style::new()
+                    .fg(theme.error())
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(clipped),
+            Line::from(""),
+            Line::from(Span::styled(
+                "This statement may affect many rows or remove schema objects.",
+                Style::new().fg(theme.muted()),
+            )),
+        ];
+        pgx_ui::modal::render(
+            frame,
+            frame.area(),
+            "confirm dangerous statement",
+            "y / Enter run · n / Esc cancel",
+            lines,
+            76,
+            12,
+            theme,
+        );
+    }
+
+    if let Some(dialog) = &state.export_dialog {
+        let width = 72.min(area.width.saturating_sub(8));
+        let inner = usize::from(width.saturating_sub(4));
+        let mut lines = vec![
+            pgx_ui::modal::selectable_line(
+                if dialog.field == 0 { ">" } else { " " },
+                &format!("format: {}", dialog.format.label()),
+                dialog.field == 0,
+                inner,
+                theme,
+            ),
+            pgx_ui::modal::selectable_line(
+                if dialog.field == 1 { ">" } else { " " },
+                &format!("path: {}▌", dialog.path),
+                dialog.field == 1,
+                inner,
+                theme,
+            ),
+            Line::from(Span::styled(
+                "recent directories:",
+                Style::new().fg(theme.muted()),
+            )),
+        ];
+        if state.recent_export_dirs.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (none yet)",
+                Style::new().fg(theme.muted()),
+            )));
+        } else {
+            for (index, dir) in state.recent_export_dirs.iter().rev().take(5).enumerate() {
+                let selected = dialog.field == 2
+                    && state
+                        .recent_export_dirs
+                        .len()
+                        .saturating_sub(1)
+                        .saturating_sub(index)
+                        == dialog.recent_selected;
+                lines.push(pgx_ui::modal::selectable_line(
+                    if selected { ">" } else { " " },
+                    dir,
+                    selected,
+                    inner,
+                    theme,
+                ));
+            }
+        }
+        pgx_ui::modal::render(
+            frame,
+            frame.area(),
+            "export results",
+            "Tab field · ←/→ value · Enter export · Esc cancel",
+            lines,
+            72,
+            12,
+            theme,
+        );
+    }
+
+    if let Some(wizard) = &state.copy_wizard {
+        let width = 78.min(area.width.saturating_sub(8));
+        let inner = usize::from(width.saturating_sub(4));
+        let direction = match wizard.direction {
+            action::CopyDirection::Import => "import (file → table)",
+            action::CopyDirection::Export => "export (table → file)",
+        };
+        let field_line = |index: usize, label: &str, value: &str| {
+            pgx_ui::modal::selectable_line(
+                if wizard.field == index { ">" } else { " " },
+                &format!("{label}: {value}"),
+                wizard.field == index,
+                inner,
+                theme,
+            )
+        };
+        let mut lines = vec![
+            field_line(0, "direction (i/e)", direction),
+            field_line(1, "format (f)", wizard.format.label()),
+            field_line(2, "table", &format!("{}▌", wizard.table)),
+            field_line(3, "path", &format!("{}▌", wizard.path)),
+            field_line(
+                4,
+                "columns (optional mapping)",
+                &format!("{}▌", wizard.columns),
+            ),
+            Line::from(Span::styled("preview:", Style::new().fg(theme.muted()))),
+        ];
+        for preview in wizard.preview.iter().take(8) {
+            let text: String = preview.chars().take(inner).collect();
+            lines.push(Line::from(text));
+        }
+        pgx_ui::modal::render(
+            frame,
+            frame.area(),
+            "copy wizard",
+            "Tab field · i/e direction · f format · Enter run · Esc cancel",
+            lines,
+            78,
+            16,
+            theme,
+        );
+    }
+
+    if let Some(manager) = &state.snippet_manager {
+        let width = 74.min(area.width.saturating_sub(8));
+        let inner = usize::from(width.saturating_sub(4));
+        let (lines, title, hint) = if let Some(edit) = &manager.editing {
+            let field = |index: usize, label: &str, value: &str| {
+                pgx_ui::modal::selectable_line(
+                    if edit.field == index { ">" } else { " " },
+                    &format!("{label}: {value}▌"),
+                    edit.field == index,
+                    inner,
+                    theme,
+                )
+            };
+            (
+                vec![
+                    field(0, "name", &edit.name),
+                    field(1, "body", &edit.body),
+                    field(2, "description", &edit.description),
+                ],
+                if edit.original.is_some() {
+                    "edit snippet"
+                } else {
+                    "new snippet"
+                },
+                "Tab field · Enter save · Esc cancel",
+            )
+        } else {
+            let names = state.snippet_names();
+            let mut lines = Vec::new();
+            if names.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  no snippets yet — press n to create",
+                    Style::new().fg(theme.muted()),
+                )));
+            }
+            for (index, name) in names.iter().enumerate() {
+                let selected = index == manager.selected.min(names.len().saturating_sub(1));
+                lines.push(pgx_ui::modal::selectable_line(
+                    if selected { ">" } else { " " },
+                    name,
+                    selected,
+                    inner,
+                    theme,
+                ));
+            }
+            (
+                lines,
+                "snippet manager",
+                "j/k select · Enter/e edit · n new · d delete · Esc close",
+            )
+        };
+        pgx_ui::modal::render(frame, frame.area(), title, hint, lines, 74, 14, theme);
+    }
+
+    if let Some(editor) = &state.keymap_editor {
+        let entries = state.keymap_entries();
+        let width = 78.min(area.width.saturating_sub(8));
+        let inner = usize::from(width.saturating_sub(4));
+        let status_style = Style::new().fg(if editor.conflict.is_some() {
+            theme.error()
+        } else {
+            theme.accent()
+        });
+        let status_text = if editor.capturing {
+            format!(
+                "capturing: {}",
+                if editor.captured.is_empty() {
+                    "(press keys)".to_owned()
+                } else {
+                    editor
+                        .captured
+                        .iter()
+                        .map(pgx_edit::keymap::key_label)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+            )
+        } else {
+            editor.message.clone()
+        };
+        let mut lines = vec![Line::from(Span::styled(status_text, status_style))];
+        if let Some(conflict) = &editor.conflict {
+            lines.push(Line::from(Span::styled(
+                format!(" ⚠ {conflict}"),
+                Style::new().fg(theme.error()),
+            )));
+        }
+        let start = editor.selected.saturating_sub(6);
+        for (index, (id, keys, _)) in entries.iter().enumerate().skip(start).take(12) {
+            let selected = index == editor.selected;
+            let keys = keys
+                .iter()
+                .map(pgx_edit::keymap::key_label)
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(pgx_ui::modal::selectable_line(
+                if selected { ">" } else { " " },
+                &format!("{id}  [{keys}]"),
+                selected,
+                inner,
+                theme,
+            ));
+        }
+        pgx_ui::modal::render(
+            frame,
+            frame.area(),
+            "keymap editor",
+            "j/k move · Enter rebind · x restore default · r reset all · Esc close",
+            lines,
+            78,
+            18,
+            theme,
+        );
+    }
+
+    if let Some(manager) = &state.macro_manager {
+        let width = 74.min(area.width.saturating_sub(8));
+        let inner = usize::from(width.saturating_sub(4));
+        let names = state.macro_names();
+        let mut lines = vec![Line::from(Span::styled(
+            if let Some(recording) = &state.macro_recording {
+                format!(
+                    "● recording {} ({} bytes) — r to stop",
+                    recording.name,
+                    recording.body.len()
+                )
+            } else {
+                "not recording — r starts :macro record".into()
+            },
+            Style::new().fg(theme.accent()),
+        ))];
+        if names.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  no macros yet — record or :macro add",
+                Style::new().fg(theme.muted()),
+            )));
+        }
+        for (index, name) in names.iter().enumerate() {
+            let selected = index == manager.selected.min(names.len().saturating_sub(1));
+            let body_preview = state
+                .macros
+                .get(name)
+                .map(|entry| entry.body.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            let clipped: String = body_preview.chars().take(40).collect();
+            lines.push(pgx_ui::modal::selectable_line(
+                if selected { ">" } else { " " },
+                &format!("{name}  {clipped}"),
+                selected,
+                inner,
+                theme,
+            ));
+        }
+        pgx_ui::modal::render(
+            frame,
+            frame.area(),
+            "macro manager",
+            "j/k select · Enter play · r record/stop · d delete · Esc close",
+            lines,
+            74,
+            16,
+            theme,
+        );
+    }
+
     pgx_ui::context_menu::render(frame, frame.area(), &state.context, theme);
 
     pgx_ui::toast::render(frame, frame.area(), &state.toasts, theme);
@@ -1766,7 +2466,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
     // The Space which-key menu has the highest z-index: draw it last so no
     // completion, picker, context menu, toast or page widget covers it.
     if !state.key_prefix.is_empty() || state.space_prefix {
-        let height = 18.min(area.height.saturating_sub(3));
+        let height = 20.min(area.height.saturating_sub(3));
         let width = 42.min(area.width.saturating_sub(2));
         let x = area.x + area.width.saturating_sub(width + 1);
         // Keep the hint, status and command lines visible below the menu.
@@ -1817,12 +2517,33 @@ fn install_signal_hook() -> Arc<AtomicBool> {
 mod tests {
     use super::{
         clamp_popup, connect_task, interpolated_sql_is_write, positional_url, pset_export_format,
-        run_editor, termination_signals, tick_toasts,
+        run_editor, termination_signals, tick_toasts, wl_copy_with,
     };
     use crate::action::AppState;
     use pgx_db::{config::ConnectionConfig, export::Format, meta::Vars};
     use ratatui::layout::Rect;
     use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+
+    #[test]
+    fn wl_copy_pipes_text_and_reports_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pgx-wl-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("out.txt");
+        let script = dir.join("wl-copy");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat > '{}'\n", output.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(wl_copy_with(script.to_str().unwrap(), "a\nb"));
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "a\nb");
+        assert!(!wl_copy_with("pgx-no-such-wl-copy", "x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn positional_url_skips_read_only_flag() {

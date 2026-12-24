@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, SessionSnapshot, SessionTab};
 use pgx_db::{
     catalog::CatalogNode,
     completion::{CatalogSnapshot, CompletionKind, keyword_items},
@@ -6,6 +6,7 @@ use pgx_db::{
     exec::DbEvent,
     grid,
     history::{History, HistoryEntry, mask_secrets},
+    macros::Macros,
     meta::Vars,
     result::ResultSet,
     snippets::Snippets,
@@ -20,7 +21,7 @@ use pgx_edit::{
     motion::Motion,
 };
 use pgx_ui::completion::CompletionState;
-use pgx_ui::layout::{LayoutState, Pane};
+use pgx_ui::layout::{Divider, LayoutState, Pane};
 use pgx_ui::pages::{CONN_NAME, CONN_SAVE_ROW, CONN_URL, ConnectionForm, Page, PanelTab};
 use pgx_ui::picker::{PickerItem, PickerState};
 
@@ -126,6 +127,90 @@ pub struct DataEditPrompt {
     pub key_value: Option<String>,
 }
 
+/// Portable UI config bundle for `:config export`/`:config import`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct PortableConfig {
+    #[serde(default)]
+    pub keymap_overrides: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub macros: Macros,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportDialog {
+    pub format: pgx_db::export::Format,
+    pub path: String,
+    pub field: usize,
+    pub recent_selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnippetEdit {
+    pub original: Option<String>,
+    pub field: usize,
+    pub name: String,
+    pub body: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnippetManagerState {
+    pub selected: usize,
+    pub editing: Option<SnippetEdit>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeymapEditorState {
+    pub selected: usize,
+    pub capturing: bool,
+    pub captured: Vec<Key>,
+    pub conflict: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MacroManagerState {
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyDirection {
+    Import,
+    Export,
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyWizardState {
+    pub direction: CopyDirection,
+    pub format: pgx_db::export::Format,
+    pub table: String,
+    pub path: String,
+    pub columns: String,
+    pub field: usize,
+    pub preview: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyRequest {
+    pub direction: CopyDirection,
+    pub format: pgx_db::export::Format,
+    pub table: String,
+    pub path: String,
+    pub columns: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MacroRecording {
+    pub name: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SchemaDiffRequest {
+    pub left: String,
+    pub right: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     Focus(Pane),
@@ -139,14 +224,64 @@ pub enum Action {
     CommandSubmit,
     ResizeTree(f32),
     ResizeEditor(f32),
+    LayoutDragStart(Divider),
+    LayoutDragEnd,
     EditorKey(Key),
     EditorScroll(i16),
     EditorScrollHorizontal(i16),
-    EditorPointer { index: usize, extend: bool },
+    EditorPointer {
+        index: usize,
+        extend: bool,
+    },
     EditorCommand(Command),
     SpacePrefix,
     Run(bool),
+    #[allow(dead_code)]
     RunConfirmed,
+    ConfirmDangerous,
+    CancelDangerous,
+    CancelConnect,
+    ExportDialogOpen(pgx_db::export::Format),
+    ExportDialogField(bool),
+    ExportDialogValue(bool),
+    ExportDialogChar(char),
+    ExportDialogBackspace,
+    ExportDialogRecent(bool),
+    ExportDialogSubmit,
+    ExportDialogCancel,
+    CopyWizardOpen,
+    CopyWizardField(bool),
+    CopyWizardChar(char),
+    CopyWizardBackspace,
+    CopyWizardCycleDirection,
+    CopyWizardCycleFormat,
+    CopyWizardSubmit,
+    CopyWizardCancel,
+    CancelCopy,
+    SnippetManagerOpen,
+    SnippetManagerMove(bool),
+    SnippetManagerNew,
+    SnippetManagerEdit,
+    SnippetManagerDelete,
+    SnippetManagerField(bool),
+    SnippetManagerChar(char),
+    SnippetManagerBackspace,
+    SnippetManagerSave,
+    SnippetManagerCancel,
+    KeymapEditorOpen,
+    KeymapEditorMove(bool),
+    KeymapEditorCaptureStart,
+    KeymapEditorCaptureKey(Key),
+    KeymapEditorClear,
+    KeymapEditorReset,
+    KeymapEditorCancel,
+    MacroManagerOpen,
+    MacroManagerMove(bool),
+    MacroManagerPlay,
+    MacroManagerDelete,
+    MacroManagerRecordToggle,
+    MacroManagerCancel,
+    MacroStop,
     HelpOpen,
     HelpClose,
     HelpTab(pgx_ui::help::HelpTab),
@@ -168,10 +303,17 @@ pub enum Action {
     NotificationsFilterSubmit,
     NotificationsFilterCancel,
     NotificationsClear,
-    GridMove { drow: i32, dcol: i32 },
+    GridMove {
+        drow: i32,
+        dcol: i32,
+    },
     GridGoto(bool),
+    GridScroll(i32),
+    GridViewportScroll(i32),
+    GridToggleCollapse,
     GridColumn(bool),
     GridSort,
+    GridSortReset,
     GridPrefix,
     GridSearchStart,
     GridSearchChar(char),
@@ -184,12 +326,26 @@ pub enum Action {
     GridToggleFilterOnly,
     GridToggleRowNumbers,
     GridAutoFitColumn(usize),
-    GridPointer { row: usize, col: usize },
-    GridResize { col: usize, delta: i16 },
+    GridDragStart(usize),
+    GridDragEnd,
+    GridPointer {
+        row: usize,
+        col: usize,
+    },
+    GridSetPointer {
+        set: usize,
+        row: usize,
+        col: usize,
+    },
+    GridResize {
+        col: usize,
+        delta: i16,
+    },
     PickerOpenColumns,
     PickerOpenPlans,
     PickerOpenPinned,
     PickerOpenThemes,
+    PickerOpenRecentFiles,
     PickerOpenStartup,
     GridPinResult,
     DataEditCell,
@@ -214,9 +370,14 @@ pub enum Action {
     PagerSearchBackspace,
     PagerSearchSubmit,
     PagerSearchCancel,
+    PagerSearchToggleRegex,
+    PagerSearchToggleCase,
     PagerNextMatch(bool),
     GridInspect(bool),
-    ContextOpen { x: u16, y: u16 },
+    ContextOpen {
+        x: u16,
+        y: u16,
+    },
     ContextMove(bool),
     ContextSelect(usize),
     ContextAccept,
@@ -224,10 +385,17 @@ pub enum Action {
     EditorSelectWord(usize),
     SetTheme(String),
     ExportTo(pgx_db::export::Format, String),
-    TreeMove { down: bool },
-    TreeGoto { end: bool },
+    TreeMove {
+        down: bool,
+    },
+    TreeGoto {
+        end: bool,
+    },
     TreePrefix,
-    TreePointer { index: usize },
+    TreePointer {
+        index: usize,
+    },
+    TreeViewportScroll(i16),
     TreeScrollHorizontal(i16),
     TreeToggle,
     TreeFilterStart,
@@ -248,7 +416,10 @@ pub enum Action {
     PickerCancel,
     SchemaMapOpen,
     SchemaMapClose,
-    SchemaMapPan { dx: i16, dy: i16 },
+    SchemaMapPan {
+        dx: i16,
+        dy: i16,
+    },
     SchemaMapZoom(i8),
     SchemaMapReset,
     SchemaMapFit,
@@ -256,9 +427,16 @@ pub enum Action {
     SchemaMapToggleEdgeLabels,
     SchemaMapToggleLayout,
     SchemaMapOpenInTree,
-    SchemaMapDrag { x: u16, y: u16 },
+    SchemaMapDrag {
+        x: u16,
+        y: u16,
+    },
     SchemaMapDragEnd,
-    SchemaContextOpen { x: u16, y: u16, table: usize },
+    SchemaContextOpen {
+        x: u16,
+        y: u16,
+        table: usize,
+    },
     SchemaMapSelect(usize),
     SchemaMapStep(i32),
     SchemaMapSelectEdge(bool),
@@ -295,6 +473,10 @@ pub enum Action {
     ConnNew,
     ConnEdit,
     ConnDelete,
+    ConnDuplicate,
+    ConnRename,
+    ConnTest,
+    ConnCopyHandle,
     ConnFormMove(bool),
     ConnFormSelect(usize),
     ConnFormStartTyping,
@@ -347,6 +529,11 @@ pub struct AppState {
     pub result_index: usize,
     pub grid: GridState,
     pub grid_prefix: bool,
+    /// Column currently being resize-dragged, so the target border does not
+    /// shift under the pointer as the width changes.
+    pub grid_drag_col: Option<usize>,
+    /// Split divider currently being dragged, so fast pointer moves stay glued.
+    pub layout_drag: Option<Divider>,
     pub grid_searching: bool,
     pub pending_clipboard: Option<String>,
     pub error_caret: Option<usize>,
@@ -377,6 +564,10 @@ pub struct AppState {
     pub notifications_filtering: bool,
     pub toasts: pgx_ui::toast::ToastState,
     pub pending_connect: Option<String>,
+    pub connecting: bool,
+    pub connect_started: Option<std::time::Instant>,
+    pub connect_label: String,
+    pub pending_cancel_connect: bool,
     pub pending_cancel: bool,
     pub vars: Vars,
     pub tree: TreeState,
@@ -392,6 +583,25 @@ pub struct AppState {
     pub column_widths: BTreeMap<String, Vec<usize>>,
     pub custom_theme: Option<pgx_ui::theme::Theme>,
     pub theme_preview_original: Option<String>,
+    pub sessions: BTreeMap<String, SessionSnapshot>,
+    pub recent_export_dirs: Vec<String>,
+    pub recent_files: Vec<String>,
+    pub keymap_overrides: BTreeMap<String, Vec<String>>,
+    pub syntax_hints: bool,
+    pub export_dialog: Option<ExportDialog>,
+    pub copy_wizard: Option<CopyWizardState>,
+    pub pending_copy: Option<CopyRequest>,
+    pub copy_running: bool,
+    pub pending_cancel_copy: bool,
+    pub snippet_manager: Option<SnippetManagerState>,
+    pub keymap_editor: Option<KeymapEditorState>,
+    pub macro_manager: Option<MacroManagerState>,
+    pub macros: Macros,
+    pub macros_path: Option<PathBuf>,
+    pub macro_recording: Option<MacroRecording>,
+    pub pending_conn_test: Option<SavedConnection>,
+    pub pending_schema_diff: Option<SchemaDiffRequest>,
+    pub notifications_unseen: usize,
     pub saved_plans: Vec<SavedPlan>,
     pub pinned_results: Vec<PinnedResult>,
     pub data_edits: Vec<DataEdit>,
@@ -467,6 +677,7 @@ pub enum PickerMode {
     Plans,
     PinnedResults,
     Themes,
+    RecentFiles,
 }
 
 impl Default for AppState {
@@ -495,6 +706,8 @@ impl Default for AppState {
             result_index: 0,
             grid: GridState::default(),
             grid_prefix: false,
+            grid_drag_col: None,
+            layout_drag: None,
             grid_searching: false,
             pending_clipboard: None,
             error_caret: None,
@@ -519,6 +732,10 @@ impl Default for AppState {
             notifications_filtering: false,
             toasts: pgx_ui::toast::ToastState::default(),
             pending_connect: None,
+            connecting: false,
+            connect_started: None,
+            connect_label: String::new(),
+            pending_cancel_connect: false,
             pending_cancel: false,
             vars: Vars::default(),
             tree: TreeState::default(),
@@ -534,6 +751,25 @@ impl Default for AppState {
             column_widths: BTreeMap::new(),
             custom_theme: None,
             theme_preview_original: None,
+            sessions: BTreeMap::new(),
+            recent_export_dirs: Vec::new(),
+            recent_files: Vec::new(),
+            keymap_overrides: BTreeMap::new(),
+            syntax_hints: false,
+            export_dialog: None,
+            copy_wizard: None,
+            pending_copy: None,
+            copy_running: false,
+            pending_cancel_copy: false,
+            snippet_manager: None,
+            keymap_editor: None,
+            macro_manager: None,
+            macros: Macros::default(),
+            macros_path: None,
+            macro_recording: None,
+            pending_conn_test: None,
+            pending_schema_diff: None,
+            notifications_unseen: 0,
             saved_plans: Vec::new(),
             pinned_results: Vec::new(),
             data_edits: Vec::new(),
@@ -609,6 +845,7 @@ impl AppState {
         match action {
             Action::Focus(pane) => {
                 self.focus = pane;
+                self.layout_drag = None;
                 if self.layout.maximized.is_some_and(|max| max != pane) {
                     self.layout.maximized = None;
                 }
@@ -693,11 +930,25 @@ impl AppState {
                 }
             }
             Action::ResizeTree(width) => {
-                self.layout.tree_width = width.clamp(0.12, 0.45);
+                self.layout.tree_width = width.clamp(
+                    pgx_ui::layout::TREE_WIDTH_MIN,
+                    pgx_ui::layout::TREE_WIDTH_MAX,
+                );
                 self.dirty = true;
             }
             Action::ResizeEditor(width) => {
-                self.layout.editor_width = width.clamp(0.25, 0.75);
+                self.layout.editor_height = width.clamp(
+                    pgx_ui::layout::EDITOR_HEIGHT_MIN,
+                    pgx_ui::layout::EDITOR_HEIGHT_MAX,
+                );
+                self.dirty = true;
+            }
+            Action::LayoutDragStart(divider) => {
+                self.layout_drag = Some(divider);
+                self.dirty = true;
+            }
+            Action::LayoutDragEnd => {
+                self.layout_drag = None;
                 self.dirty = true;
             }
             Action::NotificationsFilterStart => {
@@ -727,42 +978,81 @@ impl AppState {
             }
             Action::NotificationsClear => {
                 self.notifications.clear();
+                self.notifications_unseen = 0;
                 self.notify_filter.clear();
                 self.notifications_filtering = false;
                 self.status_message = "notifications cleared".into();
                 self.dirty = true;
             }
             Action::GridMove { drow, dcol } => {
-                if drow != 0 && self.grid.filter_only && !self.grid.query.trim().is_empty() {
-                    if let Some(set) = self.first_set() {
-                        let indices = pgx_ui::results::visible_row_indices(set, &self.grid);
-                        if !indices.is_empty() {
-                            let position = indices
-                                .iter()
-                                .position(|row| *row == self.grid.row)
-                                .unwrap_or_else(|| {
-                                    indices
-                                        .iter()
-                                        .position(|row| *row > self.grid.row)
-                                        .unwrap_or(indices.len().saturating_sub(1))
-                                });
+                self.grid.manual_scroll = false;
+                self.grid.detail_scroll = 0;
+                if self.results.len() > 1 && !self.grid.detail_mode {
+                    if drow != 0 {
+                        let rows = self.active_visible_rows();
+                        if let Some(position) = rows.iter().position(|row| *row == self.grid.row) {
                             let next = if drow > 0 {
-                                (position + 1).min(indices.len() - 1)
+                                (position + 1).min(rows.len().saturating_sub(1))
                             } else {
                                 position.saturating_sub(1)
                             };
-                            self.grid.row = indices[next];
+                            if let Some(&row) = rows.get(next) {
+                                self.grid.row = row;
+                            }
+                        } else if let Some(&row) = rows.first() {
+                            self.grid.row = row;
                         }
                     }
+                    if dcol != 0 {
+                        let columns = self.first_set().map_or(0, |set| set.columns.len());
+                        self.grid.col = (self.grid.col as i32 + dcol).max(0) as usize;
+                        if columns > 0 {
+                            self.grid.col = self.grid.col.min(columns - 1);
+                        }
+                    }
+                    self.clamp_grid();
+                    self.sync_combined_scroll();
+                    self.dirty = true;
                 } else {
-                    self.grid.row = (self.grid.row as i32 + drow).max(0) as usize;
+                    if drow != 0 && self.grid.filter_only && !self.grid.query.trim().is_empty() {
+                        if let Some(set) = self.first_set() {
+                            let indices = pgx_ui::results::visible_row_indices(set, &self.grid);
+                            if !indices.is_empty() {
+                                let position = indices
+                                    .iter()
+                                    .position(|row| *row == self.grid.row)
+                                    .unwrap_or_else(|| {
+                                        indices
+                                            .iter()
+                                            .position(|row| *row > self.grid.row)
+                                            .unwrap_or(indices.len().saturating_sub(1))
+                                    });
+                                let next = if drow > 0 {
+                                    (position + 1).min(indices.len() - 1)
+                                } else {
+                                    position.saturating_sub(1)
+                                };
+                                self.grid.row = indices[next];
+                            }
+                        }
+                    } else {
+                        self.grid.row = (self.grid.row as i32 + drow).max(0) as usize;
+                    }
+                    self.grid.col = (self.grid.col as i32 + dcol).max(0) as usize;
+                    self.clamp_grid();
+                    self.dirty = true;
                 }
-                self.grid.col = (self.grid.col as i32 + dcol).max(0) as usize;
-                self.clamp_grid();
-                self.dirty = true;
             }
             Action::GridGoto(end) => {
-                if self.grid.filter_only && !self.grid.query.trim().is_empty() {
+                self.grid.manual_scroll = false;
+                if self.results.len() > 1 && !self.grid.detail_mode {
+                    let rows = self.active_visible_rows();
+                    if let Some(&row) = if end { rows.last() } else { rows.first() } {
+                        self.grid.row = row;
+                    }
+                    self.clamp_grid();
+                    self.sync_combined_scroll();
+                } else if self.grid.filter_only && !self.grid.query.trim().is_empty() {
                     if let Some(set) = self.first_set() {
                         let indices = pgx_ui::results::visible_row_indices(set, &self.grid);
                         if let Some(row) = if end { indices.last() } else { indices.first() } {
@@ -776,9 +1066,65 @@ impl AppState {
                 self.clamp_grid();
                 self.dirty = true;
             }
+            Action::GridScroll(delta) => {
+                if self.grid.inspecting || self.grid.expanded {
+                    self.grid.detail_scroll =
+                        (self.grid.detail_scroll as i32 + delta).max(0) as usize;
+                } else if self.results.len() > 1 && !self.grid.detail_mode {
+                    let total = pgx_ui::results::combined_line_count(&self.results, &self.grid);
+                    let height = self.results_inner_height();
+                    let max_scroll = total.saturating_sub(height) as i32;
+                    let next = (self.grid.combined_scroll as i32 + delta).clamp(0, max_scroll);
+                    self.grid.combined_scroll = next as usize;
+                } else if let Some(rows) = self.first_set().map(|set| set.rows.len()) {
+                    self.grid.manual_scroll = false;
+                    if rows > 0 {
+                        let next = (self.grid.row as i32 + delta).clamp(0, rows as i32 - 1);
+                        self.grid.row = next as usize;
+                    }
+                    self.clamp_grid();
+                }
+                self.dirty = true;
+            }
+            Action::GridViewportScroll(delta) => {
+                if self.grid.inspecting || self.grid.expanded {
+                    self.grid.detail_scroll =
+                        (self.grid.detail_scroll as i32 + delta).max(0) as usize;
+                } else if self.results.len() > 1 && !self.grid.detail_mode {
+                    let total = pgx_ui::results::combined_line_count(&self.results, &self.grid);
+                    let height = self.results_inner_height();
+                    let max_scroll = total.saturating_sub(height) as i32;
+                    let next = (self.grid.combined_scroll as i32 + delta).clamp(0, max_scroll);
+                    self.grid.combined_scroll = next as usize;
+                } else if let Some(set) = self.first_set() {
+                    let rows = set.rows.len();
+                    self.grid.scroll_view(rows, self.grid_clamp_height(), delta);
+                }
+                self.dirty = true;
+            }
+            Action::GridToggleCollapse => {
+                let index = self.result_index;
+                if self.grid.collapsed_sets.contains(&index) {
+                    self.grid.collapsed_sets.remove(&index);
+                    self.status_message = format!("result {} unfolded", index + 1);
+                } else {
+                    self.grid.collapsed_sets.insert(index);
+                    self.status_message = format!("result {} folded", index + 1);
+                }
+                self.clamp_grid();
+                self.dirty = true;
+            }
             Action::GridColumn(end) => {
                 let columns = self.first_set().map_or(0, |set| set.columns.len());
-                self.grid.col = if end { columns.saturating_sub(1) } else { 0 };
+                let target = if end {
+                    (0..columns)
+                        .rev()
+                        .find(|column| !self.grid.hidden_columns.contains(column))
+                } else {
+                    (0..columns).find(|column| !self.grid.hidden_columns.contains(column))
+                };
+                self.grid.col =
+                    target.unwrap_or_else(|| if end { columns.saturating_sub(1) } else { 0 });
                 self.dirty = true;
             }
             Action::GridSort => {
@@ -789,12 +1135,34 @@ impl AppState {
                         .sort
                         .is_some_and(|(column, desc)| column == self.grid.col && desc);
                     self.grid.sort = Some((self.grid.col, !descending));
-                    if let Some(set) = self.results.get_mut(self.result_index) {
-                        grid::sort_rows(&mut set.rows, self.grid.col, !descending);
+                    let index = self.result_index;
+                    if let Some(set) = self.results.get(index) {
+                        let original = self
+                            .grid
+                            .original_rows
+                            .get_or_insert_with(|| set.rows.clone());
+                        let mut rows = original.clone();
+                        grid::sort_rows(&mut rows, self.grid.col, !descending);
+                        if let Some(set) = self.results.get_mut(index) {
+                            set.rows = rows;
+                        }
                     }
                     self.status_message = "sorted".into();
                     self.dirty = true;
                 }
+            }
+            Action::GridSortReset => {
+                if let Some(rows) = self.grid.original_rows.take() {
+                    if let Some(set) = self.results.get_mut(self.result_index) {
+                        set.rows = rows;
+                    }
+                    self.grid.sort = None;
+                    self.status_message = "original order restored".into();
+                } else {
+                    self.status_message = "not sorted".into();
+                }
+                self.clamp_grid();
+                self.dirty = true;
             }
             Action::GridPrefix => {
                 self.grid_prefix = !self.grid_prefix;
@@ -911,6 +1279,16 @@ impl AppState {
                 self.persist_settings();
                 self.dirty = true;
             }
+            Action::GridDragStart(col) => {
+                self.grid_drag_col = Some(col);
+                self.dirty = true;
+            }
+            Action::GridDragEnd => {
+                if self.grid_drag_col.take().is_some() {
+                    self.remember_grid_widths();
+                }
+                self.dirty = true;
+            }
             Action::GridAutoFitColumn(col) => {
                 if let Some(set) = self.first_set().filter(|set| col < set.columns.len()) {
                     let width = pgx_ui::results::fitted_column_width(set, col);
@@ -924,10 +1302,29 @@ impl AppState {
                 }
             }
             Action::GridPointer { row, col } => {
+                self.grid.manual_scroll = false;
                 self.grid.row = row;
                 self.grid.col = col;
+                self.grid.detail_scroll = 0;
                 self.clamp_grid();
+                self.sync_combined_scroll();
                 self.dirty = true;
+            }
+            Action::GridSetPointer { set, row, col } => {
+                if set < self.results.len() {
+                    if set != self.result_index {
+                        self.result_index = set;
+                        self.grid.sort = None;
+                        self.grid.original_rows = None;
+                    }
+                    self.grid.manual_scroll = false;
+                    self.grid.row = row;
+                    self.grid.col = col;
+                    self.grid.detail_scroll = 0;
+                    self.clamp_grid();
+                    self.sync_combined_scroll();
+                    self.dirty = true;
+                }
             }
             Action::GridResize { col, delta } => {
                 if let Some(width) = self.grid.widths.get_mut(col) {
@@ -940,6 +1337,7 @@ impl AppState {
             Action::PickerOpenPlans => self.open_plans_picker(),
             Action::PickerOpenPinned => self.open_pinned_picker(),
             Action::PickerOpenThemes => self.open_themes_picker(),
+            Action::PickerOpenRecentFiles => self.open_recent_files_picker(),
             Action::PickerOpenStartup => self.open_startup_picker(),
             Action::GridPinResult => self.pin_current_result(),
             Action::DataEditCell => self.begin_data_edit(),
@@ -985,22 +1383,29 @@ impl AppState {
                     if format == pgx_db::export::Format::Sql {
                         let table = self.clipboard_table_name();
                         let mut out = Vec::new();
-                        let _ = pgx_db::export::write_inserts_as(&mut out, &table, set);
-                        String::from_utf8_lossy(&out).into_owned()
+                        match pgx_db::export::write_inserts_as(&mut out, &table, set) {
+                            Ok(()) => Ok(String::from_utf8_lossy(&out).into_owned()),
+                            Err(error) => Err(format!("copy failed: {error}")),
+                        }
                     } else {
-                        pgx_db::export::format_set(set, format)
+                        Ok(pgx_db::export::format_set(set, format))
                     }
                 });
-                if let Some(text) = text {
-                    let message = format!("copied as {}", format.label());
-                    self.copy_out(text, &message);
-                } else {
-                    self.status_message = "nothing to copy".into();
+                match text {
+                    Some(Ok(text)) => {
+                        let message = format!("copied as {}", format.label());
+                        self.copy_out(text, &message);
+                    }
+                    Some(Err(error)) => self.status_message = error,
+                    None => self.status_message = "nothing to copy".into(),
                 }
                 self.dirty = true;
             }
             Action::GridInspect(open) => {
                 self.grid.inspecting = open;
+                if open {
+                    self.grid.detail_scroll = 0;
+                }
                 self.dirty = true;
             }
             Action::GridExport(format) => {
@@ -1015,11 +1420,18 @@ impl AppState {
                     let next = (current + delta).rem_euclid(count as i32) as usize;
                     if next != self.result_index {
                         self.result_index = next;
-                        self.grid.row = 0;
+                        let rows = self.active_visible_rows();
+                        self.grid.row = rows.first().copied().unwrap_or(0);
                         self.grid.top = 0;
                         self.grid.col = 0;
                         self.grid.sort = None;
+                        self.grid.original_rows = None;
                         self.clamp_grid();
+                        let blocks = pgx_ui::results::combined_blocks(&self.results, &self.grid);
+                        if let Some(block) = blocks.get(next) {
+                            self.grid.combined_scroll = block.start;
+                        }
+                        self.sync_combined_scroll();
                         self.status_message = format!("result {}/{}", next + 1, count);
                     }
                 } else {
@@ -1213,13 +1625,21 @@ impl AppState {
             }
             Action::PagerScroll(delta) => {
                 if self.pager.open {
-                    self.pager.scroll(delta, self.pager_window_param());
+                    self.pager.scroll_visual(
+                        delta,
+                        self.pager_visible_rows(),
+                        self.pager_visible_cols(),
+                    );
                     self.dirty = true;
                 }
             }
             Action::PagerGoto(end) => {
                 if self.pager.open {
-                    self.pager.goto(end, self.pager_window_param());
+                    self.pager.goto_visual(
+                        end,
+                        self.pager_visible_rows(),
+                        self.pager_visible_cols(),
+                    );
                     self.dirty = true;
                 }
             }
@@ -1250,9 +1670,59 @@ impl AppState {
             }
             Action::PagerSearchSubmit => {
                 if self.pager.open && self.pager.searching {
-                    let count = self.pager.search(&self.pager.query.clone());
+                    let query = self.pager.query.clone();
+                    let count = self.pager.search(&query);
                     self.pager.searching = false;
-                    self.pager.status = format!("{count} matches");
+                    let flags = format!(
+                        "{}{}",
+                        if self.pager.search_regex { " re" } else { "" },
+                        if self.pager.case_sensitive { " Aa" } else { "" }
+                    );
+                    self.pager.status = format!("{count} matches{flags}");
+                    self.dirty = true;
+                }
+            }
+            Action::PagerSearchToggleRegex => {
+                if self.pager.open {
+                    self.pager.toggle_regex();
+                    if !self.pager.query.is_empty() {
+                        let query = self.pager.query.clone();
+                        let count = self.pager.search(&query);
+                        self.pager.status = format!(
+                            "{count} matches · regex {}",
+                            if self.pager.search_regex { "on" } else { "off" }
+                        );
+                    }
+                    self.status_message = format!(
+                        "pager search: regex {}",
+                        if self.pager.search_regex { "on" } else { "off" }
+                    );
+                    self.dirty = true;
+                }
+            }
+            Action::PagerSearchToggleCase => {
+                if self.pager.open {
+                    self.pager.toggle_case();
+                    if !self.pager.query.is_empty() {
+                        let query = self.pager.query.clone();
+                        let count = self.pager.search(&query);
+                        self.pager.status = format!(
+                            "{count} matches · case {}",
+                            if self.pager.case_sensitive {
+                                "on"
+                            } else {
+                                "off"
+                            }
+                        );
+                    }
+                    self.status_message = format!(
+                        "pager search: case {}",
+                        if self.pager.case_sensitive {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
                     self.dirty = true;
                 }
             }
@@ -1270,6 +1740,7 @@ impl AppState {
                 }
             }
             Action::TreeMove { down } => {
+                self.tree.manual_scroll = false;
                 if down {
                     self.tree.move_down();
                 } else {
@@ -1281,6 +1752,7 @@ impl AppState {
             Action::TreeGoto { end } => {
                 let rows = self.tree.visible();
                 if let Some((id, _)) = if end { rows.last() } else { rows.first() } {
+                    self.tree.manual_scroll = false;
                     self.tree.selected = id.clone();
                     self.clamp_tree();
                     self.dirty = true;
@@ -1305,9 +1777,15 @@ impl AppState {
                             self.status_message = "loading...".into();
                         }
                     }
+                    self.tree.manual_scroll = false;
                     self.clamp_tree();
                     self.dirty = true;
                 }
+            }
+            Action::TreeViewportScroll(delta) => {
+                let height = self.tree_height();
+                self.tree.scroll_view(height, delta);
+                self.dirty = true;
             }
             Action::TreeScrollHorizontal(delta) => {
                 let view_w = self.layout_rects().map_or(20, |rects| {
@@ -1328,6 +1806,7 @@ impl AppState {
                         self.status_message = "loading...".into();
                     }
                 }
+                self.tree.manual_scroll = false;
                 self.clamp_tree();
                 self.dirty = true;
             }
@@ -1346,6 +1825,7 @@ impl AppState {
                         .map(|(id, _)| id.clone())
                         .unwrap_or_default();
                     self.tree.top = 0;
+                    self.tree.manual_scroll = false;
                     self.dirty = true;
                 }
             }
@@ -1359,6 +1839,7 @@ impl AppState {
                         .map(|(id, _)| id.clone())
                         .unwrap_or_default();
                     self.tree.top = 0;
+                    self.tree.manual_scroll = false;
                     self.dirty = true;
                 }
             }
@@ -1376,6 +1857,7 @@ impl AppState {
                     .map(|(id, _)| id.clone())
                     .unwrap_or_default();
                 self.tree.top = 0;
+                self.tree.manual_scroll = false;
                 self.dirty = true;
             }
             Action::TreeRefresh => {
@@ -1481,6 +1963,11 @@ impl AppState {
                     command_item("new_tab", "new tab", "Space n · create editor tab"),
                     command_item("close_tab", "close tab", "Space w · close active tab"),
                     command_item(
+                        "recent_files",
+                        "recent files",
+                        ":open · reopen a recent SQL file",
+                    ),
+                    command_item(
                         "schema_graph",
                         "schema graph",
                         "Alt-5 · open schema graph tab",
@@ -1559,6 +2046,11 @@ impl AppState {
                         "toggle expanded results",
                         "Space x · \\x expanded rows",
                     ),
+                    command_item(
+                        "fold_result",
+                        "fold / unfold result block",
+                        "z · collapse active result in stacked view",
+                    ),
                     command_item("freeze", "toggle freeze column", "f · freeze column 0"),
                     command_item(
                         "zebra",
@@ -1584,6 +2076,37 @@ impl AppState {
                         "Clipboard INSERT statements",
                     ),
                     command_item("export_csv", "export CSV", "Space e · export results"),
+                    command_item(
+                        "export_dialog",
+                        "export dialog",
+                        ":export · choose format/path",
+                    ),
+                    command_item(
+                        "copy_wizard",
+                        "copy wizard",
+                        ":copywizard · CSV/TSV mapping preview",
+                    ),
+                    command_item(
+                        "snippets_manager",
+                        "snippet manager",
+                        ":snippets manage · create/edit/delete",
+                    ),
+                    command_item(
+                        "keymap_editor",
+                        "keymap editor",
+                        ":keymap · rebind keys in UI",
+                    ),
+                    command_item(
+                        "macro_manager",
+                        "macro manager",
+                        ":macro · record/replay SQL",
+                    ),
+                    command_item("schema_diff", "schema diff", ":diff <conn-a> <conn-b>"),
+                    command_item(
+                        "sort_reset",
+                        "restore original order",
+                        "S · undo client-side sort",
+                    ),
                     command_item("export_tsv", "export TSV", "Write export.tsv"),
                     command_item("export_json", "export JSON", "Write export.json"),
                     command_item("export_md", "export Markdown", "Write export.md"),
@@ -1789,6 +2312,7 @@ impl AppState {
                                 "cancel" => self.reduce(Action::CancelQuery),
                                 "new_tab" => self.reduce(Action::TabCreate),
                                 "close_tab" => self.reduce(Action::TabClose),
+                                "recent_files" => self.reduce(Action::PickerOpenRecentFiles),
                                 "schema_graph" => self.reduce(Action::SchemaMapOpen),
                                 "schema_tree" => {
                                     self.reduce(Action::PageSwitch(Page::Sql));
@@ -1833,6 +2357,7 @@ impl AppState {
                                 }
                                 "maximize" => self.reduce(Action::ToggleMaximize),
                                 "expanded" => self.reduce(Action::GridToggleExpanded),
+                                "fold_result" => self.reduce(Action::GridToggleCollapse),
                                 "freeze" => self.reduce(Action::GridToggleFreeze),
                                 "zebra" => {
                                     self.grid.zebra = !self.grid.zebra;
@@ -1858,6 +2383,17 @@ impl AppState {
                                 "export_csv" => {
                                     self.reduce(Action::GridExport(pgx_db::export::Format::Csv))
                                 }
+                                "export_dialog" => self
+                                    .reduce(Action::ExportDialogOpen(pgx_db::export::Format::Csv)),
+                                "copy_wizard" => self.reduce(Action::CopyWizardOpen),
+                                "snippets_manager" => self.reduce(Action::SnippetManagerOpen),
+                                "keymap_editor" => self.reduce(Action::KeymapEditorOpen),
+                                "macro_manager" => self.reduce(Action::MacroManagerOpen),
+                                "schema_diff" => {
+                                    self.status_message =
+                                        "usage: :diff <connection-a> <connection-b>".into();
+                                }
+                                "sort_reset" => self.reduce(Action::GridSortReset),
                                 "export_tsv" => {
                                     self.reduce(Action::GridExport(pgx_db::export::Format::Tsv))
                                 }
@@ -1952,8 +2488,11 @@ impl AppState {
                         {
                             self.results = pinned.sets;
                             self.result_index = 0;
+                            self.grid.combined_scroll = 0;
+                            self.grid.collapsed_sets.clear();
                             self.result_sql = pinned.result_sql;
                             self.grid.sort = None;
+                            self.grid.original_rows = None;
                             self.grid.detail_mode = false;
                             self.grid.expanded = false;
                             self.grid.inspecting = false;
@@ -1983,10 +2522,17 @@ impl AppState {
                         }
                         self.theme_preview_original = None;
                     }
+                    PickerMode::RecentFiles => {
+                        if let Some(item) = picked {
+                            self.open_file(&item.value);
+                        }
+                    }
                     PickerMode::None => {}
                 }
-                if matches!(mode, PickerMode::History | PickerMode::Snippets)
-                    && self.page != Page::Sql
+                if matches!(
+                    mode,
+                    PickerMode::History | PickerMode::Snippets | PickerMode::RecentFiles
+                ) && self.page != Page::Sql
                 {
                     self.page = Page::Sql;
                     self.focus = Pane::Editor;
@@ -2333,6 +2879,7 @@ impl AppState {
             }
             Action::PageSwitch(page) => {
                 self.page = page;
+                self.layout_drag = None;
                 if page != Page::Sql {
                     self.layout.maximized = None;
                 }
@@ -2374,6 +2921,9 @@ impl AppState {
             }
             Action::PanelSwitch(tab) => {
                 self.panel_tab = tab;
+                if tab == PanelTab::Output {
+                    self.notifications_unseen = 0;
+                }
                 self.dirty = true;
             }
             Action::HistoryMove(down) => {
@@ -2518,19 +3068,25 @@ impl AppState {
             Action::SettingsAdjust(delta) => {
                 match self.settings_selected {
                     1 => {
-                        self.layout.tree_width =
-                            (self.layout.tree_width + delta as f32 * 0.02).clamp(0.12, 0.45);
+                        self.layout.tree_width = (self.layout.tree_width + delta as f32 * 0.02)
+                            .clamp(
+                                pgx_ui::layout::TREE_WIDTH_MIN,
+                                pgx_ui::layout::TREE_WIDTH_MAX,
+                            );
                         self.status_message = format!(
                             "sidebar width: {}%",
                             (self.layout.tree_width * 100.0) as u16
                         );
                     }
                     2 => {
-                        self.layout.editor_width =
-                            (self.layout.editor_width + delta as f32 * 0.05).clamp(0.25, 0.75);
+                        self.layout.editor_height =
+                            (self.layout.editor_height + delta as f32 * 0.02).clamp(
+                                pgx_ui::layout::EDITOR_HEIGHT_MIN,
+                                pgx_ui::layout::EDITOR_HEIGHT_MAX,
+                            );
                         self.status_message = format!(
                             "editor width: {}%",
-                            (self.layout.editor_width * 100.0) as u16
+                            (self.layout.editor_height * 100.0) as u16
                         );
                     }
                     _ => self.toggle_settings_row(),
@@ -2613,6 +3169,72 @@ impl AppState {
                         self.conn_confirm_delete = true;
                         self.status_message = format!("press d again to delete {}", entry.name);
                     }
+                }
+                self.dirty = true;
+            }
+            Action::ConnDuplicate => {
+                self.clamp_conn();
+                if let Some(entry) = self.connections.entries().get(self.conn_selected).cloned() {
+                    let base = entry.name.clone();
+                    let mut index = 2;
+                    let mut name = format!("{base}-{index}");
+                    while self.connections.get(&name).is_some() {
+                        index += 1;
+                        name = format!("{base}-{index}");
+                    }
+                    let mut copy = entry;
+                    copy.name = name.clone();
+                    self.connections.upsert(copy);
+                    if let Some(position) = self
+                        .connections
+                        .entries()
+                        .iter()
+                        .position(|candidate| candidate.name == name)
+                    {
+                        self.conn_selected = position;
+                    }
+                    self.status_message = match self.persist_connections() {
+                        Ok(()) => format!("duplicated as {name}"),
+                        Err(error) => format!("save failed: {error}"),
+                    };
+                } else {
+                    self.status_message = "no saved connection".into();
+                }
+                self.dirty = true;
+            }
+            Action::ConnRename => {
+                self.clamp_conn();
+                let selected = self
+                    .connections
+                    .entries()
+                    .get(self.conn_selected)
+                    .map(|entry| entry.name.clone());
+                match selected {
+                    Some(name) => {
+                        self.mode = Mode::Command;
+                        self.command = "conn rename ".into();
+                        self.status_message = format!("rename {name}: type new name · Enter save");
+                    }
+                    None => self.status_message = "no saved connection".into(),
+                }
+                self.dirty = true;
+            }
+            Action::ConnTest => {
+                self.clamp_conn();
+                if let Some(entry) = self.connections.entries().get(self.conn_selected).cloned() {
+                    self.status_message = format!("testing {}", entry.name);
+                    self.pending_conn_test = Some(entry);
+                } else {
+                    self.status_message = "no saved connection to test".into();
+                }
+                self.dirty = true;
+            }
+            Action::ConnCopyHandle => {
+                self.clamp_conn();
+                if let Some(entry) = self.connections.entries().get(self.conn_selected).cloned() {
+                    self.copy_out(entry.handle(), "copied connection handle");
+                } else {
+                    self.status_message = "no saved connection".into();
                 }
                 self.dirty = true;
             }
@@ -2730,6 +3352,654 @@ impl AppState {
                 self.sync_active_tab();
                 self.completion.close();
                 self.status_message = "buffer edited".into();
+                self.dirty = true;
+            }
+            Action::ConfirmDangerous => {
+                if let Some(request) = self.pending_confirm.take() {
+                    self.launch_request(request);
+                }
+                self.dirty = true;
+            }
+            Action::CancelDangerous => {
+                if self.pending_confirm.take().is_some() {
+                    self.status_message = "cancelled".into();
+                    self.dirty = true;
+                }
+            }
+            Action::CancelConnect => {
+                if self.connecting {
+                    self.pending_cancel_connect = true;
+                    self.status_message = "cancelling connect".into();
+                    self.dirty = true;
+                } else {
+                    self.status_message = "not connecting".into();
+                    self.dirty = true;
+                }
+            }
+            Action::ExportDialogOpen(format) => {
+                self.open_export_dialog(format);
+                self.dirty = true;
+            }
+            Action::ExportDialogField(down) => {
+                if let Some(dialog) = self.export_dialog.as_mut() {
+                    dialog.field = if down {
+                        (dialog.field + 1) % 3
+                    } else {
+                        (dialog.field + 2) % 3
+                    };
+                }
+                self.dirty = true;
+            }
+            Action::ExportDialogValue(forward) => {
+                if let Some(dialog) = self.export_dialog.as_mut() {
+                    match dialog.field {
+                        0 => {
+                            let formats = [
+                                pgx_db::export::Format::Csv,
+                                pgx_db::export::Format::Tsv,
+                                pgx_db::export::Format::Json,
+                                pgx_db::export::Format::Markdown,
+                                pgx_db::export::Format::Sql,
+                            ];
+                            let index = formats
+                                .iter()
+                                .position(|format| *format == dialog.format)
+                                .unwrap_or(0);
+                            let next = if forward {
+                                (index + 1) % formats.len()
+                            } else {
+                                (index + formats.len() - 1) % formats.len()
+                            };
+                            dialog.format = formats[next];
+                            if let Some(path) = dialog.path.rsplit_once('.').map(|(stem, _)| stem) {
+                                dialog.path = format!("{path}.{}", dialog.format.extension());
+                            }
+                        }
+                        2 => {
+                            let count = self.recent_export_dirs.len();
+                            if count > 0 {
+                                dialog.recent_selected = if forward {
+                                    (dialog.recent_selected + 1).min(count - 1)
+                                } else {
+                                    dialog.recent_selected.saturating_sub(1)
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::ExportDialogChar(ch) => {
+                if let Some(dialog) = self.export_dialog.as_mut()
+                    && dialog.field == 1
+                    && !ch.is_control()
+                {
+                    dialog.path.push(ch);
+                }
+                self.dirty = true;
+            }
+            Action::ExportDialogBackspace => {
+                if let Some(dialog) = self.export_dialog.as_mut()
+                    && dialog.field == 1
+                {
+                    dialog.path.pop();
+                }
+                self.dirty = true;
+            }
+            Action::ExportDialogRecent(down) => {
+                let count = self.recent_export_dirs.len();
+                let Some(dialog) = self.export_dialog.as_mut() else {
+                    self.dirty = true;
+                    return;
+                };
+                if count == 0 {
+                    self.dirty = true;
+                    return;
+                }
+                dialog.recent_selected = if down {
+                    (dialog.recent_selected + 1).min(count - 1)
+                } else {
+                    dialog.recent_selected.saturating_sub(1)
+                };
+                if let Some(dir) = self.recent_export_dirs.get(dialog.recent_selected) {
+                    let filename = std::path::Path::new(&dialog.path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("export.{}", dialog.format.extension()));
+                    dialog.path = format!("{}/{filename}", dir.trim_end_matches('/'));
+                }
+                self.dirty = true;
+            }
+            Action::ExportDialogSubmit => {
+                if let Some(dialog) = &self.export_dialog {
+                    if dialog.path.trim().is_empty() {
+                        self.status_message = "export path required".into();
+                    } else {
+                        let format = dialog.format;
+                        let path = dialog.path.clone();
+                        self.export_dialog = None;
+                        self.remember_export_dir(&path);
+                        self.start_export(format, path);
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::ExportDialogCancel => {
+                self.export_dialog = None;
+                self.dirty = true;
+            }
+            Action::CopyWizardOpen => {
+                self.open_copy_wizard();
+                self.dirty = true;
+            }
+            Action::CopyWizardField(down) => {
+                if let Some(wizard) = self.copy_wizard.as_mut() {
+                    wizard.field = if down {
+                        (wizard.field + 1) % 5
+                    } else {
+                        (wizard.field + 4) % 5
+                    };
+                }
+                self.dirty = true;
+            }
+            Action::CopyWizardChar(ch) => {
+                if let Some(wizard) = self.copy_wizard.as_mut()
+                    && matches!(wizard.field, 2..=4)
+                    && !ch.is_control()
+                {
+                    match wizard.field {
+                        2 => wizard.table.push(ch),
+                        3 => wizard.path.push(ch),
+                        _ => wizard.columns.push(ch),
+                    }
+                }
+                self.refresh_copy_preview();
+                self.dirty = true;
+            }
+            Action::CopyWizardBackspace => {
+                if let Some(wizard) = self.copy_wizard.as_mut() {
+                    match wizard.field {
+                        2 => {
+                            wizard.table.pop();
+                        }
+                        3 => {
+                            wizard.path.pop();
+                        }
+                        4 => {
+                            wizard.columns.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                self.refresh_copy_preview();
+                self.dirty = true;
+            }
+            Action::CopyWizardCycleDirection => {
+                if let Some(wizard) = self.copy_wizard.as_mut() {
+                    wizard.direction = match wizard.direction {
+                        CopyDirection::Import => CopyDirection::Export,
+                        CopyDirection::Export => CopyDirection::Import,
+                    };
+                    if wizard.direction == CopyDirection::Import
+                        && !matches!(
+                            wizard.format,
+                            pgx_db::export::Format::Csv | pgx_db::export::Format::Tsv
+                        )
+                    {
+                        wizard.format = pgx_db::export::Format::Csv;
+                    }
+                    if wizard.path.is_empty() {
+                        wizard.path = format!("export.{}", wizard.format.extension());
+                    }
+                }
+                self.refresh_copy_preview();
+                self.dirty = true;
+            }
+            Action::CopyWizardCycleFormat => {
+                if let Some(wizard) = self.copy_wizard.as_mut() {
+                    let formats: &[pgx_db::export::Format] = match wizard.direction {
+                        CopyDirection::Import => {
+                            &[pgx_db::export::Format::Csv, pgx_db::export::Format::Tsv]
+                        }
+                        CopyDirection::Export => &[
+                            pgx_db::export::Format::Csv,
+                            pgx_db::export::Format::Tsv,
+                            pgx_db::export::Format::Json,
+                            pgx_db::export::Format::Markdown,
+                            pgx_db::export::Format::Sql,
+                        ],
+                    };
+                    let index = formats
+                        .iter()
+                        .position(|format| *format == wizard.format)
+                        .unwrap_or(0);
+                    wizard.format = formats[(index + 1) % formats.len()];
+                    if !wizard.path.is_empty()
+                        && let Some((stem, _)) = wizard.path.rsplit_once('.')
+                    {
+                        wizard.path = format!("{stem}.{}", wizard.format.extension());
+                    }
+                }
+                self.refresh_copy_preview();
+                self.dirty = true;
+            }
+            Action::CopyWizardSubmit => {
+                if let Some(wizard) = self.copy_wizard.clone() {
+                    let table = wizard.table.trim().to_owned();
+                    let path = wizard.path.trim().to_owned();
+                    if table.is_empty() || path.is_empty() {
+                        self.status_message = "copy wizard: table and path required".into();
+                    } else if self.read_only && wizard.direction == CopyDirection::Import {
+                        self.status_message = r"read-only: \copy import rejected".into();
+                    } else {
+                        self.pending_copy = Some(CopyRequest {
+                            direction: wizard.direction,
+                            format: wizard.format,
+                            table,
+                            path: path.clone(),
+                            columns: wizard.columns.trim().to_owned(),
+                        });
+                        if wizard.direction == CopyDirection::Export {
+                            self.remember_export_dir(&path);
+                        }
+                        self.copy_wizard = None;
+                        self.status_message = "copy running".into();
+                        self.toasts.show("copy running — Ctrl-c cancels", 20);
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::CopyWizardCancel => {
+                self.copy_wizard = None;
+                self.dirty = true;
+            }
+            Action::CancelCopy => {
+                if self.copy_running {
+                    self.pending_cancel_copy = true;
+                    self.status_message = "cancelling copy".into();
+                } else {
+                    self.status_message = "no copy running".into();
+                }
+                self.dirty = true;
+            }
+            Action::SnippetManagerOpen => {
+                self.open_snippet_manager();
+                self.dirty = true;
+            }
+            Action::SnippetManagerMove(down) => {
+                if let Some(manager) = self.snippet_manager.as_mut()
+                    && manager.editing.is_none()
+                {
+                    let count = self.snippets.snippets.len();
+                    if count > 0 {
+                        manager.selected = if down {
+                            (manager.selected + 1).min(count - 1)
+                        } else {
+                            manager.selected.saturating_sub(1)
+                        };
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::SnippetManagerNew => {
+                if let Some(manager) = self.snippet_manager.as_mut() {
+                    manager.editing = Some(SnippetEdit {
+                        original: None,
+                        field: 0,
+                        name: String::new(),
+                        body: String::new(),
+                        description: String::new(),
+                    });
+                }
+                self.dirty = true;
+            }
+            Action::SnippetManagerEdit => {
+                let selected = self
+                    .snippet_manager
+                    .as_ref()
+                    .map(|manager| manager.selected)
+                    .unwrap_or(0);
+                let name = self.snippet_names().get(selected).cloned();
+                if let Some(name) = name
+                    && let Some(snippet) = self.snippets.get(&name).cloned()
+                    && let Some(manager) = self.snippet_manager.as_mut()
+                {
+                    manager.editing = Some(SnippetEdit {
+                        original: Some(name.clone()),
+                        field: 0,
+                        name,
+                        body: snippet.body,
+                        description: snippet.description,
+                    });
+                }
+                self.dirty = true;
+            }
+            Action::SnippetManagerDelete => {
+                if let Some(manager) = self.snippet_manager.as_ref()
+                    && manager.editing.is_none()
+                {
+                    let names = self.snippet_names();
+                    if let Some(name) = names.get(manager.selected).cloned() {
+                        self.snippets.remove(&name);
+                        if let Some(path) = &self.snippets_path
+                            && let Err(error) = self.snippets.save_to_path(path)
+                        {
+                            self.status_message = format!("snippet delete failed: {error}");
+                        } else {
+                            self.status_message = format!("snippet removed: {name}");
+                        }
+                        if let Some(manager) = self.snippet_manager.as_mut() {
+                            manager.selected = manager
+                                .selected
+                                .min(self.snippets.snippets.len().saturating_sub(1));
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::SnippetManagerField(down) => {
+                if let Some(edit) = self
+                    .snippet_manager
+                    .as_mut()
+                    .and_then(|manager| manager.editing.as_mut())
+                {
+                    edit.field = if down {
+                        (edit.field + 1) % 3
+                    } else {
+                        (edit.field + 2) % 3
+                    };
+                }
+                self.dirty = true;
+            }
+            Action::SnippetManagerChar(ch) => {
+                if let Some(edit) = self
+                    .snippet_manager
+                    .as_mut()
+                    .and_then(|manager| manager.editing.as_mut())
+                    && !ch.is_control()
+                {
+                    match edit.field {
+                        0 => edit.name.push(ch),
+                        1 => edit.body.push(ch),
+                        _ => edit.description.push(ch),
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::SnippetManagerBackspace => {
+                if let Some(edit) = self
+                    .snippet_manager
+                    .as_mut()
+                    .and_then(|manager| manager.editing.as_mut())
+                {
+                    match edit.field {
+                        0 => {
+                            edit.name.pop();
+                        }
+                        1 => {
+                            edit.body.pop();
+                        }
+                        _ => {
+                            edit.description.pop();
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::SnippetManagerSave => {
+                let edit = self
+                    .snippet_manager
+                    .as_mut()
+                    .and_then(|manager| manager.editing.take());
+                if let Some(edit) = edit {
+                    let result = self
+                        .snippets
+                        .upsert(&edit.name, &edit.body, &edit.description);
+                    match result {
+                        Ok(()) => {
+                            if let Some(original) = edit.original.as_deref()
+                                && original != edit.name.trim()
+                            {
+                                self.snippets.remove(original);
+                            }
+                            if let Some(path) = &self.snippets_path
+                                && let Err(error) = self.snippets.save_to_path(path)
+                            {
+                                self.status_message = format!("snippet save failed: {error}");
+                            } else {
+                                self.status_message =
+                                    format!("snippet saved: {}", edit.name.trim());
+                            }
+                            let names = self.snippet_names();
+                            if let Some(manager) = self.snippet_manager.as_mut()
+                                && let Some(index) =
+                                    names.iter().position(|n| n == edit.name.trim())
+                            {
+                                manager.selected = index;
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(manager) = self.snippet_manager.as_mut() {
+                                manager.editing = Some(edit);
+                            }
+                            self.status_message = error;
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::SnippetManagerCancel => {
+                let editing_was_open = self
+                    .snippet_manager
+                    .as_ref()
+                    .is_some_and(|manager| manager.editing.is_some());
+                if editing_was_open {
+                    if let Some(manager) = self.snippet_manager.as_mut() {
+                        manager.editing = None;
+                    }
+                } else {
+                    self.snippet_manager = None;
+                }
+                self.dirty = true;
+            }
+            Action::KeymapEditorOpen => {
+                self.keymap_editor = Some(KeymapEditorState {
+                    selected: 0,
+                    capturing: false,
+                    captured: Vec::new(),
+                    conflict: None,
+                    message: "Enter rebind · x restore · r reset all · Esc close".into(),
+                });
+                self.dirty = true;
+            }
+            Action::KeymapEditorMove(down) => {
+                let count = self.keymap_entries().len();
+                if let Some(editor) = self.keymap_editor.as_mut()
+                    && count > 0
+                {
+                    editor.selected = if down {
+                        (editor.selected + 1).min(count - 1)
+                    } else {
+                        editor.selected.saturating_sub(1)
+                    };
+                }
+                self.dirty = true;
+            }
+            Action::KeymapEditorCaptureStart => {
+                if let Some(editor) = self.keymap_editor.as_mut() {
+                    editor.capturing = true;
+                    editor.captured.clear();
+                    editor.conflict = None;
+                    editor.message = "press new keys · Enter finish · Esc cancel".into();
+                }
+                self.dirty = true;
+            }
+            Action::KeymapEditorCaptureKey(key) => {
+                let Some(editor_snapshot) = self.keymap_editor.as_ref() else {
+                    self.dirty = true;
+                    return;
+                };
+                if !editor_snapshot.capturing {
+                    self.dirty = true;
+                    return;
+                }
+                let selected = editor_snapshot.selected;
+                if matches!(key, Key::Esc) {
+                    if let Some(editor) = self.keymap_editor.as_mut() {
+                        editor.capturing = false;
+                        editor.captured.clear();
+                        editor.message = "cancelled".into();
+                    }
+                } else if matches!(key, Key::Enter) && !editor_snapshot.captured.is_empty() {
+                    let keys = editor_snapshot.captured.clone();
+                    let entries = self.keymap_entries();
+                    let conflict = entries.iter().find(|(id, existing, _)| {
+                        Some(id.as_str())
+                            != entries.get(selected).map(|(target, _, _)| target.as_str())
+                            && (existing == &keys
+                                || existing.starts_with(&keys)
+                                || keys.starts_with(existing))
+                    });
+                    if let Some((conflict_id, other_keys, _)) = conflict {
+                        let message = format!(
+                            "conflict with {conflict_id} ({})",
+                            other_keys
+                                .iter()
+                                .map(pgx_edit::keymap::key_label)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
+                        if let Some(editor) = self.keymap_editor.as_mut() {
+                            editor.conflict = Some(message);
+                            editor.message = "conflict — press keys to retry".into();
+                            editor.captured.clear();
+                        }
+                    } else if let Some((target_id, _, _)) = entries.get(selected).cloned() {
+                        let tokens = keys
+                            .iter()
+                            .map(pgx_edit::keymap::key_to_config)
+                            .collect::<Vec<_>>();
+                        let label = keys
+                            .iter()
+                            .map(pgx_edit::keymap::key_label)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        self.keymap_overrides.insert(target_id.clone(), tokens);
+                        self.rebuild_keymap();
+                        self.persist_settings();
+                        if let Some(editor) = self.keymap_editor.as_mut() {
+                            editor.capturing = false;
+                            editor.captured.clear();
+                            editor.conflict = None;
+                            editor.message = format!("bound {target_id} to {label}");
+                        }
+                    }
+                } else if let Some(editor) = self.keymap_editor.as_mut()
+                    && editor.captured.len() < 3
+                {
+                    editor.captured.push(key);
+                }
+                self.dirty = true;
+            }
+            Action::KeymapEditorClear => {
+                let selected = self
+                    .keymap_editor
+                    .as_ref()
+                    .map(|editor| editor.selected)
+                    .unwrap_or(0);
+                if let Some((id, _, _)) = self.keymap_entries().get(selected) {
+                    let id = id.clone();
+                    self.keymap_overrides.remove(&id);
+                    self.rebuild_keymap();
+                    self.persist_settings();
+                    if let Some(editor) = self.keymap_editor.as_mut() {
+                        editor.message = format!("restored default for {id}");
+                        editor.conflict = None;
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::KeymapEditorReset => {
+                self.keymap_overrides.clear();
+                self.rebuild_keymap();
+                self.persist_settings();
+                if let Some(editor) = self.keymap_editor.as_mut() {
+                    editor.message = "all keymap overrides reset".into();
+                    editor.capturing = false;
+                    editor.captured.clear();
+                    editor.conflict = None;
+                }
+                self.dirty = true;
+            }
+            Action::KeymapEditorCancel => {
+                self.keymap_editor = None;
+                self.dirty = true;
+            }
+            Action::MacroManagerOpen => {
+                self.macro_manager = Some(MacroManagerState::default());
+                self.dirty = true;
+            }
+            Action::MacroManagerMove(down) => {
+                if let Some(manager) = self.macro_manager.as_mut() {
+                    let count = self.macros.macros.len();
+                    if count > 0 {
+                        manager.selected = if down {
+                            (manager.selected + 1).min(count - 1)
+                        } else {
+                            manager.selected.saturating_sub(1)
+                        };
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::MacroManagerPlay => {
+                let selected = self
+                    .macro_manager
+                    .as_ref()
+                    .map(|manager| manager.selected)
+                    .unwrap_or(0);
+                if let Some(name) = self.macro_names().get(selected).cloned() {
+                    self.play_macro(&name);
+                }
+                self.dirty = true;
+            }
+            Action::MacroManagerDelete => {
+                let selected = self
+                    .macro_manager
+                    .as_ref()
+                    .map(|manager| manager.selected)
+                    .unwrap_or(0);
+                if let Some(name) = self.macro_names().get(selected).cloned() {
+                    self.macros.remove(&name);
+                    self.save_macros();
+                    if let Some(manager) = self.macro_manager.as_mut() {
+                        manager.selected = manager
+                            .selected
+                            .min(self.macros.macros.len().saturating_sub(1));
+                    }
+                    self.status_message = format!("macro removed: {name}");
+                }
+                self.dirty = true;
+            }
+            Action::MacroManagerRecordToggle => {
+                if self.macro_recording.is_some() {
+                    self.stop_macro_recording();
+                } else {
+                    self.mode = Mode::Command;
+                    self.command = "macro record ".into();
+                    self.macro_manager = None;
+                    self.status_message = "macro record name".into();
+                }
+                self.dirty = true;
+            }
+            Action::MacroManagerCancel => {
+                self.macro_manager = None;
+                self.dirty = true;
+            }
+            Action::MacroStop => {
+                self.stop_macro_recording();
                 self.dirty = true;
             }
             Action::SpacePrefix => {
@@ -2912,7 +4182,7 @@ impl AppState {
                         Key::Char(ch) => {
                             ch.is_alphanumeric() || ch == '_' || ch == '"' || ch == '.'
                         }
-                        Key::Backspace => true,
+                        Key::Backspace | Key::CtrlBackspace => true,
                         _ => false,
                     };
                     if typing {
@@ -3006,6 +4276,8 @@ impl AppState {
     /// accident.
     fn request_quit(&mut self) {
         if self.txn == "idle" || self.quit_pending {
+            self.save_current_session();
+            self.persist_settings();
             self.quit = true;
         } else {
             self.quit_pending = true;
@@ -3060,6 +4332,52 @@ impl AppState {
         self.results_visible_rows().saturating_add(2)
     }
 
+    /// Raw viewport height of the results body, without the grid header row.
+    fn results_inner_height(&self) -> usize {
+        let Some(rects) = self.layout_rects() else {
+            return 18;
+        };
+        let border = if self.grid.border == 0 { 0 } else { 2 };
+        usize::from(rects.results.height.saturating_sub(border)).max(1)
+    }
+
+    fn active_visible_rows(&self) -> Vec<usize> {
+        self.first_set()
+            .map(|set| pgx_ui::results::visible_row_indices(set, &self.grid))
+            .unwrap_or_default()
+    }
+
+    fn sync_combined_scroll(&mut self) {
+        if self.results.len() <= 1 || self.grid.detail_mode {
+            return;
+        }
+        let blocks = pgx_ui::results::combined_blocks(&self.results, &self.grid);
+        let Some(block) = blocks.get(self.result_index).copied() else {
+            return;
+        };
+        let set = &self.results[self.result_index];
+        let line = if set.columns.is_empty() {
+            block.start
+        } else {
+            let rows = pgx_ui::results::visible_row_indices(set, &self.grid);
+            let position = rows
+                .iter()
+                .position(|row| *row == self.grid.row)
+                .unwrap_or(0);
+            (block.rows_start + position).min(block.start + block.height.saturating_sub(1))
+        };
+        let height = self.results_inner_height();
+        let total = blocks.last().map_or(0, |block| block.start + block.height);
+        let max_scroll = total.saturating_sub(height);
+        let mut scroll = self.grid.combined_scroll.min(max_scroll);
+        if line < scroll {
+            scroll = line;
+        } else if line >= scroll + height {
+            scroll = line + 1 - height;
+        }
+        self.grid.combined_scroll = scroll.min(max_scroll);
+    }
+
     fn tree_height(&self) -> usize {
         self.layout_rects()
             .map_or(20, |rects| rects.tree.height as usize)
@@ -3080,9 +4398,13 @@ impl AppState {
         }
     }
 
-    /// `PagerState::scroll/goto` reserve one extra line in their max-top math.
-    fn pager_window_param(&self) -> usize {
-        self.pager_visible_rows().saturating_add(1)
+    fn pager_visible_cols(&self) -> usize {
+        let (cols, _) = self.term_size;
+        if cols == 0 {
+            80
+        } else {
+            usize::from(cols.saturating_sub(2)).max(1)
+        }
     }
 
     fn clamp_tree(&mut self) {
@@ -3222,6 +4544,64 @@ impl AppState {
         };
     }
 
+    fn rename_connection(&mut self, old: &str, new: &str) {
+        let new = new.trim();
+        if new.is_empty() {
+            self.status_message = "usage: :conn rename [old] <new>".into();
+            self.dirty = true;
+            return;
+        }
+        if self.connections.get(old).is_none() {
+            self.status_message = format!("no such connection: {old}");
+            self.dirty = true;
+            return;
+        }
+        if old != new && self.connections.get(new).is_some() {
+            self.status_message = format!("connection already exists: {new}");
+            self.dirty = true;
+            return;
+        }
+        let Some(mut entry) = self.connections.get(old).cloned() else {
+            return;
+        };
+        let old_name = entry.name.clone();
+        entry.name = new.to_owned();
+        if let Err(error) = SavedConnection::new(
+            &entry.name,
+            &entry.host,
+            entry.port,
+            &entry.user,
+            entry.password.clone(),
+            &entry.dbname,
+            entry.sslmode,
+        ) {
+            self.status_message = format!("invalid connection: {error}");
+            self.dirty = true;
+            return;
+        }
+        self.connections.remove(&old_name);
+        self.connections.upsert(entry);
+        if let Some(index) = self
+            .connections
+            .entries()
+            .iter()
+            .position(|candidate| candidate.name == new)
+        {
+            self.conn_selected = index;
+        }
+        if self.last_connection.as_deref() == Some(old_name.as_str()) {
+            self.last_connection = Some(new.to_owned());
+        }
+        match self.persist_connections() {
+            Ok(()) => {
+                self.status_message = format!("renamed {old_name} -> {new}");
+                self.persist_settings();
+            }
+            Err(error) => self.status_message = format!("rename saved but write failed: {error}"),
+        }
+        self.dirty = true;
+    }
+
     fn persist_connections(&self) -> std::io::Result<()> {
         match &self.connections_path {
             Some(path) => self.connections.save(path),
@@ -3316,7 +4696,7 @@ impl AppState {
         Config {
             theme: self.theme_name.clone(),
             tree_width: self.layout.tree_width,
-            editor_width: self.layout.editor_width,
+            editor_height: self.layout.editor_height,
             confirm_dangerous: self.confirm_dangerous,
             read_only: self.read_only,
             zebra: self.grid.zebra,
@@ -3325,6 +4705,11 @@ impl AppState {
             last_connection: self.last_connection.clone(),
             column_widths: self.column_widths.clone(),
             custom_theme: self.custom_theme.clone(),
+            sessions: self.sessions.clone(),
+            recent_export_dirs: self.recent_export_dirs.clone(),
+            recent_files: self.recent_files.clone(),
+            keymap_overrides: self.keymap_overrides.clone(),
+            syntax_hints: self.syntax_hints,
         }
     }
 
@@ -3627,6 +5012,35 @@ impl AppState {
         }
         self.picker.open = true;
         self.picker_mode = PickerMode::Themes;
+        self.dirty = true;
+    }
+
+    fn open_recent_files_picker(&mut self) {
+        let items: Vec<PickerItem> = self
+            .recent_files
+            .iter()
+            .map(|path| {
+                let label = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path)
+                    .to_owned();
+                PickerItem {
+                    label,
+                    value: path.clone(),
+                    preview: path.clone(),
+                    hint: "Enter".into(),
+                }
+            })
+            .collect();
+        if items.is_empty() {
+            self.status_message = "no recent files — :open <path>".into();
+            self.dirty = true;
+            return;
+        }
+        self.picker.set_items(items, "recent files");
+        self.picker.open = true;
+        self.picker_mode = PickerMode::RecentFiles;
         self.dirty = true;
     }
 
@@ -4105,6 +5519,7 @@ impl AppState {
                     tab.cursor = 0;
                 }
                 self.status_message = format!("opened {path}");
+                self.remember_recent_file(path);
                 self.dirty = true;
                 true
             }
@@ -4139,6 +5554,7 @@ impl AppState {
                     tab.path = Some(target.clone());
                 }
                 self.status_message = format!("wrote {target}");
+                self.remember_recent_file(&target);
             }
             Err(error) => self.status_message = format!("write failed: {error}"),
         }
@@ -4150,6 +5566,16 @@ impl AppState {
             let confirm = self.pending_confirm.is_some();
             self.start_run(true, confirm);
         }
+    }
+
+    fn remember_recent_file(&mut self, path: &str) {
+        let path = std::fs::canonicalize(path)
+            .map(|full| full.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_owned());
+        self.recent_files.retain(|existing| existing != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(12);
+        self.persist_settings();
     }
 
     fn rename_tab(&mut self, name: &str) {
@@ -4352,6 +5778,38 @@ impl AppState {
     /// One-line hotkey hints for the active mode, overlay, pane, or page.
     /// Rendered in the footer above the status bar.
     pub fn context_hints(&self) -> &'static str {
+        if self.pending_confirm.is_some() {
+            return "dangerous statement · y/Enter run · n/Esc cancel";
+        }
+        if self.export_dialog.is_some() {
+            return "export · Tab field · ←/→ value · Enter save · Esc cancel";
+        }
+        if self.copy_wizard.is_some() {
+            return "copy wizard · Tab field · i/e direction · f format · Enter run · Esc cancel";
+        }
+        if let Some(manager) = &self.snippet_manager {
+            return if manager.editing.is_some() {
+                "snippet · Tab field · Enter save · Esc cancel"
+            } else {
+                "snippets · j/k select · Enter edit · n new · d delete · Esc close"
+            };
+        }
+        if let Some(editor) = &self.keymap_editor {
+            return if editor.capturing {
+                "press new keys · Enter finish · Esc cancel"
+            } else {
+                "keymap · j/k move · Enter rebind · x restore · r reset · Esc close"
+            };
+        }
+        if self.macro_manager.is_some() {
+            return "macros · j/k select · Enter play · r record/stop · d delete · Esc close";
+        }
+        if self.connecting {
+            return "connecting in background · Esc cancel";
+        }
+        if self.copy_running {
+            return "copy running in background · Ctrl-c cancel";
+        }
         if self.data_edit_prompt.is_some() {
             return "type value (empty = NULL) · Enter stage edit · Esc cancel";
         }
@@ -4380,7 +5838,7 @@ impl AppState {
             return "type to filter · Up/Down move · Enter/Tab accept · Esc cancel";
         }
         if self.space_prefix {
-            return "r run · R all · t tree · d map · h history · c connections · s snippets · ? help";
+            return "r run · R all · q query · t tree · d map · h history · c connections · s snippets · ? help";
         }
         if self.pane_prefix {
             return "choose pane: h tree · j results · k/l editor";
@@ -4397,7 +5855,7 @@ impl AppState {
                         "j/k field · i/Enter edit/save · Esc cancel"
                     }
                 } else {
-                    "j/k move · Enter connect · n new · e edit · d delete · r reconnect"
+                    "j/k move · Enter connect · n new · e edit · d delete · r reconnect · D dup · R rename · t test · y copy"
                 }
             }
             Page::Settings => "j/k move · h/l adjust · Enter toggle · Esc back",
@@ -4420,7 +5878,7 @@ impl AppState {
                         if self.grid.inspecting {
                             "Esc close inspector"
                         } else {
-                            "hjkl/←→ move · Enter inspect · s sort · x expand · f freeze · F filter · r rows · y/Y copy · / search · [ ] switch"
+                            "hjkl/←→ move · Enter inspect · s sort · x expand · f freeze · F filter · r rows · y/Y copy · / search · z fold · [ ] switch"
                         }
                     }
                     Pane::Editor => {
@@ -4444,11 +5902,17 @@ impl AppState {
     /// Status text after a run: row count, plus elapsed time when `\timing`
     /// is on (psql is silent about timing by default).
     fn run_status(&self, elapsed: std::time::Duration) -> String {
-        let rows = self.first_set().map_or(0, |set| set.rows.len());
+        let summary = match self.first_set() {
+            Some(set) if set.columns.is_empty() && !set.command_tag.is_empty() => {
+                set.command_tag.clone()
+            }
+            Some(set) => format!("{} rows", set.rows.len()),
+            None => "0 rows".into(),
+        };
         if self.vars.timing() {
-            format!("{rows} rows · {} ms", elapsed.as_millis())
+            format!("{summary} · {} ms", elapsed.as_millis())
         } else {
-            format!("{rows} rows")
+            summary
         }
     }
 
@@ -4481,8 +5945,28 @@ impl AppState {
         if self.grid.detail_mode {
             self.grid.ensure_widths(columns);
             self.grid.row = self.grid.row.min(rows.saturating_sub(1));
-            self.grid.col = self.grid.col.min(columns.saturating_sub(1));
+            self.grid.normalize_col(columns);
             self.grid.top = self.grid.row;
+            return;
+        }
+        if self.results.len() > 1 {
+            self.grid.ensure_widths(columns);
+            self.grid.row = self.grid.row.min(rows.saturating_sub(1));
+            self.grid.normalize_col(columns);
+            if self.grid.filter_only
+                && !self.grid.query.trim().is_empty()
+                && let Some(set) = self.first_set()
+            {
+                let indices = pgx_ui::results::visible_row_indices(set, &self.grid);
+                if let Some(&first) = indices.first()
+                    && !indices.contains(&self.grid.row)
+                {
+                    self.grid.row = first;
+                }
+            }
+            let total = pgx_ui::results::combined_line_count(&self.results, &self.grid);
+            let height = self.results_inner_height();
+            self.grid.combined_scroll = self.grid.combined_scroll.min(total.saturating_sub(height));
             return;
         }
         self.grid.clamp(rows, columns, self.grid_clamp_height());
@@ -4532,9 +6016,263 @@ impl AppState {
             && crate::guard::classify(&request.sql).is_some()
         {
             self.pending_confirm = Some(request);
-            self.status_message = "dangerous statement — run again to confirm".into();
+            self.status_message = "dangerous statement — confirm in dialog (y/n)".into();
             self.dirty = true;
             return;
+        }
+        self.launch_request(request);
+    }
+
+    /// Open the export format/path dialog with a default path.
+    fn open_export_dialog(&mut self, format: pgx_db::export::Format) {
+        if self.first_set().is_none() {
+            self.status_message = "nothing to export".into();
+            return;
+        }
+        let filename = format!("export.{}", format.extension());
+        let path = self
+            .recent_export_dirs
+            .last()
+            .map(|dir| format!("{}/{}", dir.trim_end_matches('/'), filename))
+            .unwrap_or(filename);
+        self.export_dialog = Some(ExportDialog {
+            format,
+            path,
+            field: 1,
+            recent_selected: self.recent_export_dirs.len().saturating_sub(1),
+        });
+        self.status_message = "export: Tab field · ←/→ value · Enter save · Esc cancel".into();
+        self.dirty = true;
+    }
+
+    fn remember_export_dir(&mut self, path: &str) {
+        let dir = std::path::Path::new(path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".into());
+        self.recent_export_dirs.retain(|existing| existing != &dir);
+        self.recent_export_dirs.push(dir);
+        while self.recent_export_dirs.len() > 10 {
+            self.recent_export_dirs.remove(0);
+        }
+        self.persist_settings();
+    }
+
+    fn open_copy_wizard(&mut self) {
+        let path = self
+            .recent_export_dirs
+            .last()
+            .map(|dir| format!("{}/export.csv", dir.trim_end_matches('/')))
+            .unwrap_or_else(|| "export.csv".into());
+        self.copy_wizard = Some(CopyWizardState {
+            direction: CopyDirection::Import,
+            format: pgx_db::export::Format::Csv,
+            table: String::new(),
+            path,
+            columns: String::new(),
+            field: 0,
+            preview: Vec::new(),
+        });
+        self.refresh_copy_preview();
+        self.status_message =
+            "copy wizard: Tab field · i/e direction · f format · Enter run · Esc cancel".into();
+        self.dirty = true;
+    }
+
+    fn refresh_copy_preview(&mut self) {
+        let Some(wizard) = self.copy_wizard.as_mut() else {
+            return;
+        };
+        let mut preview = Vec::new();
+        match wizard.direction {
+            CopyDirection::Import => {
+                let delimiter = if wizard.format == pgx_db::export::Format::Tsv {
+                    '\t'
+                } else {
+                    ','
+                };
+                if wizard.path.trim().is_empty() {
+                    preview.push("path required to preview mapping".into());
+                } else {
+                    match std::fs::File::open(wizard.path.trim()) {
+                        Ok(file) => {
+                            use std::io::Read;
+                            let mut text = String::new();
+                            let _ = file.take(4096).read_to_string(&mut text);
+                            let lines: Vec<&str> = text.lines().take(4).collect();
+                            if let Some(header) = lines.first() {
+                                let columns: Vec<String> = header
+                                    .split(delimiter)
+                                    .map(|col| col.trim().trim_matches('"').to_owned())
+                                    .collect();
+                                let mapping = if wizard.columns.trim().is_empty() {
+                                    format!("{} → table columns (auto)", columns.join(", "))
+                                } else {
+                                    wizard.columns.clone()
+                                };
+                                preview.push(format!("mapping: {mapping}"));
+                                preview.push(format!(
+                                    "file columns ({}): {}",
+                                    columns.len(),
+                                    columns.join(", ")
+                                ));
+                                for row in lines.iter().skip(1) {
+                                    preview.push(format!(
+                                        "row: {}",
+                                        row.chars().take(48).collect::<String>()
+                                    ));
+                                }
+                            } else {
+                                preview.push("file is empty".into());
+                            }
+                        }
+                        Err(error) => preview.push(format!("cannot read file: {error}")),
+                    }
+                }
+            }
+            CopyDirection::Export => {
+                let table = normalize_relation(wizard.table.trim());
+                let columns = if table.is_empty() {
+                    Vec::new()
+                } else {
+                    self.catalog.columns_of(&table)
+                };
+                if columns.is_empty() {
+                    preview.push("select a table to preview columns".into());
+                } else {
+                    preview.push(format!(
+                        "columns ({}): {}",
+                        columns.len(),
+                        columns
+                            .iter()
+                            .map(|column| column.label.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                preview.push(format!(
+                    "export: {} as {} to {}",
+                    if wizard.table.trim().is_empty() {
+                        "table"
+                    } else {
+                        wizard.table.trim()
+                    },
+                    wizard.format.label(),
+                    wizard.path
+                ));
+            }
+        }
+        if self.read_only && wizard.direction == CopyDirection::Import {
+            preview.push("read-only: import disabled".into());
+        }
+        wizard.preview = preview;
+    }
+
+    fn open_snippet_manager(&mut self) {
+        self.snippet_manager = Some(SnippetManagerState {
+            selected: 0,
+            editing: None,
+        });
+        self.status_message = "snippets: Enter edit · n new · d delete · Esc close".into();
+        self.dirty = true;
+    }
+
+    pub fn snippet_names(&self) -> Vec<String> {
+        self.snippets.snippets.keys().cloned().collect()
+    }
+
+    pub fn keymap_entries(&self) -> Vec<(String, Vec<Key>, pgx_edit::command::Command)> {
+        let mut entries: Vec<_> = self
+            .keymap
+            .all_bindings()
+            .into_iter()
+            .map(|(keys, command)| (pgx_edit::keymap::command_id(&command), keys, command))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    }
+
+    pub fn rebuild_keymap(&mut self) {
+        let overrides: Vec<(String, Vec<Key>)> = self
+            .keymap_overrides
+            .iter()
+            .filter_map(|(id, tokens)| {
+                let keys: Option<Vec<Key>> = tokens
+                    .iter()
+                    .map(|token| pgx_edit::keymap::key_from_config(token))
+                    .collect();
+                keys.filter(|keys| !keys.is_empty())
+                    .map(|keys| (id.clone(), keys))
+            })
+            .collect();
+        self.keymap = Keymap::with_overrides(&overrides);
+    }
+
+    pub fn macro_names(&self) -> Vec<String> {
+        self.macros.names()
+    }
+
+    fn save_macros(&mut self) {
+        if let Some(path) = &self.macros_path
+            && let Err(error) = self.macros.save_to_path(path)
+        {
+            self.status_message = format!("macro save failed: {error}");
+        }
+    }
+
+    fn stop_macro_recording(&mut self) {
+        if let Some(recording) = self.macro_recording.take() {
+            if recording.body.trim().is_empty() {
+                self.status_message = format!("macro {} empty — not saved", recording.name);
+            } else {
+                match self
+                    .macros
+                    .upsert(&recording.name, &recording.body, "recorded macro")
+                {
+                    Ok(()) => {
+                        self.status_message = format!(
+                            "macro saved: {} ({} bytes)",
+                            recording.name,
+                            recording.body.len()
+                        );
+                        self.save_macros();
+                    }
+                    Err(error) => self.status_message = error,
+                }
+            }
+        } else {
+            self.status_message = "not recording a macro".into();
+        }
+    }
+
+    fn play_macro(&mut self, name: &str) {
+        let Some(macro_body) = self.macros.get(name).map(|entry| entry.body.clone()) else {
+            self.status_message = format!("no such macro: {name}");
+            return;
+        };
+        self.macro_manager = None;
+        self.editor = EditorState::new(&macro_body);
+        self.sync_active_tab();
+        self.completion.close();
+        self.page = Page::Sql;
+        self.focus = Pane::Editor;
+        self.start_run(true, false);
+        if self.pending_confirm.is_some() {
+            self.status_message = format!("macro {name}: dangerous statement — confirm with y");
+        } else if self.running {
+            self.status_message = format!("playing macro: {name}");
+        }
+        self.dirty = true;
+    }
+
+    /// Execute a guard-checked request; records into an active macro.
+    fn launch_request(&mut self, request: RunRequest) {
+        if let Some(recording) = self.macro_recording.as_mut() {
+            if !recording.body.is_empty() {
+                recording.body.push('\n');
+            }
+            recording.body.push_str(&request.sql);
         }
         self.pending_history = Some(request.clone());
         self.pending_run = Some(request);
@@ -4542,6 +6280,72 @@ impl AppState {
         self.cancel_flag.store(false, Ordering::SeqCst);
         self.status_message = "running".into();
         self.dirty = true;
+    }
+
+    /// Capture the current tabs/layout/history position for session restore.
+    fn save_current_session(&mut self) {
+        if !self.connected || self.connection_identity == "not connected" {
+            return;
+        }
+        self.sync_active_tab();
+        let tabs = self
+            .tabs
+            .tabs
+            .iter()
+            .map(|tab| SessionTab {
+                name: tab.name.clone(),
+                text: tab.text.clone(),
+                cursor: tab.cursor,
+                path: tab.path.clone(),
+            })
+            .collect();
+        self.sessions.insert(
+            self.connection_identity.clone(),
+            SessionSnapshot {
+                tabs,
+                active_tab: self.tabs.active,
+                tree_width: Some(self.layout.tree_width),
+                editor_height: Some(self.layout.editor_height),
+                last_query: self.last_sql.clone(),
+                history_selected: self.history_selected,
+                history_top: self.history_top,
+            },
+        );
+    }
+
+    fn restore_session(&mut self, snapshot: &SessionSnapshot) {
+        if !snapshot.tabs.is_empty() {
+            self.tabs = pgx_ui::tabs::TabsState {
+                tabs: snapshot
+                    .tabs
+                    .iter()
+                    .map(|tab| pgx_ui::tabs::BufferTab {
+                        name: tab.name.clone(),
+                        text: tab.text.clone(),
+                        cursor: tab.cursor,
+                        path: tab.path.clone(),
+                    })
+                    .collect(),
+                active: snapshot.active_tab.min(snapshot.tabs.len() - 1),
+            };
+            self.load_active_tab();
+        }
+        if let Some(width) = snapshot.tree_width {
+            self.layout.tree_width = width.clamp(
+                pgx_ui::layout::TREE_WIDTH_MIN,
+                pgx_ui::layout::TREE_WIDTH_MAX,
+            );
+        }
+        if let Some(width) = snapshot.editor_height {
+            self.layout.editor_height = width.clamp(
+                pgx_ui::layout::EDITOR_HEIGHT_MIN,
+                pgx_ui::layout::EDITOR_HEIGHT_MAX,
+            );
+        }
+        self.last_sql = snapshot.last_query.clone();
+        self.history_selected = snapshot.history_selected;
+        self.history_top = snapshot.history_top;
+        self.clamp_history();
     }
 
     /// Execute a `:` command line. Unknown commands report instead of
@@ -4557,12 +6361,12 @@ impl AppState {
             "open" | "edit" => {
                 let path = command.strip_prefix(verb).unwrap_or("").trim();
                 if path.is_empty() {
-                    self.status_message = "usage: :open <path>".into();
-                    self.dirty = true;
+                    self.open_recent_files_picker();
                 } else {
                     self.open_file(path);
                 }
             }
+            "recent" | "recent-files" => self.open_recent_files_picker(),
             "write" | "w" => {
                 let path = command.strip_prefix(verb).unwrap_or("").trim();
                 self.write_file((!path.is_empty()).then_some(path));
@@ -4647,15 +6451,183 @@ impl AppState {
                 }
             }
             "export" => {
-                let format = parts
-                    .next()
-                    .and_then(pgx_db::export::Format::parse)
-                    .unwrap_or(pgx_db::export::Format::Csv);
-                let path = parts
-                    .next()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("export.{}", format.extension()));
-                self.reduce(Action::ExportTo(format, path));
+                let first = parts.next();
+                let path_arg = parts.next();
+                if first.is_none() {
+                    self.reduce(Action::ExportDialogOpen(pgx_db::export::Format::Csv));
+                } else {
+                    let format = first
+                        .and_then(pgx_db::export::Format::parse)
+                        .unwrap_or(pgx_db::export::Format::Csv);
+                    match path_arg {
+                        Some(path) => {
+                            let path = path.to_owned();
+                            self.remember_export_dir(&path);
+                            self.reduce(Action::ExportTo(format, path));
+                        }
+                        None if pgx_db::export::Format::parse(first.unwrap_or("")).is_some() => {
+                            self.reduce(Action::ExportDialogOpen(format));
+                        }
+                        None => {
+                            let path = first.unwrap_or("").to_owned();
+                            self.remember_export_dir(&path);
+                            self.reduce(Action::ExportTo(format, path));
+                        }
+                    }
+                }
+            }
+            "sort-reset" => self.reduce(Action::GridSortReset),
+            "copywizard" | "copy-wizard" => self.reduce(Action::CopyWizardOpen),
+            "keymap" | "keys" => {
+                if matches!(parts.next(), Some("reset")) {
+                    self.status_message = "keymap reset".into();
+                    self.reduce(Action::KeymapEditorReset);
+                } else {
+                    self.reduce(Action::KeymapEditorOpen);
+                }
+            }
+            "pager" => match parts.next() {
+                Some("regex") => self.reduce(Action::PagerSearchToggleRegex),
+                Some("case") => self.reduce(Action::PagerSearchToggleCase),
+                _ => self.reduce(Action::PagerOpen),
+            },
+            "diff" | "schemadiff" | "schema-diff" => {
+                let rest = command
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                let mut args = rest.split_whitespace();
+                let left = args.next().unwrap_or("").to_owned();
+                let right = args.next().unwrap_or("").to_owned();
+                if left.is_empty() || right.is_empty() {
+                    self.status_message =
+                        "usage: :diff <connection-a> <connection-b> (saved names or URLs)".into();
+                } else {
+                    self.pending_schema_diff = Some(SchemaDiffRequest { left, right });
+                    self.status_message = "loading schema diff".into();
+                }
+            }
+            "config" => {
+                let sub = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                if path.is_empty() {
+                    self.status_message = "usage: :config export|import <path>".into();
+                } else if sub == "export" {
+                    let portable = PortableConfig {
+                        keymap_overrides: self.keymap_overrides.clone(),
+                        macros: self.macros.clone(),
+                    };
+                    match toml::to_string_pretty(&portable)
+                        .map_err(|error| error.to_string())
+                        .and_then(|text| {
+                            std::fs::write(path, text).map_err(|error| error.to_string())
+                        }) {
+                        Ok(()) => {
+                            self.status_message = format!("exported keymap + macros to {path}")
+                        }
+                        Err(error) => {
+                            self.status_message = format!("config export failed: {error}")
+                        }
+                    }
+                } else if sub == "import" {
+                    match std::fs::read_to_string(path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|text| {
+                            toml::from_str::<PortableConfig>(&text)
+                                .map_err(|error| error.to_string())
+                        }) {
+                        Ok(portable) => {
+                            self.keymap_overrides = portable.keymap_overrides;
+                            self.macros = portable.macros;
+                            self.rebuild_keymap();
+                            self.status_message = format!("imported keymap + macros from {path}");
+                            self.save_macros();
+                            self.persist_settings();
+                        }
+                        Err(error) => {
+                            self.status_message = format!("config import failed: {error}")
+                        }
+                    }
+                } else {
+                    self.status_message = "usage: :config export|import <path>".into();
+                }
+            }
+            "macro" | "macros" => {
+                let rest = command
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                let mut sub = rest.splitn(2, char::is_whitespace);
+                let action = sub.next().unwrap_or("");
+                let tail = sub.next().unwrap_or("").trim();
+                match action {
+                    "" | "list" => self.reduce(Action::MacroManagerOpen),
+                    "add" | "set" => {
+                        let mut pieces = tail.splitn(2, char::is_whitespace);
+                        let name = pieces.next().unwrap_or("");
+                        let body = pieces.next().unwrap_or("").trim();
+                        if body.is_empty() {
+                            let body = self.editor.buffer.text();
+                            match self.macros.upsert(name, &body, "") {
+                                Ok(()) => {
+                                    self.status_message =
+                                        format!("macro saved from buffer: {name}");
+                                    self.save_macros();
+                                }
+                                Err(error) => self.status_message = error,
+                            }
+                        } else {
+                            match self.macros.upsert(name, body, "") {
+                                Ok(()) => {
+                                    self.status_message = format!("macro saved: {name}");
+                                    self.save_macros();
+                                }
+                                Err(error) => self.status_message = error,
+                            }
+                        }
+                    }
+                    "record" => {
+                        let name = tail.split_whitespace().next().unwrap_or("");
+                        if name.is_empty() {
+                            self.status_message = "usage: :macro record <name>".into();
+                        } else if self.macro_recording.is_some() {
+                            self.status_message =
+                                "already recording a macro — :macro stop first".into();
+                        } else if let Err(error) = self.macros.upsert(name, " ", "recording") {
+                            self.status_message = error;
+                        } else {
+                            self.macros.remove(name);
+                            self.macro_recording = Some(MacroRecording {
+                                name: name.to_owned(),
+                                body: String::new(),
+                            });
+                            self.status_message =
+                                format!("recording macro {name} — run queries then :macro stop");
+                        }
+                    }
+                    "stop" => self.reduce(Action::MacroStop),
+                    "play" | "run" => {
+                        let name = tail.split_whitespace().next().unwrap_or("");
+                        if name.is_empty() {
+                            self.status_message = "usage: :macro play <name>".into();
+                        } else {
+                            self.play_macro(name);
+                        }
+                    }
+                    "del" | "delete" | "remove" => {
+                        let name = tail.split_whitespace().next().unwrap_or("");
+                        if self.macros.remove(name) {
+                            self.status_message = format!("macro removed: {name}");
+                            self.save_macros();
+                        } else {
+                            self.status_message = format!("no such macro: {name}");
+                        }
+                    }
+                    _ => {
+                        self.status_message =
+                            "usage: :macro [list | add <name> [sql] | record <name> | stop | play <name> | del <name>]".into();
+                    }
+                }
             }
             "connect" => {
                 let url = command["connect".len()..].trim().to_owned();
@@ -4693,14 +6665,24 @@ impl AppState {
                     "import" => {
                         let path = theme_parts.next().unwrap_or("");
                         if path.is_empty() {
-                            self.status_message = "usage: :theme import <theme.toml>".into();
+                            self.status_message =
+                                "usage: :theme import <theme.toml|scheme.conf>".into();
                         } else {
-                            match std::fs::read_to_string(path)
+                            let parsed = std::fs::read_to_string(path)
                                 .map_err(|error| error.to_string())
                                 .and_then(|text| {
-                                    toml::from_str::<pgx_ui::theme::Theme>(&text)
-                                        .map_err(|error| error.to_string())
-                                }) {
+                                    toml::from_str::<pgx_ui::theme::Theme>(&text).or_else(
+                                        |toml_error| {
+                                            pgx_ui::theme::from_terminal_scheme(&text)
+                                                .map_err(|scheme_error| {
+                                                    format!(
+                                                        "TOML ({toml_error}); terminal scheme ({scheme_error})"
+                                                    )
+                                                })
+                                        },
+                                    )
+                                });
+                            match parsed {
                                 Ok(theme) => {
                                     self.theme = theme.clone();
                                     self.custom_theme = Some(theme);
@@ -4829,6 +6811,16 @@ impl AppState {
                         self.status_message = "casual editing: off".into();
                         self.persist_settings();
                     }
+                    ("syntax-hints" | "syntax_hints", "on" | "true" | "1") => {
+                        self.syntax_hints = true;
+                        self.status_message = "syntax hints: on (feature flag)".into();
+                        self.persist_settings();
+                    }
+                    ("syntax-hints" | "syntax_hints", "off" | "false" | "0") => {
+                        self.syntax_hints = false;
+                        self.status_message = "syntax hints: off".into();
+                        self.persist_settings();
+                    }
                     ("", _) => self.status_message = "usage: :set <key> <value>".into(),
                     (key, "") => self.status_message = format!("usage: :set {key} <value>"),
                     (key, value) => {
@@ -4862,7 +6854,36 @@ impl AppState {
                     self.help_open = true;
                 }
             }
-            "schema" | "map" | "graph" => self.reduce(Action::SchemaMapOpen),
+            "schema" | "map" | "graph" => {
+                let rest = command
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                if let Some(path) = rest.strip_prefix("export") {
+                    let path = path.trim();
+                    if path.is_empty() {
+                        self.status_message = "usage: :schema export <file.svg|file.txt>".into();
+                    } else if self.schema_graph.tables.is_empty() {
+                        self.status_message = "schema graph empty — press r on map first".into();
+                    } else {
+                        let (text, kind) = if path.to_ascii_lowercase().ends_with(".svg") {
+                            (self.schema_graph.to_svg(), "SVG")
+                        } else {
+                            (self.schema_graph.to_text(), "text")
+                        };
+                        match std::fs::write(path, text) {
+                            Ok(()) => {
+                                self.status_message = format!("schema {kind} exported to {path}")
+                            }
+                            Err(error) => {
+                                self.status_message = format!("schema export failed: {error}")
+                            }
+                        }
+                    }
+                } else {
+                    self.reduce(Action::SchemaMapOpen);
+                }
+            }
             "snippet" | "snippets" => {
                 let rest = command.strip_prefix(verb).unwrap_or("").trim();
                 let mut sub = rest.splitn(2, char::is_whitespace);
@@ -4870,6 +6891,7 @@ impl AppState {
                 let tail = sub.next().unwrap_or("").trim();
                 match action {
                     "" | "list" => self.reduce(Action::PickerOpenSnippets),
+                    "manage" | "manager" | "ui" => self.reduce(Action::SnippetManagerOpen),
                     "add" | "set" => {
                         let mut pieces = tail.splitn(2, char::is_whitespace);
                         let name = pieces.next().unwrap_or("");
@@ -4896,11 +6918,13 @@ impl AppState {
                     "del" | "delete" | "remove" => {
                         let name = tail.split_whitespace().next().unwrap_or("");
                         if self.snippets.remove(name) {
-                            let _ = self
-                                .snippets_path
-                                .as_ref()
-                                .map(|path| self.snippets.save_to_path(path));
-                            self.status_message = format!("snippet removed: {name}");
+                            if let Some(path) = &self.snippets_path
+                                && let Err(error) = self.snippets.save_to_path(path)
+                            {
+                                self.status_message = format!("snippet delete failed: {error}");
+                            } else {
+                                self.status_message = format!("snippet removed: {name}");
+                            }
                         } else {
                             self.status_message = format!("no such snippet: {name}");
                         }
@@ -4983,6 +7007,52 @@ impl AppState {
                         None => self.status_message = format!("no such connection: {name}"),
                     }
                 }
+                Some("duplicate" | "dup") => {
+                    self.reduce(Action::ConnDuplicate);
+                }
+                Some("rename") => {
+                    let rest = command
+                        .split_once("rename")
+                        .map(|(_, rest)| rest.trim())
+                        .unwrap_or("");
+                    let args: Vec<&str> = rest.split_whitespace().collect();
+                    let (old, new) = match args.as_slice() {
+                        [new] => {
+                            let old = self
+                                .connections
+                                .entries()
+                                .get(self.conn_selected)
+                                .map(|entry| entry.name.clone());
+                            (old.unwrap_or_default(), (*new).to_owned())
+                        }
+                        [old, new, ..] => ((*old).to_owned(), (*new).to_owned()),
+                        _ => {
+                            self.status_message = "usage: :conn rename [old] <new>".into();
+                            return;
+                        }
+                    };
+                    self.rename_connection(&old, &new);
+                }
+                Some("test") => {
+                    let name = parts.next().unwrap_or("").to_owned();
+                    match self.connections.get(&name).cloned() {
+                        Some(entry) => {
+                            self.pending_conn_test = Some(entry.clone());
+                            self.status_message = format!("testing {}", entry.name);
+                        }
+                        None => {
+                            if let Some(entry) =
+                                self.connections.entries().get(self.conn_selected).cloned()
+                            {
+                                self.pending_conn_test = Some(entry.clone());
+                                self.status_message = format!("testing {}", entry.name);
+                            } else {
+                                self.status_message = "no saved connection to test".into();
+                            }
+                        }
+                    }
+                }
+                Some("copy") => self.reduce(Action::ConnCopyHandle),
                 _ => self.reduce(Action::PageSwitch(Page::Connections)),
             },
             "conninfo" => self.reduce(Action::ConnInfo),
@@ -5080,13 +7150,22 @@ impl AppState {
             DbEvent::Connected { label, identity } => {
                 let same_target = self.connection_identity != "not connected"
                     && self.connection_identity == identity;
+                let previous_identity = self.connection_identity.clone();
+                if previous_identity != "not connected" && previous_identity != identity {
+                    self.save_current_session();
+                }
                 self.connected = true;
+                self.connecting = false;
+                self.connect_started = None;
+                self.connect_label.clear();
+                self.pending_cancel_connect = false;
+                self.notifications_unseen = 0;
                 self.connection_lost = false;
                 self.reconnect_remaining = 0;
                 self.pending_reconnect = false;
                 self.last_connected_at = Some(now_secs());
                 self.connection_label = label;
-                self.connection_identity = identity;
+                self.connection_identity = identity.clone();
                 self.txn = "idle".into();
                 self.status_message = "connected".into();
                 self.running = false;
@@ -5145,8 +7224,13 @@ impl AppState {
                     self.grid.top = 0;
                     self.grid.widths.clear();
                     self.grid.sort = None;
+                    self.grid.original_rows = None;
                     self.grid.query.clear();
                     self.output_file = None;
+                    if let Some(snapshot) = self.sessions.get(&identity).cloned() {
+                        self.restore_session(&snapshot);
+                        self.status_message = "connected · session restored".into();
+                    }
                 }
             }
             DbEvent::Results {
@@ -5161,11 +7245,14 @@ impl AppState {
                 self.results = sets;
                 self.result_index = 0;
                 self.grid.sort = None;
+                self.grid.original_rows = None;
                 self.grid.detail_mode = false;
                 self.grid.hidden_columns.clear();
                 self.grid.row = 0;
                 self.grid.col = 0;
                 self.grid.top = 0;
+                self.grid.combined_scroll = 0;
+                self.grid.collapsed_sets.clear();
                 if let Some(sql) = sql {
                     self.last_sql = Some(sql.clone());
                     self.result_sql = Some(sql);
@@ -5204,8 +7291,11 @@ impl AppState {
                 self.finish_data_edit_commit(false);
                 self.results = vec![error_result_set(&message, std::time::Duration::ZERO)];
                 self.result_index = 0;
+                self.grid.combined_scroll = 0;
+                self.grid.collapsed_sets.clear();
                 self.result_sql = None;
                 self.grid.sort = None;
+                self.grid.original_rows = None;
                 self.grid.detail_mode = false;
                 self.grid.expanded = false;
                 self.grid.inspecting = false;
@@ -5274,8 +7364,11 @@ impl AppState {
                 }
                 self.results = vec![set];
                 self.result_index = 0;
+                self.grid.combined_scroll = 0;
+                self.grid.collapsed_sets.clear();
                 self.result_sql = None;
                 self.grid.sort = None;
+                self.grid.original_rows = None;
                 self.grid.ensure_widths(1);
                 self.grid.row = 0;
                 self.grid.col = 0;
@@ -5328,6 +7421,7 @@ impl AppState {
                         0
                     };
                     self.grid.sort = None;
+                    self.grid.original_rows = None;
                     self.grid.detail_mode = false;
                     self.grid.inspecting = false;
                     self.grid.hidden_columns.clear();
@@ -5383,6 +7477,8 @@ impl AppState {
             DbEvent::WatchUpdate { sets, elapsed, txn } => {
                 self.results = sets;
                 self.result_index = 0;
+                self.grid.combined_scroll = 0;
+                self.grid.collapsed_sets.clear();
                 self.result_sql = None;
                 self.grid.detail_mode = false;
                 if let Some(set) = self.results.first() {
@@ -5398,6 +7494,35 @@ impl AppState {
                 } else {
                     format!("export failed: {message}")
                 };
+            }
+            DbEvent::CopyDone { ok, message } => {
+                self.copy_running = false;
+                self.pending_cancel_copy = false;
+                self.status_message = if ok {
+                    message.clone()
+                } else {
+                    format!("copy failed: {message}")
+                };
+                self.toasts
+                    .show(&format!("copy: {message}"), if ok { 10 } else { 25 });
+            }
+            DbEvent::ConnTestResult { name, ok, message } => {
+                self.status_message = if ok {
+                    format!("connection {name}: ok ({message})")
+                } else {
+                    format!("connection {name}: failed — {message}")
+                };
+                self.toasts
+                    .show(&self.status_message.clone(), if ok { 10 } else { 25 });
+            }
+            DbEvent::SchemaDiff { ok, text } => {
+                if ok {
+                    self.pager.open(&text);
+                    self.status_message = "schema diff".into();
+                } else {
+                    self.status_message = format!("schema diff failed: {text}");
+                    self.toasts.show(&self.status_message.clone(), 25);
+                }
             }
             DbEvent::EditRequest { text } => {
                 self.running = false;
@@ -5427,6 +7552,12 @@ impl AppState {
                 }
             }
             DbEvent::Notify { channel, payload } => {
+                let viewing_inbox = self.page == Page::Sql
+                    && self.focus == Pane::Results
+                    && self.panel_tab == PanelTab::Output;
+                if !viewing_inbox {
+                    self.notifications_unseen = self.notifications_unseen.saturating_add(1);
+                }
                 self.toasts.show(&format!("{channel}: {payload}"), 15);
                 self.notifications.push(NotifyMessage { channel, payload });
                 if self.notifications.len() > 200 {
@@ -5657,6 +7788,18 @@ impl AppState {
                 }
                 Key::Delete => {
                     command::apply(&mut self.editor, Command::DeleteForward);
+                }
+                Key::CtrlBackspace => {
+                    command::apply(&mut self.editor, Command::DeleteWordBackward);
+                }
+                Key::CtrlDelete => {
+                    command::apply(&mut self.editor, Command::DeleteWordForward);
+                }
+                Key::Ctrl('k') => {
+                    command::apply(&mut self.editor, Command::DeleteLine);
+                }
+                Key::Ctrl('l') => {
+                    command::apply(&mut self.editor, Command::ClearEditor);
                 }
                 Key::Left => command::apply(&mut self.editor, Command::Motion(Motion::Left)),
                 Key::Right => command::apply(&mut self.editor, Command::Motion(Motion::Right)),
@@ -6023,9 +8166,13 @@ fn to_candidate(item: pgx_db::completion::CompletionItem) -> pgx_ui::completion:
 mod tests {
     use super::{Action, AppState, Mode, PickerMode};
     use pgx_db::config::SslMode;
+    use pgx_db::connections::SavedConnection;
     use pgx_db::exec::DbEvent;
+    use pgx_db::result::ResultSet;
     use pgx_ui::layout::Pane;
-    use pgx_ui::pages::{CONN_NAME, CONN_PASSWORD, CONN_PORT, CONN_SSL, CONN_URL, CONN_USER, Page};
+    use pgx_ui::pages::{
+        CONN_NAME, CONN_PASSWORD, CONN_PORT, CONN_SSL, CONN_URL, CONN_USER, Page, PanelTab,
+    };
 
     #[test]
     fn focus_switches_and_clears_prefix() {
@@ -6089,6 +8236,8 @@ mod tests {
             "{}",
             state.status_message
         );
+        state.reduce(Action::GridToggleCollapse);
+        assert!(state.grid.collapsed_sets.contains(&0));
         state.reduce(Action::TreeRefresh);
         assert!(
             state.status_message.contains("not connected"),
@@ -6205,7 +8354,7 @@ mod tests {
         let saved = crate::config::Config::load_from_path(&path);
         assert_eq!(saved.theme, "nord");
         assert_eq!(saved.tree_width, state.layout.tree_width);
-        assert_eq!(saved.editor_width, state.layout.editor_width);
+        assert_eq!(saved.editor_height, state.layout.editor_height);
         assert_eq!(saved.confirm_dangerous, state.confirm_dangerous);
         assert_eq!(saved.read_only, state.read_only);
         assert_eq!(saved.zebra, state.grid.zebra);
@@ -7127,7 +9276,7 @@ mod tests {
         state.reduce(Action::ResizeTree(5.0));
         state.reduce(Action::ResizeEditor(-1.0));
         assert_eq!(state.layout.tree_width, 0.45);
-        assert_eq!(state.layout.editor_width, 0.25);
+        assert_eq!(state.layout.editor_height, 0.25);
     }
 
     /// Build a state with the editor text set and a catalog loaded from
@@ -7468,7 +9617,32 @@ mod tests {
     #[test]
     fn scenario_29_string_literal_does_not_panic() {
         let state = completion_state("select 'from users' ", vec![table("public", "users")]);
-        let _ = &state;
+        assert_eq!(state.editor.buffer.text(), "select 'from users' ");
+        assert_eq!(
+            state.editor.selection.head(),
+            state.editor.buffer.len_chars()
+        );
+    }
+
+    #[test]
+    fn insert_shortcuts_edit_words_lines_and_clear() {
+        use pgx_edit::keymap::Key;
+        use pgx_edit::selection::Selection;
+        let mut state = AppState::default();
+        state.editor.set_mode(pgx_edit::mode::Mode::Insert);
+        state.editor.set_text("select alpha beta");
+        state.reduce(Action::EditorKey(Key::CtrlBackspace));
+        assert_eq!(state.editor.buffer.text(), "select alpha ");
+        state.editor.set_text("one two three");
+        state.editor.set_selection(Selection::point(4));
+        state.reduce(Action::EditorKey(Key::CtrlDelete));
+        assert_eq!(state.editor.buffer.text(), "one three");
+        state.editor.set_text("one\ntwo\nthree");
+        state.reduce(Action::EditorKey(Key::Ctrl('k')));
+        assert_eq!(state.editor.buffer.text(), "one\ntwo");
+        state.reduce(Action::EditorKey(Key::Ctrl('l')));
+        assert!(state.editor.buffer.is_empty());
+        assert_eq!(state.editor.mode, pgx_edit::mode::Mode::Insert);
     }
 
     #[test]
@@ -7657,6 +9831,21 @@ mod tests {
             state.tabs.active_tab().map(|t| t.name.as_str()),
             Some("init.sql")
         );
+        let canonical = std::fs::canonicalize(&init)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            state.recent_files.first().map(String::as_str),
+            Some(canonical.as_str())
+        );
+        run_command(&mut state, "open");
+        assert_eq!(state.picker_mode, PickerMode::RecentFiles);
+        assert!(state.picker.open);
+        state.reduce(Action::PickerCancel);
+        run_command(&mut state, "recent");
+        assert_eq!(state.picker_mode, PickerMode::RecentFiles);
+        state.reduce(Action::PickerCancel);
         run_command(&mut state, "rename init");
         assert_eq!(
             state.tabs.active_tab().map(|t| t.name.as_str()),
@@ -7971,6 +10160,548 @@ mod tests {
         state.reduce(Action::DataEditCell);
         assert!(state.data_edit_prompt.is_none());
         assert!(state.status_message.contains("read-only"));
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn export_dialog_and_recent_directories() {
+        let dir = std::env::temp_dir().join(format!("pgx-export-dialog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::default();
+        let mut set = ResultSet::new("select id".into(), std::time::Duration::ZERO);
+        set.columns = vec!["id".into()];
+        set.rows = vec![vec![Some("1".into())]];
+        state.results = vec![set];
+        state.recent_export_dirs = vec![dir.to_string_lossy().into_owned()];
+
+        state.reduce(Action::ExportDialogOpen(pgx_db::export::Format::Csv));
+        let dialog = state.export_dialog.as_ref().expect("dialog");
+        assert_eq!(dialog.format, pgx_db::export::Format::Csv);
+        assert!(dialog.path.ends_with("export.csv"));
+        assert!(dialog.path.starts_with(dir.to_string_lossy().as_ref()));
+        state.reduce(Action::ExportDialogField(false));
+        assert_eq!(state.export_dialog.as_ref().unwrap().field, 0);
+        state.reduce(Action::ExportDialogValue(true));
+        assert_eq!(
+            state.export_dialog.as_ref().unwrap().format,
+            pgx_db::export::Format::Tsv
+        );
+        assert!(
+            state
+                .export_dialog
+                .as_ref()
+                .unwrap()
+                .path
+                .ends_with("export.tsv")
+        );
+        state.reduce(Action::ExportDialogField(true));
+        state.reduce(Action::ExportDialogChar('!'));
+        assert!(
+            state
+                .export_dialog
+                .as_ref()
+                .unwrap()
+                .path
+                .ends_with("export.tsv!")
+        );
+        state.reduce(Action::ExportDialogBackspace);
+        state.reduce(Action::ExportDialogSubmit);
+        assert!(state.export_dialog.is_none());
+        assert!(
+            state.status_message.contains("exported 1 rows"),
+            "{}",
+            state.status_message
+        );
+        assert!(std::path::Path::new(&state.recent_export_dirs[0]).is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn export_dialog_submit_requires_path_without_closing() {
+        let mut state = AppState::default();
+        let mut set = ResultSet::new("select id".into(), std::time::Duration::ZERO);
+        set.columns = vec!["id".into()];
+        set.rows = vec![vec![Some("1".into())]];
+        state.results = vec![set];
+        state.reduce(Action::ExportDialogOpen(pgx_db::export::Format::Csv));
+        state.export_dialog.as_mut().unwrap().path.clear();
+        state.reduce(Action::ExportDialogSubmit);
+        assert_eq!(state.status_message, "export path required");
+        assert!(state.export_dialog.is_some());
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn command_success_keeps_config_save_failure_suffix() {
+        let mut state = AppState::default();
+        state.config_path = Some(std::env::temp_dir());
+        run_command(&mut state, "keymap reset");
+        assert!(state.status_message.contains("keymap reset"));
+        assert!(state.status_message.contains("config save failed"));
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn copy_wizard_preview_mapping_and_read_only_guard() {
+        let dir = std::env::temp_dir().join(format!("pgx-copy-wizard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("users.csv");
+        std::fs::write(&file, "id,email\n1,alpha\n2,beta\n").unwrap();
+        let mut state = AppState::default();
+        state.reduce(Action::CopyWizardOpen);
+        assert!(state.copy_wizard.is_some());
+        state.reduce(Action::CopyWizardField(true));
+        state.reduce(Action::CopyWizardField(true));
+        state.reduce(Action::CopyWizardChar('u'));
+        assert_eq!(state.copy_wizard.as_ref().unwrap().table, "u");
+        state.reduce(Action::CopyWizardBackspace);
+        state.copy_wizard.as_mut().unwrap().table = "users".into();
+        state.reduce(Action::CopyWizardField(true));
+        state.copy_wizard.as_mut().unwrap().path = file.to_string_lossy().into_owned();
+        state.reduce(Action::CopyWizardChar('x'));
+        state.reduce(Action::CopyWizardBackspace);
+        let preview = &state.copy_wizard.as_ref().unwrap().preview;
+        assert!(
+            preview
+                .iter()
+                .any(|line| line.contains("mapping: id, email")),
+            "{preview:?}"
+        );
+        assert!(
+            preview.iter().any(|line| line.contains("row: 1,alpha")),
+            "{preview:?}"
+        );
+        // Export preview uses catalog columns.
+        state
+            .tree_nodes
+            .insert("public.users".into(), table("public", "users"));
+        state.rebuild_completion_snapshot();
+        state.reduce(Action::CopyWizardCycleDirection);
+        assert_eq!(
+            state.copy_wizard.as_ref().unwrap().direction,
+            super::CopyDirection::Export
+        );
+        let preview = &state.copy_wizard.as_ref().unwrap().preview;
+        assert!(
+            preview.iter().any(|line| line.contains("export: users")),
+            "{preview:?}"
+        );
+        // Read-only rejects imports.
+        state.reduce(Action::CopyWizardCycleDirection);
+        state.read_only = true;
+        state.reduce(Action::CopyWizardSubmit);
+        assert!(state.copy_wizard.is_some(), "wizard kept on rejection");
+        assert!(
+            state.status_message.contains("read-only"),
+            "{}",
+            state.status_message
+        );
+        state.read_only = false;
+        state.reduce(Action::CopyWizardSubmit);
+        assert!(state.copy_wizard.is_none());
+        let request = state.pending_copy.as_ref().expect("copy queued");
+        assert_eq!(request.table, "users");
+        assert_eq!(request.direction, super::CopyDirection::Import);
+        state.copy_running = true;
+        state.reduce(Action::CancelCopy);
+        assert!(state.pending_cancel_copy);
+        state.reduce(Action::DbEvent(DbEvent::CopyDone {
+            ok: false,
+            message: "cancelled".into(),
+        }));
+        assert!(!state.copy_running);
+        assert!(!state.pending_cancel_copy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn terminal_theme_import_and_diff_command_validation() {
+        let dir = std::env::temp_dir().join(format!("pgx-theme-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scheme = dir.join("xresources.conf");
+        std::fs::write(
+            &scheme,
+            "*.background: #101010\n*.foreground: #eeeeee\n*.color4: #123456\n*.color1: #ff0000\n",
+        )
+        .unwrap();
+        let mut state = AppState::default();
+        run_command(&mut state, &format!("theme import {}", scheme.display()));
+        assert_eq!(state.theme_name, "custom");
+        assert_eq!(state.theme.accent, "#123456");
+        assert_eq!(state.theme.error, "#ff0000");
+        assert!(state.custom_theme.is_some());
+        run_command(&mut state, "diff only-one");
+        assert!(
+            state.status_message.contains("usage: :diff"),
+            "{}",
+            state.status_message
+        );
+        run_command(&mut state, "copywizard");
+        assert!(state.copy_wizard.is_some());
+        run_command(&mut state, "snippets manage");
+        assert!(state.snippet_manager.is_some());
+        state.reduce(Action::SnippetManagerCancel);
+        run_command(&mut state, "keymap");
+        assert!(state.keymap_editor.is_some());
+        state.reduce(Action::KeymapEditorCancel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn snippet_manager_create_edit_delete() {
+        let dir = std::env::temp_dir().join(format!("pgx-snippet-manager-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::default();
+        state.snippets_path = Some(dir.join("snippets.toml"));
+        state.reduce(Action::SnippetManagerOpen);
+        state.reduce(Action::SnippetManagerNew);
+        for ch in "count".chars() {
+            state.reduce(Action::SnippetManagerChar(ch));
+        }
+        state.reduce(Action::SnippetManagerField(true));
+        for ch in "select count(*) from users".chars() {
+            state.reduce(Action::SnippetManagerChar(ch));
+        }
+        state.reduce(Action::SnippetManagerField(true));
+        for ch in "row counter".chars() {
+            state.reduce(Action::SnippetManagerChar(ch));
+        }
+        state.reduce(Action::SnippetManagerSave);
+        assert_eq!(
+            state.snippets.get("count").map(|s| s.body.as_str()),
+            Some("select count(*) from users")
+        );
+        assert!(dir.join("snippets.toml").exists());
+        state.reduce(Action::SnippetManagerEdit);
+        assert!(state.snippet_manager.as_ref().unwrap().editing.is_some());
+        state
+            .snippet_manager
+            .as_mut()
+            .unwrap()
+            .editing
+            .as_mut()
+            .unwrap()
+            .field = 1;
+        for ch in " limit 10".chars() {
+            state.reduce(Action::SnippetManagerChar(ch));
+        }
+        state.reduce(Action::SnippetManagerSave);
+        assert!(
+            state
+                .snippets
+                .get("count")
+                .unwrap()
+                .body
+                .ends_with(" limit 10")
+        );
+        state.reduce(Action::SnippetManagerDelete);
+        assert!(state.snippets.get("count").is_none());
+        state.reduce(Action::SnippetManagerCancel);
+        assert!(state.snippet_manager.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn keymap_editor_rebinds_detects_conflict_and_resets() {
+        let mut state = AppState::default();
+        state.reduce(Action::KeymapEditorOpen);
+        let entries = state.keymap_entries();
+        let undo_index = entries.iter().position(|(id, _, _)| id == "undo").unwrap();
+        state.keymap_editor.as_mut().unwrap().selected = undo_index;
+        state.reduce(Action::KeymapEditorCaptureStart);
+        state.reduce(Action::KeymapEditorCaptureKey(pgx_edit::keymap::Key::Ctrl(
+            'z',
+        )));
+        state.reduce(Action::KeymapEditorCaptureKey(pgx_edit::keymap::Key::Enter));
+        assert!(
+            state.keymap_overrides.contains_key("undo"),
+            "{:?}",
+            state.keymap_overrides
+        );
+        assert!(matches!(
+            state.keymap.lookup(&[pgx_edit::keymap::Key::Ctrl('z')]),
+            Some(pgx_edit::command::Command::Undo)
+        ));
+        // Conflict with an existing binding is reported, not applied.
+        let before = state.keymap_overrides.clone();
+        state.reduce(Action::KeymapEditorCaptureStart);
+        state.reduce(Action::KeymapEditorCaptureKey(pgx_edit::keymap::Key::Char(
+            'h',
+        )));
+        state.reduce(Action::KeymapEditorCaptureKey(pgx_edit::keymap::Key::Enter));
+        assert!(state.keymap_editor.as_ref().unwrap().conflict.is_some());
+        assert_eq!(state.keymap_overrides, before);
+        state.reduce(Action::KeymapEditorClear);
+        assert!(!state.keymap_overrides.contains_key("undo"));
+        state.reduce(Action::KeymapEditorReset);
+        assert!(state.keymap_overrides.is_empty());
+        state.reduce(Action::KeymapEditorCancel);
+        assert!(state.keymap_editor.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn macro_record_save_play_and_danger_guard() {
+        let mut state = AppState::default();
+        state.connected = true;
+        run_command(&mut state, "macro record daily");
+        assert!(state.macro_recording.is_some());
+        state.launch_request(super::RunRequest {
+            sql: "select 1".into(),
+            start: 0,
+        });
+        state.running = false;
+        run_command(&mut state, "macro stop");
+        assert!(state.macro_recording.is_none());
+        assert_eq!(state.macros.get("daily").unwrap().body, "select 1");
+        state.reduce(Action::MacroManagerOpen);
+        assert!(state.macro_manager.is_some());
+        state.reduce(Action::MacroManagerPlay);
+        assert!(state.pending_run.is_some());
+        assert!(state.macro_manager.is_none());
+        // Dangerous macro still uses the confirm dialog.
+        state.pending_run = None;
+        state.running = false;
+        run_command(&mut state, "macro add dangerous drop table users");
+        state.play_macro("dangerous");
+        assert!(state.pending_confirm.is_some());
+        assert!(state.pending_run.is_none());
+        state.reduce(Action::ConfirmDangerous);
+        assert!(state.pending_run.is_some());
+        // Palette can open macro manager.
+        state.reduce(Action::PickerOpenCommands);
+        assert!(
+            state
+                .picker
+                .items
+                .iter()
+                .any(|item| item.value == "macro_manager")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn session_saves_and_restores_per_connection() {
+        let mut state = AppState::default();
+        let identity_a = "u@a:5432/db?sslmode=prefer";
+        let identity_b = "u@b:5432/db?sslmode=prefer";
+        state.reduce(Action::DbEvent(DbEvent::Connected {
+            label: "a".into(),
+            identity: identity_a.into(),
+        }));
+        state.editor = pgx_edit::editor::EditorState::new("select 42");
+        state.sync_active_tab();
+        state.layout.tree_width = 0.3;
+        state.last_sql = Some("select 42".into());
+        state.history_selected = 4;
+        // Switching to B persists A's session.
+        state.reduce(Action::DbEvent(DbEvent::Connected {
+            label: "b".into(),
+            identity: identity_b.into(),
+        }));
+        let saved = state.sessions.get(identity_a).expect("session A saved");
+        assert_eq!(saved.tabs[0].text, "select 42");
+        assert_eq!(saved.tree_width, Some(0.3));
+        assert_eq!(saved.last_query.as_deref(), Some("select 42"));
+        // Switching back restores it.
+        state.editor = pgx_edit::editor::EditorState::new("-- B");
+        state.layout.tree_width = 0.15;
+        state.last_sql = None;
+        state.reduce(Action::DbEvent(DbEvent::Connected {
+            label: "a".into(),
+            identity: identity_a.into(),
+        }));
+        assert_eq!(state.editor.buffer.text(), "select 42");
+        assert_eq!(state.layout.tree_width, 0.3);
+        assert_eq!(state.last_sql.as_deref(), Some("select 42"));
+        assert!(state.status_message.contains("session restored"));
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn connection_manager_duplicate_rename_copy_and_test() {
+        let dir = std::env::temp_dir().join(format!("pgx-conn-actions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = AppState::default();
+        state.connections_path = Some(dir.join("connections.toml"));
+        state.connections.upsert(
+            SavedConnection::new(
+                "dev",
+                "localhost",
+                5432,
+                "ada",
+                None,
+                "app",
+                pgx_db::config::SslMode::Prefer,
+            )
+            .unwrap(),
+        );
+        state.reduce(Action::ConnDuplicate);
+        assert!(state.connections.get("dev-2").is_some());
+        assert_eq!(state.status_message, "duplicated as dev-2");
+        state.reduce(Action::ConnSelect(0));
+        state.reduce(Action::ConnCopyHandle);
+        assert_eq!(
+            state.pending_clipboard.as_deref(),
+            Some("ada@localhost:5432/app")
+        );
+        state.reduce(Action::ConnTest);
+        assert_eq!(
+            state
+                .pending_conn_test
+                .as_ref()
+                .map(|entry| entry.name.as_str()),
+            Some("dev")
+        );
+        // Typing a new name in the rename prompt renames the selected entry.
+        state.reduce(Action::ConnSelect(0));
+        state.reduce(Action::ConnRename);
+        assert_eq!(state.mode, Mode::Command);
+        assert_eq!(state.command, "conn rename ");
+        for ch in "primary".chars() {
+            state.reduce(Action::CommandInsert(ch));
+        }
+        state.reduce(Action::CommandSubmit);
+        assert!(state.connections.get("primary").is_some());
+        assert!(state.connections.get("dev").is_none());
+        state.last_connection = Some("primary".into());
+        // Explicit old/new rename validation keeps the existing entry.
+        run_command(&mut state, "conn rename missing nope");
+        assert_eq!(state.status_message, "no such connection: missing");
+        // Rename updates last_connection when it pointed at the old name.
+        state.connections.upsert(
+            SavedConnection::new(
+                "primary",
+                "localhost",
+                5432,
+                "ada",
+                None,
+                "app",
+                pgx_db::config::SslMode::Prefer,
+            )
+            .unwrap(),
+        );
+        state.last_connection = Some("primary".into());
+        run_command(&mut state, "conn rename primary prod");
+        assert_eq!(state.last_connection.as_deref(), Some("prod"));
+        assert!(state.connections.get("prod").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn sort_reset_drag_anchor_notify_badge_pager_flags_and_dialog_actions() {
+        let mut state = AppState::default();
+        let mut set = ResultSet::new("select id".into(), std::time::Duration::ZERO);
+        set.columns = vec!["id".into()];
+        set.rows = vec![
+            vec![Some("3".into())],
+            vec![Some("1".into())],
+            vec![Some("2".into())],
+        ];
+        state.results = vec![set];
+        state.grid.col = 0;
+        state.reduce(Action::GridSort);
+        assert_eq!(state.results[0].rows[0][0].as_deref(), Some("3"));
+        assert_eq!(state.results[0].rows[1][0].as_deref(), Some("2"));
+        state.reduce(Action::GridSortReset);
+        assert_eq!(state.results[0].rows[0][0].as_deref(), Some("3"));
+        assert_eq!(state.results[0].rows[1][0].as_deref(), Some("1"));
+        assert_eq!(state.results[0].rows[2][0].as_deref(), Some("2"));
+        assert!(state.status_message.contains("original order"));
+        state.reduce(Action::GridDragStart(2));
+        assert_eq!(state.grid_drag_col, Some(2));
+        state.reduce(Action::GridDragEnd);
+        assert!(state.grid_drag_col.is_none());
+
+        // Unseen NOTIFY badge resets when opening the inbox panel.
+        state.reduce(Action::DbEvent(DbEvent::Notify {
+            channel: "jobs".into(),
+            payload: "done".into(),
+        }));
+        assert_eq!(state.notifications_unseen, 1);
+        state.reduce(Action::PanelSwitch(PanelTab::Output));
+        assert_eq!(state.notifications_unseen, 0);
+
+        // Pager search toggles and submit records flags.
+        state.reduce(Action::PagerOpen);
+        state.reduce(Action::PagerSearchStart);
+        for ch in "ID".chars() {
+            state.reduce(Action::PagerSearchChar(ch));
+        }
+        state.reduce(Action::PagerSearchToggleRegex);
+        state.reduce(Action::PagerSearchToggleCase);
+        state.reduce(Action::PagerSearchSubmit);
+        assert!(state.pager.search_regex);
+        assert!(state.pager.case_sensitive);
+        assert!(state.pager.status.contains("re"), "{}", state.pager.status);
+        assert!(state.pager.status.contains("Aa"), "{}", state.pager.status);
+        state.reduce(Action::PagerClose);
+
+        // Dangerous statement modal actions.
+        state.connected = true;
+        state.confirm_dangerous = true;
+        state.editor = pgx_edit::editor::EditorState::new("drop table users");
+        state.reduce(Action::Run(false));
+        assert!(state.pending_confirm.is_some());
+        state.reduce(Action::CancelDangerous);
+        assert!(state.pending_confirm.is_none());
+        state.reduce(Action::Run(false));
+        state.reduce(Action::ConfirmDangerous);
+        assert!(state.pending_run.is_some());
+        assert!(state.pending_confirm.is_none());
+
+        // Connecting cancel request flag.
+        state.connecting = true;
+        state.reduce(Action::CancelConnect);
+        assert!(state.pending_cancel_connect);
+        state.reduce(Action::CancelDangerous);
+
+        // Syntax hints feature flag persists through command line.
+        run_command(&mut state, "set syntax-hints on");
+        assert!(state.syntax_hints);
+        run_command(&mut state, "set syntax-hints off");
+        assert!(!state.syntax_hints);
+
+        // :export with no args opens dialog; :export csv path writes directly.
+        let dir = std::env::temp_dir().join(format!("pgx-export-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("out.csv");
+        run_command(&mut state, "export");
+        assert!(state.export_dialog.is_some());
+        state.reduce(Action::ExportDialogCancel);
+        run_command(&mut state, &format!("export csv {}", file.display()));
+        assert!(file.exists());
+        // :schema export writes SVG when the graph has tables.
+        state
+            .schema_graph
+            .tables
+            .push(pgx_db::schema_graph::GraphTable {
+                schema: "public".into(),
+                name: "users".into(),
+                columns: Vec::new(),
+            });
+        let svg = dir.join("schema.svg");
+        run_command(&mut state, &format!("schema export {}", svg.display()));
+        assert!(std::fs::read_to_string(&svg).unwrap().contains("<svg"));
+        // :config export imports portable keymap/macros.
+        let portable = dir.join("portable.toml");
+        run_command(&mut state, &format!("config export {}", portable.display()));
+        assert!(portable.exists());
+        state.keymap_overrides.clear();
+        state.macros = pgx_db::macros::Macros::default();
+        run_command(&mut state, &format!("config import {}", portable.display()));
+        assert!(portable.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

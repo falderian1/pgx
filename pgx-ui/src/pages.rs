@@ -45,10 +45,6 @@ impl Page {
         }
     }
 
-    fn tab_label(self) -> &'static str {
-        self.label()
-    }
-
     pub fn next(self) -> Page {
         let index = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
         Self::ALL[(index + 1) % Self::ALL.len()]
@@ -58,7 +54,7 @@ impl Page {
 const BRAND: &str = " pgx ";
 
 fn tab_width(page: Page) -> u16 {
-    UnicodeWidthStr::width(page.tab_label()) as u16 + 2
+    UnicodeWidthStr::width(page.label()) as u16 + 2
 }
 
 /// Which page tab contains `x` on the tab-bar row, if any.
@@ -102,7 +98,7 @@ pub fn render_tabs(frame: &mut Frame<'_>, area: Rect, active: Page, theme: &Them
     let mut left = UnicodeWidthStr::width(BRAND) as u16;
     let mut active_span = (0u16, 0u16);
     for page in Page::ALL {
-        let label = page.tab_label();
+        let label = page.label();
         let width = UnicodeWidthStr::width(label) as u16 + 2;
         let start = left;
         left += width;
@@ -338,7 +334,7 @@ pub fn setting_names() -> [&'static str; SETTING_COUNT] {
 fn settings_rows(
     theme_name: &str,
     tree_width: f32,
-    editor_width: f32,
+    editor_height: f32,
     read_only: bool,
     confirm_dangerous: bool,
     zebra: bool,
@@ -358,8 +354,8 @@ fn settings_rows(
         ),
         (
             "Editor / results split",
-            format!("editor {}%", (editor_width * 100.0) as u16),
-            "editor share beside results (h/l adjust, drag border)",
+            format!("editor {}%", (editor_height * 100.0) as u16),
+            "editor share above results (h/l adjust, drag border)",
         ),
         (
             "Read-only",
@@ -399,7 +395,7 @@ fn settings_rows(
 pub struct SettingsView<'a> {
     pub theme_name: &'a str,
     pub tree_width: f32,
-    pub editor_width: f32,
+    pub editor_height: f32,
     pub read_only: bool,
     pub confirm_dangerous: bool,
     pub zebra: bool,
@@ -419,7 +415,7 @@ pub fn render_settings(
     let rows = settings_rows(
         view.theme_name,
         view.tree_width,
-        view.editor_width,
+        view.editor_height,
         view.read_only,
         view.confirm_dangerous,
         view.zebra,
@@ -451,7 +447,17 @@ pub fn render_settings(
             Style::new().fg(theme.muted()),
         )));
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    let visible = usize::from(inner.height).max(1);
+    let selected_line = selected.min(rows.len().saturating_sub(1)) * 2;
+    let top = if selected_line + 2 > visible {
+        (selected_line + 2 - visible).min(lines.len().saturating_sub(visible))
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(lines).scroll((top.min(u16::MAX as usize) as u16, 0)),
+        inner,
+    );
 }
 
 // ------------------------------------------------------------- connections
@@ -674,9 +680,17 @@ pub fn render_connections_sidebar(
         return;
     }
     let row_width = usize::from(inner.width).saturating_sub(1);
+    let list_height = usize::from(inner.height).saturating_sub(2).max(1);
+    let start = if selected >= list_height {
+        (selected - list_height + 1).min(entries.len().saturating_sub(list_height))
+    } else {
+        0
+    };
     let mut lines: Vec<Line<'static>> = entries
         .iter()
         .enumerate()
+        .skip(start)
+        .take(list_height)
         .map(|(index, entry)| {
             let style = if editing {
                 Style::new().fg(theme.muted()).bg(theme.sidebar())
@@ -896,7 +910,7 @@ pub fn render_connection_form(
 
 fn time_of_day(epoch_secs: u64) -> String {
     format!(
-        "{:02}:{:02}",
+        "{:02}:{:02} UTC",
         (epoch_secs / 3600) % 24,
         (epoch_secs / 60) % 60
     )
@@ -991,7 +1005,7 @@ pub fn render_history_page(
     area: Rect,
     entries: &[&HistoryEntry],
     selected: usize,
-    _top: usize,
+    top: usize,
     theme: &Theme,
 ) {
     let title = "history detail";
@@ -1060,7 +1074,10 @@ pub fn render_history_page(
             Style::new().fg(theme.foreground()),
         ),
     ]));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(
+        Paragraph::new(lines).scroll((top.min(u16::MAX as usize) as u16, 0)),
+        inner,
+    );
 }
 
 fn highlight_sql_spans(line: &str, theme: &Theme) -> Vec<Span<'static>> {
@@ -1226,7 +1243,7 @@ mod tests {
                 SettingsView {
                     theme_name: "vscode",
                     tree_width: 0.20,
-                    editor_width: 0.50,
+                    editor_height: 0.50,
                     read_only: false,
                     confirm_dangerous: true,
                     zebra: false,

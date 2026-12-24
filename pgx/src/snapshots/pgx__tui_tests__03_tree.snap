@@ -4,31 +4,31 @@ expression: self.screen()
 ---
  pgx  Query  History  Connections  Settings  Schema                          space menu · : commands
      ───────                                                                                        
-┌schema────────────┐ ▌ buffer 1  +                          ▌DATA  MESSAGES            3 rows · 7 ms
-│▾ public          │┌editor────────────────────────────────┐┌results 1/2 · cols 1-2/3──────────────┐
-│  ▸ users         ││  1 -- pgx                            ││  id name                             │
-│    orders        ││  2 select 1;                         ││   1 Ada                              │
-│                  ││  3                                   ││   2 Grace                            │
-│                  ││                                      ││   3 Linus                            │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-└──────────────────┘└──────────────────────────────────────┘└◀━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━─────▶┘
+┌schema────────────┐ ▌ buffer 1  +                      pgx@localhost:55432/pg · Space w closes tab 
+│▾ public          │┌editor────────────────────────────────────────────────────────────────────────┐
+│  ▸ users         ││  1 -- pgx                                                                    │
+│    orders        ││  2 select 1;                                                                 │
+│                  ││  3                                                                           │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  │└──────────────────────────────────────────────────────────────────────────────┘
+│                  │▌DATA  MESSAGES                                                    3 rows · 7 ms
+│                  │┌results───────────────────────────────────────────────────────────────────────┐
+│                  ││── result 1 · 3 rows ──                                                       │
+│                  ││  id name   note                                                              │
+│                  ││   1 Ada    {"role":"admin","active":true}                                    │
+│                  ││   2 Grace  null                                                              │
+│                  ││   3 Linus  日本語                                                            │
+│                  ││                                                                              │
+│                  ││── result 2 · 2 rows ──                                                       │
+│                  ││   x y                                                                        │
+│                  ││  10 ten                                                                      │
+└──────────────────┘└──────────────────────────────────────────────────────────────────────────────┘
  j/k move · l/h expand · ←/→ scroll · Enter detail · / filter · s select · r refresh                
  NORMAL sidebar idle pgx@localhost:55432/pgx_test schema expanded                 Ln 3, Col 1 · SQL 
 :

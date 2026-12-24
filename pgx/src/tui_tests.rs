@@ -302,7 +302,7 @@ impl Harness {
             "cycle {cycle}: tree width out of range"
         );
         assert!(
-            (0.25..=0.75).contains(&app.layout.editor_width),
+            (0.25..=0.75).contains(&app.layout.editor_height),
             "cycle {cycle}: editor width out of range"
         );
         if let Some(form) = &app.conn_form {
@@ -444,6 +444,7 @@ fn initial_help_and_space_menu_cycle_by_cycle() {
     h.key(KeyCode::Char(' '));
     assert!(h.app.space_prefix);
     h.expect_text("run selection")
+        .expect_text("query page")
         .expect_text("history page")
         .expect_text("settings page")
         .snap("space_menu");
@@ -707,12 +708,69 @@ fn results_grid_sort_search_inspect_expanded_and_switch_sets() {
 
     h.key(KeyCode::Char(']'));
     assert_eq!(h.app.result_index, 1);
-    h.expect_text("ten")
-        .expect_text("twenty")
-        .expect_text("result 2/2");
+    assert_eq!(h.app.status_message, "result 2/2");
+    h.expect_no_text("results 1/2")
+        .expect_text("result 1 · 3 rows")
+        .expect_text("result 2 · 2 rows")
+        .expect_text("Ada")
+        .expect_text("ten")
+        .expect_text("twenty");
     h.key(KeyCode::Char('['));
     assert_eq!(h.app.result_index, 0);
-    h.expect_text("Ada").expect_text("result 1/2");
+    assert_eq!(h.app.status_message, "result 1/2");
+    h.expect_text("Ada").expect_text("result 1 · 3 rows");
+}
+
+#[test]
+fn multiple_results_stack_and_scroll_in_one_pane() {
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.ctrl('w').key(KeyCode::Char('j'));
+    assert_eq!(h.app.results.len(), 2);
+    h.expect_text("result 1 · 3 rows").expect_text("Ada");
+    assert!(!h.screen().contains("result 2 · 2 rows"));
+
+    // Wheel and PageDown scroll the single results document; row selection
+    // stays in the active result block.
+    let rects = h.rects();
+    h.mouse(
+        MouseEventKind::ScrollDown,
+        rects.results.x + 3,
+        rects.results.y + 3,
+    );
+    assert_eq!(h.app.grid.combined_scroll, 1);
+    h.key(KeyCode::PageDown);
+    assert!(h.app.grid.combined_scroll > 0);
+    h.expect_text("result 2 · 2 rows");
+    h.key(KeyCode::PageUp);
+    assert_eq!(h.app.grid.combined_scroll, 0);
+    h.expect_text("result 1 · 3 rows").expect_text("Ada");
+
+    // `]` jumps to the next result block and scrolls it into view.
+    h.key(KeyCode::Char(']'));
+    assert_eq!(h.app.result_index, 1);
+    h.expect_text("result 2 · 2 rows").expect_text("twenty");
+    h.key(KeyCode::Char('G'));
+    h.expect_text("twenty");
+    assert_eq!(h.app.grid.row, 1);
+    h.key(KeyCode::Char('g')).key(KeyCode::Char('g'));
+    h.expect_text("result 2 · 2 rows").expect_text("ten");
+    assert_eq!(h.app.grid.row, 0);
+}
+
+#[test]
+fn dml_result_renders_command_tag_in_data_pane() {
+    let mut h = Harness::default_at(80, 24);
+    let mut set = ResultSet::new("DELETE 2".into(), Duration::from_millis(2));
+    set.command_tag = "DELETE 2".into();
+    h.app.reduce(Action::DbEvent(DbEvent::Results {
+        sets: vec![set],
+        elapsed: Duration::from_millis(2),
+        txn: "idle".into(),
+        sql: Some("delete from users where active = false".into()),
+    }));
+    h.tick();
+    h.expect_text("DELETE 2");
+    assert_eq!(h.app.status_message, "DELETE 2");
 }
 
 #[test]
@@ -856,7 +914,7 @@ fn history_snippets_and_settings_pages_cycle_by_cycle() {
     h.key(KeyCode::Char('j')).key(KeyCode::Char('j'));
     assert_eq!(h.app.settings_selected, 2);
     h.key(KeyCode::Char('l'));
-    assert!(h.app.layout.editor_width > 0.50);
+    assert!(h.app.layout.editor_height > 0.50);
     h.key(KeyCode::Char('k'));
     assert_eq!(h.app.settings_selected, 1);
     h.key(KeyCode::Char('h'));
@@ -1112,10 +1170,18 @@ fn overlays_absorb_mouse_and_context_menu_click_activates_items() {
     let rects = h.rects();
     let click_x = rects.results.x + 4;
     let click_y = rects.results.y + 3;
-    let expected_cell = h.app.grid.cell_at_point(rects.results, click_x, click_y);
+    let expected_cell = pgx_ui::results::combined_cell_at_point(
+        &h.app.results,
+        h.app.result_index,
+        &h.app.grid,
+        rects.results,
+        click_x,
+        click_y,
+    );
     h.mouse(MouseEventKind::Down(MouseButton::Right), click_x, click_y);
     assert!(h.app.context.open);
-    if let Some((row, col)) = expected_cell {
+    if let Some((set, row, col)) = expected_cell {
+        assert_eq!(h.app.result_index, set);
         assert_eq!((h.app.grid.row, h.app.grid.col), (row, col));
     }
     let selected_row = h.app.grid.row;
@@ -2626,7 +2692,7 @@ fn short_and_tall_terminals_clamp_grid_tree_history_and_pager_to_actual_heights(
         txn: "idle".into(),
         sql: Some("select n".into()),
     }));
-    let mut h = Harness::new(app, 80, 12);
+    let mut h = Harness::new(app, 80, 16);
     h.ctrl('w').key(KeyCode::Char('j'));
     let visible = h
         .rects()
@@ -2640,7 +2706,7 @@ fn short_and_tall_terminals_clamp_grid_tree_history_and_pager_to_actual_heights(
     assert_eq!(h.app.grid.row, 39);
     assert_eq!(h.app.grid.top, 40 - visible);
     h.expect_text("39");
-    h.resize(80, 60);
+    h.resize(80, 100);
     let tall_visible = h
         .rects()
         .results
@@ -2651,7 +2717,7 @@ fn short_and_tall_terminals_clamp_grid_tree_history_and_pager_to_actual_heights(
     assert!(tall_visible >= 40);
     assert_eq!(h.app.grid.top, 0);
     assert_eq!(h.app.grid.row, 39);
-    h.resize(80, 12);
+    h.resize(80, 16);
     assert_eq!(h.app.grid.top, 40 - visible);
 
     // Schema tree: G keeps the last node visible and tall resize clears top.
@@ -2984,6 +3050,94 @@ fn script_strategy() -> impl Strategy<Value = Option<Event>> {
         8 => event_strategy().prop_map(Some),
         1 => Just(None),
     ]
+}
+
+#[test]
+fn new_modal_overlays_render_and_route_input() {
+    let mut app = isolated_app();
+    let mut set = ResultSet::new("SELECT 1".into(), Duration::from_secs(1));
+    set.columns = vec!["id".into()];
+    set.rows = vec![vec![Some("1".into())]];
+    app.reduce(Action::DbEvent(DbEvent::Results {
+        sets: vec![set],
+        elapsed: Duration::from_millis(5),
+        txn: "idle".into(),
+        sql: Some("select id from users".into()),
+    }));
+    app.connected = true;
+    let mut h = Harness::new(app, 100, 30);
+
+    // Dangerous statement modal.
+    h.app.editor = EditorState::new("drop table users");
+    h.key_mod(KeyCode::Enter, KeyModifiers::ALT);
+    assert!(h.app.pending_confirm.is_some());
+    h.expect_text("confirm dangerous statement")
+        .expect_text("y / Enter run");
+    h.key(KeyCode::Char('n'));
+    assert!(h.app.pending_confirm.is_none());
+
+    // Export dialog.
+    h.key(KeyCode::Char(':')).key(KeyCode::Char('e'));
+    for ch in "xport".chars() {
+        h.key(KeyCode::Char(ch));
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.app.export_dialog.is_some());
+    h.expect_text("export results").expect_text("format: CSV");
+    h.key(KeyCode::Esc);
+    assert!(h.app.export_dialog.is_none());
+
+    // Copy wizard.
+    h.key(KeyCode::Char(':')).key(KeyCode::Char('c'));
+    for ch in "opywizard".chars() {
+        h.key(KeyCode::Char(ch));
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.app.copy_wizard.is_some());
+    h.expect_text("copy wizard").expect_text("direction (i/e)");
+    h.key(KeyCode::Esc);
+
+    // Snippet manager list + edit.
+    h.key(KeyCode::Char(':')).key(KeyCode::Char('s'));
+    for ch in "nippets manage".chars() {
+        h.key(KeyCode::Char(ch));
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.app.snippet_manager.is_some());
+    h.key(KeyCode::Char('n')).key(KeyCode::Char('k'));
+    h.expect_text("new snippet").expect_text("name:");
+    h.key(KeyCode::Esc).key(KeyCode::Esc);
+    assert!(h.app.snippet_manager.is_none());
+
+    // Keymap editor.
+    h.app.reduce(Action::KeymapEditorOpen);
+    h.key(KeyCode::Char('j'));
+    h.expect_text("keymap editor").expect_text("rebind");
+    h.key(KeyCode::Esc);
+    assert!(h.app.keymap_editor.is_none());
+
+    // Macro manager.
+    h.app.reduce(Action::MacroManagerOpen);
+    h.tick();
+    h.expect_text("macro manager").expect_text("not recording");
+    h.key(KeyCode::Esc);
+
+    // Connecting banner and cancel.
+    h.app.connecting = true;
+    h.app.connect_started = Some(Instant::now());
+    h.app.connect_label = "localhost".into();
+    h.app.dirty = true;
+    h.tick();
+    h.expect_text("connecting to localhost")
+        .expect_text("Esc cancel");
+    h.key(KeyCode::Esc);
+    assert!(h.app.pending_cancel_connect);
+
+    // Invalid geometry still never panics with overlays.
+    h.send(Event::Resize(12, 5));
+    h.app
+        .reduce(Action::ExportDialogOpen(pgx_db::export::Format::Csv));
+    h.tick();
 }
 
 proptest! {

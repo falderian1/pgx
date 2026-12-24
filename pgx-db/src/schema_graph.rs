@@ -49,6 +49,122 @@ impl SchemaGraph {
             })
             .collect()
     }
+
+    /// Readable text snapshot of tables, columns and foreign-key edges.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for table in &self.tables {
+            out.push_str(&format!("{}.{}\n", table.schema, table.name));
+            for column in &table.columns {
+                let key = if column.pk { " PK" } else { "" };
+                let null = if column.nullable { "" } else { " NOT NULL" };
+                out.push_str(&format!(
+                    "  {} {}{}{}\n",
+                    column.name, column.data_type, key, null
+                ));
+            }
+        }
+        if !self.edges.is_empty() {
+            out.push('\n');
+            for edge in &self.edges {
+                out.push_str(&format!(
+                    "{}.{}.{} -> {}.{}.{}\n",
+                    edge.from_schema,
+                    edge.from_table,
+                    edge.from_column,
+                    edge.to_schema,
+                    edge.to_table,
+                    edge.to_column
+                ));
+            }
+        }
+        out
+    }
+
+    /// Simple shareable SVG diagram: bordered tables plus foreign-key edges.
+    pub fn to_svg(&self) -> String {
+        let box_width = 280.0_f32;
+        let box_gap = 40.0_f32;
+        let row_height = 18.0_f32;
+        let columns = self.tables.len().clamp(1, 4) as f32;
+        let rows = ((self.tables.len() as f32) / columns).ceil().max(1.0);
+        let cell_height = self
+            .tables
+            .iter()
+            .map(|table| 42.0 + table.columns.len() as f32 * row_height)
+            .fold(120.0_f32, f32::max)
+            + box_gap;
+        let width = columns * (box_width + box_gap) + box_gap;
+        let height = rows * cell_height + box_gap;
+        let mut out = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.0}\" height=\"{:.0}\" \
+             viewBox=\"0 0 {:.0} {:.0}\">\n",
+            width, height, width, height
+        );
+        out.push_str(
+            "<style>text{font-family:monospace;font-size:12px;fill:#222}\
+             .box{fill:#fff;stroke:#456;stroke-width:1.5}\
+             .edge{stroke:#888;stroke-width:1.2;fill:none}\
+             .title{font-weight:bold;font-size:13px}</style>\n",
+        );
+        let mut positions = std::collections::BTreeMap::new();
+        for (index, table) in self.tables.iter().enumerate() {
+            let col = index % columns.max(1.0) as usize;
+            let row = index / columns.max(1.0) as usize;
+            let x = box_gap + col as f32 * (box_width + box_gap);
+            let y = box_gap + row as f32 * cell_height;
+            let height = 34.0 + table.columns.len() as f32 * row_height;
+            let id = format!("{}.{}", table.schema, table.name);
+            positions.insert(id, (x, y, box_width, height));
+            out.push_str(&format!(
+                "<rect class=\"box\" x=\"{x:.0}\" y=\"{y:.0}\" width=\"{width:.0}\" \
+                 height=\"{height:.0}\" rx=\"4\"/>\n"
+            ));
+            out.push_str(&format!(
+                "<text class=\"title\" x=\"{:.0}\" y=\"{:.0}\">{}</text>\n",
+                x + 8.0,
+                y + 18.0,
+                escape_xml(&format!("{}.{}", table.schema, table.name))
+            ));
+            for (row_index, column) in table.columns.iter().enumerate() {
+                let key = if column.pk { " PK" } else { "" };
+                out.push_str(&format!(
+                    "<text x=\"{:.0}\" y=\"{:.0}\">{} {}{}</text>\n",
+                    x + 12.0,
+                    y + 36.0 + row_index as f32 * row_height,
+                    escape_xml(&column.name),
+                    escape_xml(&column.data_type),
+                    key
+                ));
+            }
+        }
+        for edge in &self.edges {
+            let from = format!("{}.{}", edge.from_schema, edge.from_table);
+            let to = format!("{}.{}", edge.to_schema, edge.to_table);
+            if let (Some(&(fx, fy, fw, fh)), Some(&(tx, ty, _tw, th))) =
+                (positions.get(&from), positions.get(&to))
+            {
+                let x1 = fx + fw;
+                let y1 = fy + fh / 2.0;
+                let x2 = tx;
+                let y2 = ty + th / 2.0;
+                out.push_str(&format!(
+                    "<path class=\"edge\" d=\"M {x1:.0} {y1:.0} C {:.0} {y1:.0}, {:.0} {y2:.0}, {x2:.0} {y2:.0}\"/>\n",
+                    x1 + 40.0,
+                    x2 - 40.0
+                ));
+            }
+        }
+        out.push_str("</svg>\n");
+        out
+    }
+}
+
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 const USER_NS: &str = "n.nspname <> 'pg_catalog' \
@@ -270,6 +386,53 @@ mod tests {
                 .iter()
                 .any(|table| table.schema == "public" && table.name == "orders")
         );
+    }
+
+    #[test]
+    fn text_and_svg_exports_include_tables_and_edges() {
+        let graph = SchemaGraph {
+            tables: vec![
+                GraphTable {
+                    schema: "public".into(),
+                    name: "users".into(),
+                    columns: vec![GraphColumn {
+                        name: "id".into(),
+                        data_type: "integer".into(),
+                        pk: true,
+                        nullable: false,
+                        default: None,
+                    }],
+                },
+                GraphTable {
+                    schema: "public".into(),
+                    name: "orders".into(),
+                    columns: vec![GraphColumn {
+                        name: "user_id".into(),
+                        data_type: "integer".into(),
+                        pk: false,
+                        nullable: false,
+                        default: None,
+                    }],
+                },
+            ],
+            edges: vec![GraphEdge {
+                from_schema: "public".into(),
+                from_table: "orders".into(),
+                from_column: "user_id".into(),
+                to_schema: "public".into(),
+                to_table: "users".into(),
+                to_column: "id".into(),
+            }],
+        };
+        let text = graph.to_text();
+        assert!(text.contains("public.users"));
+        assert!(text.contains("id integer PK NOT NULL"));
+        assert!(text.contains("public.orders.user_id -> public.users.id"));
+        let svg = graph.to_svg();
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains("<rect"));
+        assert!(svg.contains("public.users"));
+        assert!(svg.contains("class=\"edge\""));
     }
 
     #[test]

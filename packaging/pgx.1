@@ -1,49 +1,88 @@
-.TH PGX 1 "December 2026" "pgx 0.1.0" "User Commands"
+.TH PGX 1 "2026-12-21" "pgx 0.1.0" "User Commands"
 .SH NAME
-pgx \- fast keyboard-first PostgreSQL terminal UI
+pgx \- fast keyboard-first PostgreSQL TUI
 .SH SYNOPSIS
 .B pgx
-[\fIoptions\fR] [\fIconnection-url\fR]
+[\-\-read-only]
+.RI [ connection\-url ]
 .br
 .B pgx
-\-c \fIsql\fR
+\-c
+.I command
+.RI [ connection\-url ]
 .br
 .B pgx
-\-f \fIfile\fR
-.br
-.B pgx
-\-\-read-only [\fIoptions\fR] [\fIconnection-url\fR]
+\-f
+.I file
+.RI [ connection\-url ]
 .SH DESCRIPTION
-pgx is a modal, Helix-style PostgreSQL client for the terminal. It offers
-a results grid, schema browser, autocomplete, query history, snippets,
-CSV/TSV/JSON/NDJSON/Markdown/SQL export, a built-in pager, and native
-implementations of common psql backslash commands.
+.B pgx
+is a terminal user interface for PostgreSQL with Helix-style modal editing,
+a results grid, schema browser/graph, autocomplete, history, snippets and
+native psql backslash commands. It connects using the native PostgreSQL
+protocol (no libpq, no psql subprocess).
+.PP
+When launched without a connection URL and saved connections exist, a startup
+picker lists recent connections. Otherwise a URL, PGP* environment variables,
+pg_service.conf or .pgpass are used.
 .SH OPTIONS
 .TP
-\fIconnection-url\fR
-postgres:// URL; defaults to PG* environment variables.
+.B \-c, \-\-command \fICOMMAND\fR
+Run one SQL/meta command non-interactively and print the result.
 .TP
-\-c \fIsql\fR
-Run one command and exit. Backslash commands are supported.
+.B \-f, \-\-file \fIPATH\fR
+Execute commands from a file non-interactively.
 .TP
-\-f \fIfile\fR
-Run a SQL script and exit.
+.B \-\-read-only
+Enforce read-only mode on the server session and reject writes client-side.
 .TP
-\-\-read-only
-Reject writes client-side and set default_transaction_read_only on the server.
+.B \-\-help
+Show command line help.
+.TP
+.B \-\-version
+Show version information.
 .SH ENVIRONMENT
-PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE, PGPASSFILE,
-XDG_CONFIG_HOME, XDG_DATA_HOME.
+.TP
+.B PGHOST, PGPORT, PGUSER, PGDATABASE, PGPASSWORD, PGSSLMODE, PGSERVICE
+Standard libpq-compatible connection settings.
+.TP
+.B XDG_CONFIG_HOME
+Config directory root (default \fI~/.config\fR).
+.TP
+.B EDITOR
+Editor used by the \fB\\e\fR meta-command.
 .SH FILES
-$XDG_CONFIG_HOME/pgx/config.toml \- theme and layout.
-.br
-$XDG_CONFIG_HOME/pgx/snippets.toml \- pinned SQL snippets.
-.br
-$XDG_DATA_HOME/pgx/history.jsonl \- query history (passwords masked).
-.SH BACKSLASH COMMANDS
-\\l \\dt \\dv \\dm \\di \\ds \\dn \\df \\du \\d \\d+ \\x \\timing \\conninfo
-\\q \\? \\echo \\set \\unset \\i \\o \\copy \\watch \\pset \\e \\c
+.TP
+.I $XDG_CONFIG_HOME/pgx/config.toml
+UI preferences, theme, layout, saved sessions and grid widths.
+.TP
+.I $XDG_CONFIG_HOME/pgx/connections.toml
+Saved connections (mode 0600).
+.TP
+.I $XDG_CONFIG_HOME/pgx/snippets.toml
+Pinned SQL snippets.
+.TP
+.I $XDG_CONFIG_HOME/pgx/macros.toml
+Local SQL/meta macros.
+.TP
+.I $XDG_CONFIG_HOME/pgx/history.jsonl
+Query history.
+.TP
+.I $HOME/.pgpass
+Fallback password file (libpq format).
+.SH USAGE
+Press \fB?\fR for help, \fB:\fR for commands, \fBCtrl-p\fR for the command
+palette, and \fBSpace\fR for the which-key menu. Run queries with
+\fBAlt-Enter\fR (or \fBCtrl-Enter\fR where supported), switch panes with
+\fBCtrl-w h/j/k/l\fR, and navigate pages with \fBAlt-1..5\fR.
+.PP
+Frequently used commands include \fB:connect\fR, \fB:open\fR, \fB:recent\fR,
+\fB:write\fR, \fB:format\fR, \fB:export\fR, \fB:copywizard\fR, \fB:diff\fR,
+\fB:keymap\fR, \fB:snippets manage\fR, \fB:macro\fR, \fB:columns\fR,
+\fB:lineage\fR, \fB:plans\fR and \fB:compare-plans\fR. On Arch Linux rebuild and
+install locally with \fBmakepkg -sif\fR.
 .SH EXIT STATUS
-0 on success, non-zero on failure.
+0 on success, non-zero on command/connection errors.
 .SH SEE ALSO
-psql(1)
+.BR psql (1),
+.BR psql (1)

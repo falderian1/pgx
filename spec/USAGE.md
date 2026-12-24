@@ -136,9 +136,9 @@ contract; this file covers the full usage surface, manual and automated.
   position in editor (character offset of executed statement mapped back).
 - **RUN-11** [manual] error in second statement maps caret inside that
   statement, not statement 1's start.
-- **RUN-12** [manual] one run returning multiple result sets: first set
-  displayed; `[`/`]` switch active set with title counter (`results N/M`);
-  switching resets grid scroll/sort without losing other sets.
+- **RUN-12** [manual] one run returning multiple result sets: all sets render
+  as one scrollable stack with section headers; `[`/`]` jump active blocks and
+  reset grid scroll/sort without losing other sets; `z` folds the active block.
 - **RUN-13** [manual] NULL renders distinctly (dim marker), empty string
   renders differently from NULL.
 - **RUN-14** [manual] numeric columns right-aligned (heuristic: all non-null
@@ -272,6 +272,8 @@ contract; this file covers the full usage surface, manual and automated.
   switching redraws editor content.
 - **TAB-05** [manual] closing active tab focuses neighbor; results pane stays
   consistent.
+- **TAB-06** [manual] `:open` / `:open <path>` / `:write [path]` support
+  file-backed buffers; `:rename` names tabs; `:recent` reopens recent files.
 
 ## 10. History (HIST)
 
@@ -350,8 +352,8 @@ contract; this file covers the full usage surface, manual and automated.
 - **M2-03** [manual] `\o file` redirects output; `\o` resets to normal output.
 - **M2-04** [manual] `\i file` runs script in editor context; `\i` without path
   errors.
-- **M2-05** [manual] `\watch N` runs once immediately then repeats every N
-  seconds; Ctrl-c cancels; non-positive or missing N errors.
+- **M2-05** [manual] `\watch [N]` runs once immediately then repeats every N
+  seconds (default 2); Ctrl-c cancels; non-positive N errors.
 - **M2-06** [auto] `\pset name value` sets format/null/border subset; missing
   args error `\pset requires name [value]`.
 - **M2-07** [manual] `\e` opens `$EDITOR` for current buffer; returns edited
@@ -417,7 +419,7 @@ contract; this file covers the full usage surface, manual and automated.
 ## 19. Configuration (CONF)
 
 - **CONF-01** [auto] `$XDG_CONFIG_HOME/pgx/config.toml` parses `theme`,
-  `tree_width`, `editor_width` (legacy alias `editor_height` accepted).
+  `tree_width`, `editor_height` (legacy alias `editor_width` accepted).
 - **CONF-02** [auto] missing file → defaults (`vscode`, 0.20, 0.50).
 - **CONF-03** [auto] invalid TOML → defaults, no panic.
 - **CONF-04** [auto] partial config fills unspecified fields with defaults.

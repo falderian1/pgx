@@ -22,6 +22,23 @@ cargo run -p pgx
 mode (`Esc` closes overlays and returns to the SQL page). The static UI
 prototype lives in [`prototype/`](prototype/) and needs no build step.
 
+On Arch Linux the package is built and installed with `makepkg -sif` from the
+repository root; `PKGBUILD` builds both the TUI (`pgx`) and GUI (`pgx-gui`)
+binaries, plus the man page, desktop entry and shell completions.
+
+```sh
+pgx postgres://user:pass@localhost:5432/db   # TUI
+pgx-gui postgres://user:pass@localhost:5432/db
+```
+
+`pgx-gui` is the egui/eframe GUI with the Fieldnote (option 1) visual design:
+light paper canvas, blue accent, schema tree, file-backed SQL tabs with
+syntax highlighting, autocomplete and formatting, results grid with
+sort/filter/expanded views, inline cell edit/delete staging, export/copy
+dialogs, copy wizard (`:copywizard` preview/import/export), pager, history/snippets/pinned/macros/connections/schema-graph pages,
+schema inspector, settings persisted to `gui.toml`, notifications listener,
+guard/read-only protection, help and command palette.
+
 ## Tests
 
 ```sh
@@ -49,4 +66,5 @@ connection or fixture failure fails the test loudly instead of skipping.
 - [`AGENTS.md`](AGENTS.md) — engineering rules for coding agents.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md) — decisions log.
 - [`docs/BACKLOG.md`](docs/BACKLOG.md) — deferred work.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — prioritized roadmap.
 - [`docs/milestones/README.md`](docs/milestones/README.md) — milestone index.

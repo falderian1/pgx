@@ -30,7 +30,7 @@ pub struct Notification {
 ///
 /// Returns the receiver for notifications and a join handle for the
 /// listener task (the caller keeps it alive for the session).
-pub async fn start(
+pub fn start(
     config: &ConnectionConfig,
     channels: &[String],
 ) -> Result<

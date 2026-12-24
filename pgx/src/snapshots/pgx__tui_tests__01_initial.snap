@@ -4,31 +4,31 @@ expression: self.screen()
 ---
  pgx  Query  History  Connections  Settings  Schema                          space menu · : commands
      ───────                                                                                        
-┌schema────────────┐ ▌ buffer 1  +            Space w close ▌DATA  MESSAGES                         
-│                  │┌editor────────────────────────────────┐┌results───────────────────────────────┐
-│                  ││  1 -- pgx                            ││No results                            │
-│                  ││  2 select 1;                         ││                                      │
-│                  ││  3                                   ││connect  :connect <url>               │
-│                  ││                                      ││run      Alt-Enter / Space r          │
-│                  ││                                      ││schema   Alt-5 / :schema              │
-│                  ││                                      ││menu     Space   help ?               │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-│                  ││                                      ││                                      │
-└──────────────────┘└──────────────────────────────────────┘└──────────────────────────────────────┘
+┌schema────────────┐ ▌ buffer 1  +                                               Space w closes tab 
+│                  │┌editor────────────────────────────────────────────────────────────────────────┐
+│                  ││  1 -- pgx                                                                    │
+│                  ││  2 select 1;                                                                 │
+│                  ││  3                                                                           │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  │└──────────────────────────────────────────────────────────────────────────────┘
+│                  │▌DATA  MESSAGES                                                                 
+│                  │┌results───────────────────────────────────────────────────────────────────────┐
+│                  ││No results                                                                    │
+│                  ││                                                                              │
+│                  ││connect  :connect <url>                                                       │
+│                  ││run      Alt-Enter / Space r                                                  │
+│                  ││schema   Alt-5 / :schema                                                      │
+│                  ││menu     Space   help ?                                                       │
+│                  ││                                                                              │
+│                  ││                                                                              │
+│                  ││                                                                              │
+└──────────────────┘└──────────────────────────────────────────────────────────────────────────────┘
  i insert · Alt-Enter run · Space menu · : command · / search · Shift←→ scroll · Ctrl-w pane        
  NORMAL editor idle not connected ready                                           Ln 3, Col 1 · SQL 
 :

@@ -4,31 +4,31 @@ expression: self.screen()
 ---
  pgx  Query  History  Connections  Settings  Schema                          space menu · : commands
      ───────                                                                                        
-┌schema────────────┐ ▌ buffer 1  +            Space w close ▌DATA  MESSAGES                         
-│                  │┌editor────────────────────────────────┐┌results───────────────────────────────┐
-│                  ││  1 -- pgx                            ││No results                            │
-│                  ││  2 select 1;                         ││                                      │
-│                  ││  3                                   ││connect  :connect <url>               │
-│                  ││                                      ││run      Alt-Enter / Space r          │
-│                  ││                                      ││schema   Alt-5 / :schema              │
+┌schema────────────┐ ▌ buffer 1  +                                               Space w closes tab 
+│                  │┌editor────────────────────────────────────────────────────────────────────────┐
+│                  ││  1 -- pgx                                                                    │
+│                  ││  2 select 1;                                                                 │
+│                  ││  3                                                                           │
 │                  ││                                    ┌space · Ctrl-Space while typing─────────┐│
 │                  ││                                    │ r   run selection                      ││
 │                  ││                                    │ R   run buffer                         ││
+│                  ││                                    │ q   query page (editor)                ││
 │                  ││                                    │ t   tables / tree                      ││
 │                  ││                                    │ d   schema graph (tab)                 ││
 │                  ││                                    │ h   history page                       ││
-│                  ││                                    │ s   snippets picker                    ││
-│                  ││                                    │ n   new tab                            ││
-│                  ││                                    │ w   close tab                          ││
-│                  ││                                    │ 1-9 switch tab (existing)              ││
+│                  │└────────────────────────────────────│ s   snippets picker────────────────────│┘
+│                  │▌DATA  MESSAGES                      │ n   new tab                            │ 
+│                  │┌results─────────────────────────────│ w   close tab──────────────────────────│┐
+│                  ││No results                          │ 1-9 switch tab (existing)              ││
 │                  ││                                    │ e   export CSV (results)               ││
-│                  ││                                    │ p   pager (results)                    ││
-│                  ││                                    │ c   connections page                   ││
-│                  ││                                    │ ,   settings page                      ││
-│                  ││                                    │ x   expanded (results)                 ││
+│                  ││connect  :connect <url>             │ p   pager (results)                    ││
+│                  ││run      Alt-Enter / Space r        │ c   connections page                   ││
+│                  ││schema   Alt-5 / :schema            │ ,   settings page                      ││
+│                  ││menu     Space   help ?             │ x   expanded (results)                 ││
 │                  ││                                    │ z   maximize / restore pane            ││
 │                  ││                                    │ ?   help                               ││
+│                  ││                                    │                                        ││
 └──────────────────┘└────────────────────────────────────└────────────────────────────────────────┘┘
- r run · R all · t tree · d map · h history · c connections · s snippets · ? help                   
+ r run · R all · q query · t tree · d map · h history · c connections · s snippets · ? help         
  NORMAL editor idle not connected ready                                           Ln 3, Col 1 · SQL 
 :

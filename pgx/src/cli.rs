@@ -463,9 +463,11 @@ fn print_set(set: &ResultSet) {
         .map(|(col, name)| {
             let mut width = name.len();
             for row in &set.rows {
-                if let Some(value) = row.get(col).and_then(|cell| cell.as_deref()) {
-                    width = width.max(value.chars().count());
-                }
+                let value = row
+                    .get(col)
+                    .and_then(|cell| cell.as_deref())
+                    .unwrap_or("(null)");
+                width = width.max(value.chars().count());
             }
             width
         })

@@ -3,9 +3,9 @@ source: pgx-ui/src/results.rs
 expression: rendered
 ---
 ┌results───────────────────────────────────────────────────┐
-│id          1042                                          │
-│email       ada@example.dev                               │
-│spend       1284.5                                        │
+│id     1042                                               │
+│email  ada@example.dev                                    │
+│spend  1284.5                                             │
 │                                                          │
 │                                                          │
 │                                                          │

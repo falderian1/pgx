@@ -65,6 +65,20 @@ impl DbError {
         }
     }
 
+    /// True when the error indicates the server connection is gone or closed.
+    pub fn is_connection_lost(&self) -> bool {
+        match self {
+            DbError::Connect(_) => true,
+            DbError::Query(error, _) => {
+                error.is_closed()
+                    || error
+                        .as_db_error()
+                        .is_some_and(|db| db.code().code().starts_with("08"))
+            }
+            _ => false,
+        }
+    }
+
     /// Best-effort human-readable text, including server DB error details.
     pub fn message(&self) -> String {
         match self {

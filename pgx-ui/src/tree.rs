@@ -27,6 +27,8 @@ pub struct TreeState {
     pub top: usize,
     /// Horizontal scroll offset in display cells for long labels.
     pub left: usize,
+    /// Keep the viewport where the wheel put it instead of following selection.
+    pub manual_scroll: bool,
 }
 
 impl TreeState {
@@ -130,14 +132,26 @@ impl TreeState {
             return;
         }
         let visible = height.saturating_sub(2).max(1);
-        let selected_index = position_of(&rows, &self.selected).unwrap_or(0);
-        if selected_index < self.top {
-            self.top = selected_index;
-        }
-        if selected_index >= self.top + visible {
-            self.top = selected_index - visible + 1;
+        if !self.manual_scroll {
+            let selected_index = position_of(&rows, &self.selected).unwrap_or(0);
+            if selected_index < self.top {
+                self.top = selected_index;
+            }
+            if selected_index >= self.top + visible {
+                self.top = selected_index - visible + 1;
+            }
         }
         self.top = self.top.min(rows.len().saturating_sub(visible));
+    }
+
+    /// Scroll the visible tree window without moving the selected node.
+    pub fn scroll_view(&mut self, height: usize, delta: i16) {
+        let len = self.visible().len();
+        let visible = height.saturating_sub(2).max(1);
+        let max_top = len.saturating_sub(visible);
+        let next = (self.top as i32 + i32::from(delta)).clamp(0, max_top as i32);
+        self.top = next as usize;
+        self.manual_scroll = true;
     }
 
     /// Recursively find a node mutably by id.

@@ -126,9 +126,9 @@ pub fn render_scrolled(
         )));
     }
     let title = if max_scroll > 0 {
-        format!("explain {}:{}", scroll + 1, lines.len())
+        format!("explain {}:{} · Esc close", scroll + 1, lines.len())
     } else {
-        "explain".to_owned()
+        "explain · Esc close".to_owned()
     };
     let widget = Paragraph::new(rows).block(
         Block::default()

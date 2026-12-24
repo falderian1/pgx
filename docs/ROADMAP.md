@@ -1,118 +1,104 @@
 # pgx — UI/UX Roadmap (possibilities, not commitments)
 
 ```text
-                        pgx  ·  quality-of-life roadmap
+                        pgx  ·  UI/UX roadmap
   ────────────────────────────────────────────────────────────────────────────────
-   NOW / v0.2               NEXT                       LATER
-   verify + round edges     QoL wins                   power features
+   NOW / v0.3               NEXT                       LATER
+   interaction polish       workflow UI                power UX
    ─────────────────────    ────────────────────────   ──────────────────────────
-   live DB matrix           recent connections picker  schema diff
-   connection history ID    tab rename + open/save     query plan history
-   snippet placeholders     result filters + copy fmt  lineage view
-   history rotation         connection keyring         inline data editing
-   autocomplete freshness   pane maximize polish       LSP + tree-sitter
-        │                         │                         │
-        └──────────────┬──────────┴────────────┬────────────┘
+   modal confirmations      schema diff view           syntax-aware editor hints
+   connection manager UI    import/export wizard       diagram export
+   session restore          visual snippet manager     portable keymap/macros
+   export/pager polish      keymap editor UI
+   autocomplete UX          macro record/replay
+        │                         │
+        └──────────────┬──────────┴────────────┐
                        ▼                       ▼
-                  MOONSHOT                ALWAYS
+                  <PII type="BIC_SWIFT" id="11"/>                NOT PLANNED
                   ─────────────────────   ─────────────────────
-                  SSH tunnels             keyboard + mouse parity
-                  plugin API              small dep tree
-                  multi-cursor            fast UI (<16 ms/frame)
-                  macros                  clear errors + recovery
+                  SSH tunnels             macOS / Windows
+                  plugin API              multi-cursor editing
+                  multi-db dashboards     psql wrapper / libpq
+   
 ```
 
 Legend: `◆` small win · `◈` medium · `●` large / architectural
 
-## NOW — finish and harden (v0.2)
+## Current snapshot
 
-- ✓ Live-Postgres verification matrix against a fresh test DB (read-only integration,
-  smoke and real CLI query passed against provided local PostgreSQL 16 URL).
-- ✓ Connection identity for history: use host/user/port/db/sslmode fingerprint instead of
-  masked URL, so two credentials to the same DB don’t share a tag.
-- ✓ History rotation: cap JSONL on disk, rotate or compact old entries.
-- ✓ Snippet placeholders: `{table}` / `{schema}` prompt-and-fill instead of literal insert.
-- ✓ Autocomplete freshness: invalidate/rebuild candidates after DDL (`DROP`, `ALTER`).
-- ✓ Copy feedback: central toast for cell/row/SQL/name copies.
+- Verification baseline: 603 tests pass, 1 ignored; `cargo fmt --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- Current layout: sidebar + stacked editor above results (1x2) with smooth
+  divider dragging and double-click reset; `editor_height` config key.
+- Recent additions: editor word/line/clear shortcuts, file-backed tabs with
+  recent-files picker, folded result blocks in the combined multi-statement
+  stack, `\watch` default 2s, release profile tuning.
+- Delivered UI/UX: local/Helix editing, schema tree/graph with minimap and focus modes,
+  autocomplete, history picker with pins/preview, snippet placeholders, export/pager,
+  inline data editing, pinned result tabs + compare, query plan history/compare, lineage,
+  theme gallery/import/palette edit, NOTIFY inbox, reconnect countdown, error assistant,
+  help tabs/search/Markdown export, palette hints and context ordering, recent-connections
+  startup picker, tab rename, file-backed buffers, regex search/replace, SQL formatter,
+  whitespace/bracket highlighting, wrap, column visibility, width persistence, horizontal
+  scroll, mouse parity and keyboard shortcuts.
 
-## NEXT — quality-of-life wins
+## NOW — v0.3 interaction polish
 
-### Connections & sessions
-- ✓ ◈ Startup recent-connections picker with last-used connection highlighted.
-- ◈ Connection manager actions: duplicate, rename, test, copy handle without password.
-- ◈ Per-connection session restore: tabs, layout, last query, history position.
-- ◈ Keyring-backed password storage option; keep `.pgpass` fallback.
-- ✓ ◈ Reconnect flow: preserve buffer, auto retry countdown, Enter reconnect now.
-  (Optional replay still deferred.)
+### Responsiveness and confirmations
+- [x] ◈ Non-blocking connect UI for `:connect`, saved connections and startup connect:
+  show progress, timeout/cancel, keep buffers intact on failure.
+- [x] ◈ Replace the status-line dangerous-statement guard with a modal confirm prompt
+  (explicit approve/cancel, clear statement summary, never default-approve).
+- [x] ◈ Autocomplete UX gaps: correct suggestions inside string literals/comments,
+  after `JOIN ... OUTER/NATURAL`, in subqueries, and for schema-qualified aliases.
 
-### Editor & tabs
-- ✓ ◈ Rename tabs (`:rename` / double-click label).
-- ✓ ◈ File-backed buffers: `:open path.sql`, `:write [path]`; added `:runfile path.sql`.
-- ✓ ◈ In-buffer search/replace with match count and regex toggle.
-- ✓ ◈ SQL formatter (`:format`) backed by pure Rust formatting or simple clause formatter.
-- ✓ ◈ Bracket/quote pair highlighting and whitespace/invisible-char toggle.
-- ✓ ◈ Expand line numbers gutter width dynamically; wrap/fold long editor lines.
+### Connections and sessions UI
+- [x] ◈ Connection manager UI actions: duplicate, rename, test connection (non-mutating),
+  copy handle without password.
+- [x] ◈ Per-connection session restore: tabs, layout, last query, history position.
 
-### Results grid
-- ◈ Row-number column (sticky, toggle in Settings or `:set rownum on`).
-- ◈ Filter rows (client-side, like search but persistent) and reset from status.
-- ◈ Copy formats: TSV, JSON, Markdown, SQL INSERT from context menu/palette.
-- ◈ Transpose view; ✓ per-column visibility picker for wide results.
-- ✓ ◈ Horizontal scroll indicator + scrollbar and pane scroll controls.
-- ✓ ◈ Persist column widths per query; double-click border auto-fit column.
-- ◈ Export path/format picker; recent export directories.
+### Results, export and pager UX
+- [x] ◈ Export path/format picker with recent export directories.
+- [x] ◈ Pager search regex and case-sensitivity toggle.
+- [x] ◈ Results polish: restore original row order after client-side sort, keep
+  column-drag anchor during resize, wrapped visual-line indexing in pager.
+- [x] ◈ NOTIFY inbox latency/visual feedback polish where feasible.
 
-### Schema & graph
-- ◈ Graph filter modes: `all`, `connected to selection`, `schema only`.
-- ◈ Edge label toggle; full relation label on selected edge.
-- ◈ Search highlight in graph, not just filter (dim non-matches).
-- ✓ ◈ Minimap / overview strip for large schemas.
-- ◈ Graph layout switch: layered (current) vs compact grid.
-- ◈ Open table in tree from graph (`t`) and copy quoted identifier.
+## NEXT — v0.4 workflow UI
 
-### History, snippets, search
-- ◈ History pinned/favorites section per connection.
-- ◈ History preview pane shows error details and affected rows when recorded.
-- ◈ Snippet manager UI: create/edit/delete snippets without editing TOML.
-- ◈ Searchable keymap reference with categories; export help as Markdown.
+- [x] ◈ Schema diff view between two connections (tables, columns, indexes, constraints;
+  readable text diff first, side-by-side later).
+- [x] ◈ CSV import/export wizard UI via `\copy`: column mapping preview, target path/table,
+  progress/cancel (`Ctrl-c`); write actions disabled in `--read-only`.
+- [x] ◈ Visual snippet manager: create/edit/delete snippets without editing TOML.
+- [x] ◈ Keymap editor UI persisted to `config.toml`, with conflict detection and
+  live reflection in help/which-key.
+- [x] ◈ SQL macro record/replay UI for SQL and meta batches; guard write statements and
+  keep macros local; write actions disabled in `--read-only`.
+- [x] ◈ Import/export wizard parity for TSV/JSON/Markdown/SQL INSERT.
 
-### Command palette & help
-- ✓ ◈ Recent actions at top; context-aware suggestions; key hints on the right.
-- ✓ ◈ Palette entries for settings rows, themes, connections, history entries, plans.
-- ✓ ◈ Help overlay tabs: Keys · Commands · Schema · Shortcuts cheat sheet; Markdown export.
+## LATER — power UX
 
-### Notifications & errors
-- ✓ ◈ NOTIFY inbox panel with channel filter and clear; toast history.
-- ✓ ◈ Connection-loss banner shows retry countdown and last successful reconnect.
-- ✓ ◈ Error assistant: parse common Postgres errors and suggest fixes
-  (auth, sslmode, missing DB, syntax position).
+- [x] ● Syntax-aware editor hints: optional LSP diagnostics or tree-sitter highlighting
+  (feature-flagged).
+- [x] ● Portable UI config: export/import keymaps and macros.
+- [x] ● Collaborative/shared schema diagrams with SVG/text export.
+- [x] ◈ Theme import from arbitrary terminal schemes (beyond TOML/custom palette).
 
-## LATER — power features / nice-to-have
+## NOT PLANNED (unless a locked decision changes)
 
-- ✓ ● Inline data editing: edit cell, insert/delete row, stage changes in transaction,
-  preview SQL, commit/rollback; always disabled in `--read-only`.
-- ✓ ● Query plan history: save EXPLAIN plans, compare before/after, visual plan tree.
-- ✓ ● Query lineage view: tables/columns touched by current statement.
-- ● Schema diff between two connections (tables, columns, indexes, constraints).
-- ● Import/export wizard for CSV via `\copy` with mapping preview.
-- ✓ ● Multiple result tabs / pinned result sets; compare two result grids.
-- ✓ ● Theme gallery with live preview and palette editor; TOML theme import.
-- ● Keymap editor UI persisted to config.
-- ● Macros: record/replay SQL + meta batches.
-- ● LSP bridge for SQL, tree-sitter highlighting (optional, feature-flagged).
-- ● SSH tunnel manager (explicitly post-v1 in master plan).
-
-## MOONSHOT — only if still fun/useful
-
-- ● Plugin API for custom renderers/commands.
-- ● Multi-cursor editing.
-- ● Collaborative/shared schema diagrams (export SVG/text).
-- ● Built-in synthetic demo database for screenshots/tests.
-- ● Non-Linux targets (explicitly out of scope unless decision changes).
+- macOS and Windows support; portability layers.
+- Static musl build and `.deb` targets (glibc Arch Linux only).
+- Wrapping the `psql` binary or linking `libpq`.
+- Multi-database dashboard, ER-diagram-first redesign, full SQL parser.
+- Multi-cursor editing.
+- SSH tunnels, keyring-backed password storage, plugin API, demo database.
+- Synchronous blocking of the UI thread on any network or database operation.
 
 ## Selection rules
 
-- Keep core lazy: no new dependency unless stdlib or existing crate cannot do it.
-- Every shortcut has mouse equivalent and appears in help + Space menu.
+- UI/UX scope only: every item must be visible, operable or feelable by the user.
+- Every shortcut has a mouse equivalent and appears in help + Space menu.
 - New state must be connection-scoped or explicitly global; audit on connect switch.
-- Each milestone ships with unit tests + `TestBackend` snapshots + PTY smoke.
+- Each UI milestone ships with unit tests + `TestBackend` snapshots + PTY smoke.
+- Keep docs honest: update this roadmap and `docs/BACKLOG.md` as items land or move.

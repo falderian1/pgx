@@ -52,6 +52,7 @@ pub fn render_space(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
     let entries = [
         ("r", "run selection"),
         ("R", "run buffer"),
+        ("q", "query page (editor)"),
         ("t", "tables / tree"),
         ("d", "schema graph (tab)"),
         ("h", "history page"),
@@ -90,6 +91,8 @@ pub fn key_label(key: Key) -> String {
     match key {
         Key::Char(ch) => ch.to_string(),
         Key::Ctrl(ch) => format!("C-{ch}"),
+        Key::CtrlBackspace => "C-bs".into(),
+        Key::CtrlDelete => "C-del".into(),
         Key::Alt(ch) => format!("A-{ch}"),
         Key::Enter => "enter".into(),
         Key::Tab => "tab".into(),
@@ -172,6 +175,10 @@ fn command_label(command: Command) -> String {
         Command::InsertText(_) => "insert".into(),
         Command::DeleteBackward => "delete back".into(),
         Command::DeleteForward => "delete fwd".into(),
+        Command::DeleteWordBackward => "delete word back".into(),
+        Command::DeleteWordForward => "delete word fwd".into(),
+        Command::DeleteLine => "delete line".into(),
+        Command::ClearEditor => "clear editor".into(),
         Command::SearchStart => "search".into(),
         Command::SearchNext => "next match".into(),
         Command::SearchPrev => "prev match".into(),

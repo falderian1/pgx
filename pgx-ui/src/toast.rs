@@ -8,6 +8,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use unicode_width::UnicodeWidthStr;
 
 /// A toast with its remaining lifetime in frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +64,24 @@ impl ToastState {
 /// Render the toast in the top-right corner of `area`.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &ToastState, theme: &Theme) {
     let Some(text) = state.text() else { return };
-    let width = (text.chars().count() as u16 + 2).min(area.width);
+    let max_text = area.width.saturating_sub(2) as usize;
+    let mut fitted = text.to_owned();
+    if UnicodeWidthStr::width(fitted.as_str()) > max_text {
+        let mut out = String::new();
+        let mut used = 0usize;
+        let budget = max_text.saturating_sub(1);
+        for ch in text.chars() {
+            let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + width > budget {
+                break;
+            }
+            out.push(ch);
+            used += width;
+        }
+        out.push('…');
+        fitted = out;
+    }
+    let width = (UnicodeWidthStr::width(fitted.as_str()) as u16 + 2).min(area.width);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width),
         y: area.y,
@@ -72,7 +90,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &ToastState, theme: &The
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            format!(" {text} "),
+            format!(" {fitted} "),
             Style::new().bg(theme.accent()).fg(theme.on_accent()),
         ))),
         popup,

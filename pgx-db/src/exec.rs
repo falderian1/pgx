@@ -92,6 +92,22 @@ pub enum DbEvent {
         ok: bool,
         message: String,
     },
+    /// Client-side copy wizard/import/export finished in a background task.
+    CopyDone {
+        ok: bool,
+        message: String,
+    },
+    /// Non-mutating connection test finished in a background task.
+    ConnTestResult {
+        name: String,
+        ok: bool,
+        message: String,
+    },
+    /// Schema diff view result from two background connections.
+    SchemaDiff {
+        ok: bool,
+        text: String,
+    },
     /// `\e`: hand the current editor buffer to `$EDITOR`.
     EditRequest {
         text: String,
@@ -208,6 +224,8 @@ impl DbConnection {
         let elapsed = started.elapsed();
         self.set_txn(&txn_after(&self.transaction_status(), sql));
 
+        let statements = crate::splitter::split(sql);
+        let mut statement_index = 0usize;
         let mut sets = Vec::new();
         let mut current: Option<ResultSet> = None;
         for message in messages {
@@ -235,7 +253,14 @@ impl DbConnection {
                     let mut set = current
                         .take()
                         .unwrap_or_else(|| ResultSet::new(String::new(), elapsed));
-                    set.command_tag = format!("{rows} rows");
+                    let statement = statements
+                        .get(statement_index)
+                        .map(|statement| statement.sql.as_str())
+                        .unwrap_or(sql);
+                    statement_index += 1;
+                    let verb = leading_verb(statement);
+                    set.command_tag =
+                        command_tag_for(verb.as_deref(), rows, !set.columns.is_empty());
                     sets.push(set);
                 }
                 SimpleQueryMessage::RowDescription(columns) => {
@@ -285,6 +310,32 @@ fn txn_after(current: &str, sql: &str) -> String {
         }
     }
     state
+}
+
+fn leading_verb(sql: &str) -> Option<String> {
+    let text = strip_leading_comments(sql);
+    let word = text.split_whitespace().next()?;
+    let word = word.trim_matches(|ch: char| !ch.is_ascii_alphabetic());
+    if word.is_empty() {
+        None
+    } else {
+        Some(word.to_ascii_uppercase())
+    }
+}
+
+/// Build a psql-like tag from the statement verb and affected row count.
+/// `simple_query` only exposes the row count, not the server's tag text.
+fn command_tag_for(verb: Option<&str>, rows: u64, has_columns: bool) -> String {
+    let verb = verb.unwrap_or("");
+    if has_columns {
+        return format!("{rows} rows");
+    }
+    match verb {
+        "INSERT" => format!("INSERT 0 {rows}"),
+        "UPDATE" | "DELETE" | "MERGE" => format!("{verb} {rows}"),
+        "SELECT" | "VALUES" | "TABLE" | "WITH" | "" => format!("{rows} rows"),
+        other => other.to_owned(),
+    }
 }
 
 fn strip_leading_comments(text: &str) -> &str {
@@ -407,5 +458,24 @@ mod tests {
         assert_eq!(txn_after("InTransaction", "begin; commit;"), "Idle");
         assert_eq!(txn_after("InTransaction", "select 1"), "InTransaction");
         assert_eq!(txn_after("Idle", "select 'begin'"), "Idle");
+    }
+
+    #[test]
+    fn command_tags_cover_dml_and_ddl() {
+        assert_eq!(command_tag_for(Some("UPDATE"), 3, false), "UPDATE 3");
+        assert_eq!(command_tag_for(Some("DELETE"), 0, false), "DELETE 0");
+        assert_eq!(command_tag_for(Some("INSERT"), 2, false), "INSERT 0 2");
+        assert_eq!(command_tag_for(Some("CREATE"), 0, false), "CREATE");
+        assert_eq!(command_tag_for(Some("SELECT"), 3, true), "3 rows");
+        assert_eq!(command_tag_for(Some("UPDATE"), 3, true), "3 rows");
+        assert_eq!(
+            leading_verb("  -- note\n update t set a = 1").as_deref(),
+            Some("UPDATE")
+        );
+        assert_eq!(
+            leading_verb("/* c */ delete from t").as_deref(),
+            Some("DELETE")
+        );
+        assert_eq!(leading_verb("   "), None);
     }
 }

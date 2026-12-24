@@ -3,32 +3,32 @@ source: pgx/src/tui_tests.rs
 expression: self.screen()
 ---
 ┌ pgx help [Keys] Commands Schema Cheat · Tab switch · / search ───────────────────────────────────┐
-│ Space r              run selection                                                               │
-│ Space R              run buffer                                                                  │
-│ Space / Ctrl-Space   which-key menu (Ctrl-Space while typing)                                    │
-│ Alt-Enter            run selection                                                               │
-│ Enter / i (casual)   start editing; Esc returns to idle                                          │
-│ Ctrl-w h/j/k/l       focus pane                                                                  │
-│ Shift ←/→ / h-scroll horizontal scroll in tree, editor and results                               │
-│ Ctrl-w z / Space z   maximize / restore pane                                                     │
-│ Tab / Shift-Tab      next / previous pane                                                        │
-│ Space t              schema tree                                                                 │
-│ Space d              schema graph (tab)                                                          │
-│ Space h              history page                                                                │
-│ Space s              snippets picker                                                             │
-│ Space e              export CSV                                                                  │
-│ Space p              pager                                                                       │
-│ Space c              connections page                                                            │
-│ Space ,              settings page                                                               │
-│ Alt-1..5             switch page                                                                 │
-│ Enter/n/e/d (conn.)  connect / new / edit / delete connection                                    │
-│ [ / ] (results)      previous / next panel                                                       │
-│ Space x              toggle expanded                                                             │
-│ Space n              new tab                                                                     │
-│ Space w              close tab                                                                   │
-│ Space 1-9            switch to an existing tab                                                   │
-│ Ctrl-x               completion                                                                  │
-│ Ctrl-p               command palette                                                             │
-│ :                    command mode                                                                │
-│ q                    quit                                                                        │
+│ Space r                             run selection                                                │
+│ Space R                             run buffer                                                   │
+│ Space / Ctrl-Space                  which-key menu (Ctrl-Space while typing)                     │
+│ Alt-Enter                           run selection                                                │
+│ Enter / i (casual)                  start editing; Esc returns to idle                           │
+│ Ctrl-w h/j/k/l                      focus pane                                                   │
+│ Shift ←/→ (editor)                  scroll wide lines horizontally; tree ←/→, results h/l        │
+│ Ctrl-w z / Space z                  maximize / restore pane                                      │
+│ Tab / Shift-Tab                     next / previous pane                                         │
+│ Space q                             query page (editor)                                          │
+│ Space t                             schema tree                                                  │
+│ Space d                             schema graph (tab)                                           │
+│ Space h                             history page                                                 │
+│ Space s                             snippets picker                                              │
+│ Space e                             export CSV                                                   │
+│ Space p                             pager                                                        │
+│ Space c                             connections page                                             │
+│ Space ,                             settings page                                                │
+│ Alt-1..5                            switch page                                                  │
+│ Enter/n/e/d (conn.)                 connect / new / edit / delete connection                     │
+│ D/R/t/y (conn.)                     duplicate / rename / test / copy connection handle           │
+│ :export / :copywizard               export dialog / CSV import-export wizard                     │
+│ :snippets manage / :keymap / :macro snippet manager / keymap editor / macro manager              │
+│ :diff <a> <b>                       schema diff between two connections                          │
+│ :schema export file.svg             export schema diagram as SVG or text                         │
+│ y/n (dangerous SQL)                 confirm or cancel dangerous statement dialog                 │
+│ Esc (connecting)                    cancel background connection attempt                         │
+│ S (results)                         restore original row order after sort                        │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘

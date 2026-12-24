@@ -6,3 +6,5 @@
 .opencode/
 export.csv
 pgx/export.csv
+/pkg/
+*.pkg.tar.zst
