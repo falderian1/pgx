@@ -30,6 +30,8 @@ pub struct SessionSnapshot {
     pub last_query: Option<String>,
     pub history_selected: usize,
     pub history_top: usize,
+    /// Session `\x` expanded display mode.
+    pub expanded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,6 +194,7 @@ mod tests {
                     last_query: Some("select 1".into()),
                     history_selected: 2,
                     history_top: 1,
+                    expanded: true,
                 },
             )]),
             recent_export_dirs: vec!["/tmp".into()],

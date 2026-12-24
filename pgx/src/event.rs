@@ -609,6 +609,8 @@ fn prompt_key(state: &AppState, scope: &str, key: KeyEvent) -> Option<Vec<Action
         ("command", "submit") => vec![Action::CommandSubmit],
         ("command", "cancel") => vec![Action::SetMode(Mode::Normal)],
         ("command", "backspace") => vec![Action::CommandBackspace],
+        ("command", "next-field") => vec![Action::SnippetPromptMove(true)],
+        ("command", "prev-field") => vec![Action::SnippetPromptMove(false)],
         ("grid-search", "submit") => vec![Action::GridSearchSubmit],
         ("grid-search", "cancel") => vec![Action::GridCancel],
         ("grid-search", "backspace") => vec![Action::GridSearchBackspace],

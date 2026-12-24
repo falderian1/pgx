@@ -74,6 +74,35 @@ impl CatalogSnapshot {
             .unwrap_or_default()
     }
 
+    /// Resolve a possibly unqualified relation name to a column-map key.
+    pub fn resolve_relation(&self, relation: &str) -> String {
+        if relation.contains('.') || self.columns_of.contains_key(relation) {
+            return relation.to_owned();
+        }
+        let mut matches = self.items.iter().filter(|item| {
+            matches!(
+                item.kind,
+                CompletionKind::Table | CompletionKind::View | CompletionKind::MatView
+            ) && item.label == relation
+        });
+        if let Some(item) = matches
+            .clone()
+            .find(|item| item.id.starts_with("public."))
+            .or_else(|| matches.next())
+        {
+            return item.id.clone();
+        }
+        let suffix = format!(".{relation}");
+        self.columns_of
+            .keys()
+            .find(|key| {
+                key.strip_suffix(&suffix)
+                    .is_some_and(|schema| !schema.contains('.'))
+            })
+            .cloned()
+            .unwrap_or_else(|| relation.to_owned())
+    }
+
     /// All items (for general completion).
     pub fn items(&self) -> &[CompletionItem] {
         &self.items
@@ -651,6 +680,9 @@ mod tests {
         assert!(snapshot.schema_items("pg_catalog").is_empty());
         assert_eq!(snapshot.columns_of("public.users").len(), 1);
         assert!(snapshot.columns_of("nope").is_empty());
+        assert_eq!(snapshot.resolve_relation("public.users"), "public.users");
+        assert_eq!(snapshot.resolve_relation("users"), "public.users");
+        assert_eq!(snapshot.resolve_relation("nope"), "nope");
     }
 
     #[test]

@@ -157,3 +157,7 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 
 - Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).
 - Theme importer vs built-in themes (§11 item 4).
+
+## Post-v1 scope decision
+
+- Dec 23 2026 — post-v1 — multi-cursor, SSH tunnel, keyring saved-connection manager, SQL LSP bridge, plugin API, and server-side cursor streaming stay deferred beyond v1. Existing connection store stays TOML (0600), no keyring dependency; huge SELECTs keep the 50k row cap + `COPY (query) TO STDOUT` full export until cursor streaming (`DECLARE CURSOR` + chunked `FETCH`) is scheduled. This records the explicit scope boundary rather than leaving the items ambiguous.

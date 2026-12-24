@@ -6,6 +6,7 @@
 
 use crate::result::ResultSet;
 use std::{io::Write, path::Path};
+use unicode_width::UnicodeWidthStr;
 
 /// Export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +108,167 @@ pub fn write_set(writer: &mut dyn Write, set: &ResultSet, format: Format) -> std
         Format::Markdown => write_markdown(writer, set),
         Format::Sql => write_inserts(writer, set),
     }
+}
+
+/// Append result sets using `\pset format/null/border` (`\o` redirection).
+pub fn append_sets_to_file_pset(
+    path: &Path,
+    sets: &[ResultSet],
+    format_name: &str,
+    null: &str,
+    border: u8,
+) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    for set in sets {
+        let result = match Format::parse(format_name) {
+            Some(format) => write_set(&mut file, set, format),
+            None => match format_name.to_ascii_lowercase().as_str() {
+                "aligned" => write_aligned(&mut file, set, null, border),
+                "unaligned" => write_unaligned(&mut file, set, null),
+                _ => write_delimited(&mut file, set, b','),
+            },
+        };
+        result.map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    file.flush()
+        .map_err(|error| format!("cannot flush {}: {error}", path.display()))
+}
+
+fn write_aligned(
+    writer: &mut dyn Write,
+    set: &ResultSet,
+    null: &str,
+    border: u8,
+) -> std::io::Result<()> {
+    let cell = |cell: &Option<String>| cell.clone().unwrap_or_else(|| null.to_owned());
+    let mut widths: Vec<usize> = set
+        .columns
+        .iter()
+        .map(|column| UnicodeWidthStr::width(column.as_str()))
+        .collect();
+    let rows: Vec<Vec<Vec<String>>> = set
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    let value = cell(value);
+                    let lines: Vec<String> = value.split('\n').map(str::to_owned).collect();
+                    if let Some(width) = widths.get_mut(index) {
+                        for line in &lines {
+                            *width = (*width).max(UnicodeWidthStr::width(line.as_str()));
+                        }
+                    }
+                    lines
+                })
+                .collect()
+        })
+        .collect();
+    let pad = |value: &str, width: usize| {
+        let used = UnicodeWidthStr::width(value);
+        format!("{value}{}", " ".repeat(width.saturating_sub(used)))
+    };
+    let header = set
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| pad(column, widths[index]))
+        .collect::<Vec<_>>();
+    let format_line = |cells: Vec<String>| match border {
+        0 => cells.join(" "),
+        1 => format!(" {} ", cells.join(" | ")),
+        _ => format!("| {} |", cells.join(" | ")),
+    };
+    if border >= 2 {
+        writeln!(
+            writer,
+            "+{}+",
+            widths
+                .iter()
+                .map(|width| "-".repeat(width + 2))
+                .collect::<Vec<_>>()
+                .join("+")
+        )?;
+    }
+    writeln!(writer, "{}", format_line(header))?;
+    if border == 1 {
+        writeln!(
+            writer,
+            "{}",
+            widths
+                .iter()
+                .map(|width| "-".repeat(width + 2))
+                .collect::<Vec<_>>()
+                .join("+")
+        )?;
+    } else if border == 0 {
+        writeln!(
+            writer,
+            "{}",
+            widths
+                .iter()
+                .map(|width| "-".repeat(*width))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )?;
+    } else {
+        writeln!(
+            writer,
+            "+{}+",
+            widths
+                .iter()
+                .map(|width| "-".repeat(width + 2))
+                .collect::<Vec<_>>()
+                .join("+")
+        )?;
+    }
+    for row in rows {
+        let height = row.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line_index in 0..height {
+            let cells = row
+                .iter()
+                .enumerate()
+                .map(|(index, lines)| {
+                    let value = lines.get(line_index).map(String::as_str).unwrap_or("");
+                    pad(value, widths[index])
+                })
+                .collect();
+            writeln!(writer, "{}", format_line(cells))?;
+        }
+    }
+    if border >= 2 {
+        writeln!(
+            writer,
+            "+{}+",
+            widths
+                .iter()
+                .map(|width| "-".repeat(width + 2))
+                .collect::<Vec<_>>()
+                .join("+")
+        )?;
+    }
+    let count = set.rows.len();
+    let noun = if count == 1 { "row" } else { "rows" };
+    writeln!(writer, "({count} {noun})")
+}
+
+fn write_unaligned(writer: &mut dyn Write, set: &ResultSet, null: &str) -> std::io::Result<()> {
+    writeln!(writer, "{}", set.columns.join("|"))?;
+    for row in &set.rows {
+        let cells: Vec<String> = row
+            .iter()
+            .map(|cell| cell.clone().unwrap_or_else(|| null.to_owned()))
+            .collect();
+        writeln!(writer, "{}", cells.join("|"))?;
+    }
+    let count = set.rows.len();
+    let noun = if count == 1 { "row" } else { "rows" };
+    writeln!(writer, "({count} {noun})")
 }
 
 /// Append one or more result sets to `path` in `format` (`\o` redirection).
@@ -453,6 +615,75 @@ mod tests {
             ))
             .join("out.csv");
         assert!(append_sets_to_file(&missing_parent, &[set()], Format::Csv).is_err());
+    }
+
+    fn pset_temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "pgx-pset-{tag}-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+    }
+
+    #[test]
+    fn pset_aligned_handles_null_unicode_multiline_and_borders() {
+        let path = pset_temp_path("aligned");
+        let _ = std::fs::remove_file(&path);
+        append_sets_to_file_pset(&path, &[set()], "aligned", "NULL", 0).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with("id name"), "got {text:?}");
+        assert!(text.contains("NULL"), "got {text:?}");
+        assert!(text.contains("line"), "got {text:?}");
+        assert!(text.contains("ünïcödé ✓"), "got {text:?}");
+        assert!(text.ends_with("(3 rows)\n"), "got {text:?}");
+
+        let path = pset_temp_path("boxed");
+        let _ = std::fs::remove_file(&path);
+        append_sets_to_file_pset(&path, &[set()], "aligned", "∅", 2).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with("+-"), "got {text:?}");
+        assert!(text.contains("| 1 "), "got {text:?}");
+        assert!(text.contains('∅'), "got {text:?}");
+        assert!(text.contains("\n+"), "got {text:?}");
+        assert!(text.ends_with("(3 rows)\n"), "got {text:?}");
+
+        let path = pset_temp_path("border1");
+        let _ = std::fs::remove_file(&path);
+        append_sets_to_file_pset(&path, &[set()], "aligned", "", 1).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with(" id "), "got {text:?}");
+        assert!(text.contains(" | "), "got {text:?}");
+        assert!(text.contains("-+-"), "got {text:?}");
+    }
+
+    #[test]
+    fn pset_unaligned_and_format_dispatch() {
+        let path = pset_temp_path("unaligned");
+        let _ = std::fs::remove_file(&path);
+        append_sets_to_file_pset(&path, &[set()], "unaligned", "NULL", 0).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with("id|name|note\n"), "got {text:?}");
+        assert!(text.contains("3|NULL|ünïcödé ✓\n"), "got {text:?}");
+        assert!(text.ends_with("(3 rows)\n"), "got {text:?}");
+
+        let path = pset_temp_path("csv");
+        let _ = std::fs::remove_file(&path);
+        append_sets_to_file_pset(&path, &[set()], "csv", "NULL", 2).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with("id,name,note\n"), "got {text:?}");
+        assert!(!text.contains("(3 rows)"), "got {text:?}");
+
+        let path = pset_temp_path("fallback");
+        let _ = std::fs::remove_file(&path);
+        append_sets_to_file_pset(&path, &[set()], "unknown", "NULL", 0).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with("id,name,note\n"), "got {text:?}");
     }
 
     fn rendered_sql(set: &ResultSet) -> String {

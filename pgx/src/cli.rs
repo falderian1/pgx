@@ -399,30 +399,17 @@ fn resolve_include(path: &str, stack: &mut Vec<PathBuf>) -> Result<PathBuf, Stri
     Ok(resolved)
 }
 
-/// `\copy table from/to 'file' [with (…)]`: client-side CSV.
+/// `\copy table from/to 'file' [with (…)]`: client-side streaming.
 async fn run_copy(connection: &DbConnection, args: &[String]) -> Step {
-    // Shape: <table> from|to '<file>'
-    let (Some(table), Some(direction), Some(path)) = (args.first(), args.get(1), args.get(2))
-    else {
-        eprintln!("pgx: \\copy expects: \\copy table from|to 'file'");
-        return Step::Failed;
+    let command = match pgx_db::copy::parse_copy_command(args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("pgx: {error}");
+            return Step::Failed;
+        }
     };
-    let path = path.trim_matches('\'');
-    let direction = direction.to_ascii_lowercase();
-    let result = if direction == "from" {
-        pgx_db::copy::copy_csv_from_file(connection, table, std::path::Path::new(path)).await
-    } else if direction == "to" {
-        pgx_db::copy::copy_out_to_file(
-            connection,
-            &format!("COPY {table} TO STDOUT WITH (FORMAT csv, HEADER true)"),
-            std::path::Path::new(path),
-        )
-        .await
-    } else {
-        eprintln!("pgx: \\copy direction must be from or to");
-        return Step::Failed;
-    };
-    match result {
+    let path = command.path.clone();
+    match pgx_db::copy::run_copy_command(connection, &command).await {
         Ok(count) => {
             println!("{count} units copied to {path}");
             Step::Ok

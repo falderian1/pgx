@@ -105,6 +105,18 @@ pub fn is_write(sql: &str) -> bool {
     })
 }
 
+/// True when the first statement starts with EXPLAIN (comments skipped).
+pub fn is_explain(sql: &str) -> bool {
+    pgx_db::splitter::split(sql)
+        .first()
+        .is_some_and(|statement| {
+            keywords_with_depth(&statement.sql)
+                .into_iter()
+                .find(|(_, depth)| *depth == 0)
+                .is_some_and(|(word, _)| word == "explain")
+        })
+}
+
 /// True when any statement starts with DDL that can change catalog objects
 /// (tables, views, columns, functions...), so completion should refresh.
 pub fn is_schema_ddl(sql: &str) -> bool {
@@ -258,7 +270,7 @@ fn skip_to_tag(chars: &[char], mut i: usize, tag: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Danger, classify, is_schema_ddl, is_write};
+    use super::{Danger, classify, is_explain, is_schema_ddl, is_write};
 
     #[test]
     fn select_is_safe() {
@@ -339,6 +351,17 @@ mod tests {
         ));
         assert!(!is_write("SET search_path TO public"));
         assert!(!is_write("COPY (SELECT 1) TO STDOUT"));
+    }
+
+    #[test]
+    fn explain_detection_requires_leading_explain_keyword() {
+        assert!(is_explain("EXPLAIN SELECT 1"));
+        assert!(is_explain("explain (analyze, buffers) select 1"));
+        assert!(is_explain("-- note\nEXPLAIN ANALYZE SELECT 1"));
+        assert!(!is_explain("select 'cost=1.2'"));
+        assert!(!is_explain("select 'explain select 1'"));
+        assert!(!is_explain("with x as (select 1) select * from x"));
+        assert!(!is_explain(""));
     }
 
     #[test]

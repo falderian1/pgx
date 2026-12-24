@@ -223,10 +223,17 @@ fn parse_line(line: &str) -> Option<MetaCommand> {
 
     let rest: String = chars.collect();
     let args = strip_comment(&rest);
-    Some(MetaCommand {
-        name,
-        args: split_args(&args),
-    })
+    let args = if name == "copy" {
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_owned()]
+        }
+    } else {
+        split_args(&args)
+    };
+    Some(MetaCommand { name, args })
 }
 
 /// Drop everything from the first `#` outside single quotes.
@@ -382,6 +389,18 @@ mod tests {
                 Line::Sql("select 1,\n       2;".into()),
                 meta("echo", &["done"]),
             ]
+        );
+    }
+
+    #[test]
+    fn copy_keeps_raw_clause_for_option_parsing() {
+        let lines = parse("\\copy users to 'x.csv' with (format csv, delimiter ',')");
+        assert_eq!(
+            lines,
+            vec![Line::Meta(super::MetaCommand {
+                name: "copy".into(),
+                args: vec!["users to 'x.csv' with (format csv, delimiter ',')".into()],
+            })]
         );
     }
 

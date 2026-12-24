@@ -32,6 +32,8 @@ pub struct PickerState {
     pub query: String,
     /// All items in source order.
     pub items: Vec<PickerItem>,
+    /// Lowercased labels, rebuilt with the item list.
+    lower_labels: Vec<String>,
     /// Filtered, ranked items.
     pub matches: Vec<usize>,
     pub selected: usize,
@@ -48,6 +50,7 @@ impl PickerState {
 
     /// Set the item list and re-filter with the current query.
     pub fn set_items(&mut self, items: Vec<PickerItem>, title: &str) {
+        self.lower_labels = items.iter().map(|item| item.label.to_lowercase()).collect();
         self.items = items;
         self.title = title.to_owned();
         self.filter();
@@ -71,30 +74,28 @@ impl PickerState {
             self.selected = 0;
             return;
         }
-        // Cheap substring pre-filter first: fuzzy scoring runs only over
-        // candidates that actually contain the query. Keeps 100k-entry
-        // filtering within one frame.
-        let lower_query = if self.query.chars().all(|ch| !ch.is_uppercase()) {
-            self.query.clone()
-        } else {
-            self.query.to_lowercase()
-        };
-        let mut scored: Vec<(u32, usize)> = self
-            .items
+        // Cheap substring scan first, then subsequence fallback over the full
+        // set (precomputed lowercase labels). Nucleo scoring is reserved for
+        // the top candidates to keep 100k-entry filtering within one frame.
+        let lower_query = self.query.to_lowercase();
+        let mut scored: Vec<(u8, u32, usize)> = self
+            .lower_labels
             .iter()
             .enumerate()
-            .filter_map(|(index, item)| {
-                let label_lower = item.label.to_lowercase();
-                let position = label_lower.find(&lower_query)?;
-                Some((position as u32, index))
+            .filter_map(|(index, label_lower)| {
+                if let Some(position) = label_lower.find(&lower_query) {
+                    Some((0, position as u32, index))
+                } else if is_subsequence(label_lower, &lower_query) {
+                    Some((1, 0, index))
+                } else {
+                    None
+                }
             })
             .collect();
-        // Earlier match position ranks higher.
-        scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        self.matches = scored.into_iter().map(|(_, index)| index).collect();
-        // Fuzzy refinement over the top candidates only: substring position
-        // already ranks well, and refining 100k fuzzy scores is not
-        // interactive. Cap keeps the keystroke under one frame.
+        // Substring matches first by position, then fuzzy-only matches.
+        scored.sort_by_key(|(group, position, index)| (*group, *position, *index));
+        self.matches = scored.into_iter().map(|(_, _, index)| index).collect();
+        // Fuzzy refinement over the top candidates only.
         const REFINE_CAP: usize = 512;
         if self.matches.len() > 1 {
             let candidates: Vec<usize> = self.matches.iter().copied().take(REFINE_CAP).collect();
@@ -107,10 +108,9 @@ impl PickerState {
                 .iter()
                 .copied()
                 .map(|index| {
-                    let item = &self.items[index];
                     let mut buf = Vec::new();
-                    let label_lower = item.label.to_lowercase();
-                    let haystack = Utf32Str::new(&label_lower, &mut buf);
+                    let label_lower = &self.lower_labels[index];
+                    let haystack = Utf32Str::new(label_lower, &mut buf);
                     let score = matcher.fuzzy_match(haystack, needle).unwrap_or(0);
                     (score, index)
                 })
@@ -219,6 +219,11 @@ fn truncate(text: &str, max: usize) -> String {
     out
 }
 
+fn is_subsequence(haystack: &str, needle: &str) -> bool {
+    let mut chars = haystack.chars();
+    needle.chars().all(|wanted| chars.any(|ch| ch == wanted))
+}
+
 fn pad_right(text: &str, width: usize) -> String {
     let mut out = text.to_owned();
     let used = UnicodeWidthStr::width(text);
@@ -299,6 +304,24 @@ mod tests {
             .map(|index| state.items[*index].label.as_str())
             .collect();
         assert_eq!(labels, vec!["select 1", "select 2"]);
+    }
+
+    #[test]
+    fn fuzzy_matches_non_contiguous_subsequence_queries() {
+        let mut state = state(&["select * from users", "insert into users"]);
+        for ch in "slct".chars() {
+            state.push(ch);
+        }
+        assert_eq!(state.matches, vec![0]);
+    }
+
+    #[test]
+    fn substring_matches_rank_ahead_of_subsequence_only_matches() {
+        let mut state = state(&["sxelect", "select"]);
+        for ch in "select".chars() {
+            state.push(ch);
+        }
+        assert_eq!(state.matches, vec![1, 0]);
     }
 
     #[test]
