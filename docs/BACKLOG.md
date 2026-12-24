@@ -24,7 +24,7 @@ Deferred work. Nothing here goes into the current milestone.
 ## psql compatibility (deferred from M6)
 
 - `\x` persistence — grid and meta `\x` now share `grid.expanded`; still no separate per-connection expanded mode.
-- `\o` in TUI works for plain SQL and meta batches and persists; `\o` inside nested `\i` files is still ignored.
+- `\o` in TUI works for plain SQL and meta batches and persists; nested `\i` files apply `\o` recursively.
 - Bit-exact `psql` output comparison — M6 asserts semantic equivalence (fields, rows), not layout; raw psql is unavailable in the test environment.
 
 ## Autocomplete (M7 gaps)
@@ -47,7 +47,7 @@ Deferred work. Nothing here goes into the current milestone.
 
 ## Polish and release (M10 gaps)
 
-- NOTIFY delivery depends on tokio-postgres `poll_message` driving a dedicated connection; notices are dropped.
+- NOTIFY delivery depends on tokio-postgres `poll_message` driving a dedicated connection; server NOTICE/WARNING messages are forwarded to the notifications inbox and toasts.
 - EXPLAIN viewer triggers on any single-column result containing `cost=`; a dedicated EXPLAIN action would be more precise.
 - AUR publish, tag creation, and the clean-container install test are user actions.
 - `.deb`, musl, macOS/Windows: out of scope by locked decision.

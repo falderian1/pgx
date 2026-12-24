@@ -94,6 +94,95 @@ impl EventSender {
     }
 }
 
+const MAX_INCLUDE_DEPTH: usize = 16;
+
+#[allow(clippy::too_many_arguments)]
+fn run_included_script<'a>(
+    connection: Option<&'a DbConnection>,
+    config: Option<&'a ConnectionConfig>,
+    vars: &'a mut pgx_db::meta::Vars,
+    sender: &'a EventSender,
+    path: &'a str,
+    output_target: &'a mut Option<std::path::PathBuf>,
+    last_sets: &'a mut Vec<ResultSet>,
+    last_error: &'a mut Option<String>,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        if depth >= MAX_INCLUDE_DEPTH {
+            *last_error = Some(format!(
+                "\\i nesting too deep (max {MAX_INCLUDE_DEPTH}): {path}"
+            ));
+            return;
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                *last_error = Some(format!("cannot read {path}: {error}"));
+                return;
+            }
+        };
+        for line in meta::parse_with_vars(&text, &vars.as_map()) {
+            let outcome = meta::commands::execute(connection, &line, config, vars).await;
+            match outcome {
+                meta::commands::Outcome::Rows(sets) => {
+                    if let Some(target) = output_target.as_ref()
+                        && let Err(error) =
+                            append_sets_to_file(target, &sets, pset_export_format(vars))
+                    {
+                        *last_error = Some(error);
+                    }
+                    *last_sets = sets;
+                }
+                meta::commands::Outcome::Text(text) => {
+                    if let Some(target) = output_target.as_ref()
+                        && let Err(error) = append_text_to_file(target, &text)
+                    {
+                        *last_error = Some(error);
+                    }
+                    *last_sets = text_result(&text);
+                }
+                meta::commands::Outcome::Message(text) => {
+                    *last_sets = text_result(&text);
+                }
+                meta::commands::Outcome::Expanded(value) => {
+                    let _ = sender.send(DbEvent::SetExpanded(value));
+                }
+                meta::commands::Outcome::Include(nested) => {
+                    run_included_script(
+                        connection,
+                        config,
+                        vars,
+                        sender,
+                        &nested,
+                        output_target,
+                        last_sets,
+                        last_error,
+                        depth + 1,
+                    )
+                    .await;
+                }
+                meta::commands::Outcome::Output(next) => {
+                    *output_target = next.map(std::path::PathBuf::from);
+                    if let Some(target) = output_target.as_ref()
+                        && let Err(error) = truncate_output(target)
+                    {
+                        *last_error = Some(error);
+                        *output_target = None;
+                    }
+                    let label = match output_target.as_ref() {
+                        Some(path) => format!("output → {}", path.display()),
+                        None => "output → stdout".to_owned(),
+                    };
+                    *last_sets = text_result(&label);
+                }
+                meta::commands::Outcome::Error(message) => *last_error = Some(message),
+                _ => {}
+            }
+        }
+    })
+}
+
 /// Connect without blocking the UI thread, with a bounded timeout and
 /// human-readable server errors (auth failure, missing database, refused).
 async fn connect_task(
@@ -501,6 +590,15 @@ async fn real_main() -> Result<()> {
                 state.reduce(Action::DbEvent(DbEvent::Notify {
                     channel: notification.channel,
                     payload: notification.payload,
+                }));
+            }
+        }
+
+        if let Some(connection) = db.as_ref() {
+            for notice in connection.drain_notices() {
+                state.reduce(Action::DbEvent(DbEvent::Notice {
+                    severity: notice.severity,
+                    message: notice.message,
                 }));
             }
         }
@@ -1134,56 +1232,18 @@ async fn real_main() -> Result<()> {
                                 let _ = sender.send(DbEvent::SetExpanded(value));
                             }
                             meta::commands::Outcome::Include(path) => {
-                                match std::fs::read_to_string(&path) {
-                                    Ok(text) => {
-                                        for line in meta::parse_with_vars(&text, &vars.as_map()) {
-                                            let outcome = meta::commands::execute(
-                                                Some(&connection),
-                                                &line,
-                                                Some(&config),
-                                                &mut vars,
-                                            )
-                                            .await;
-                                            match outcome {
-                                                meta::commands::Outcome::Rows(sets) => {
-                                                    if let Some(path) = output_target.as_ref()
-                                                        && let Err(error) = append_sets_to_file(
-                                                            path,
-                                                            &sets,
-                                                            pset_export_format(&vars),
-                                                        )
-                                                    {
-                                                        last_error = Some(error);
-                                                    }
-                                                    last_sets = sets;
-                                                }
-                                                meta::commands::Outcome::Text(text) => {
-                                                    if let Some(path) = output_target.as_ref()
-                                                        && let Err(error) =
-                                                            append_text_to_file(path, &text)
-                                                    {
-                                                        last_error = Some(error);
-                                                    }
-                                                    last_sets = text_result(&text);
-                                                }
-                                                meta::commands::Outcome::Message(text) => {
-                                                    last_sets = text_result(&text);
-                                                }
-                                                meta::commands::Outcome::Expanded(value) => {
-                                                    let _ =
-                                                        sender.send(DbEvent::SetExpanded(value));
-                                                }
-                                                meta::commands::Outcome::Error(message) => {
-                                                    last_error = Some(message)
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        last_error = Some(format!("cannot read {path}: {error}"));
-                                    }
-                                }
+                                run_included_script(
+                                    Some(&connection),
+                                    Some(&config),
+                                    &mut vars,
+                                    &sender,
+                                    &path,
+                                    &mut output_target,
+                                    &mut last_sets,
+                                    &mut last_error,
+                                    0,
+                                )
+                                .await;
                             }
                             meta::commands::Outcome::Output(path) => {
                                 // `\o file` truncates the target and redirects
@@ -2550,8 +2610,9 @@ fn install_signal_hook() -> Arc<AtomicBool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_popup, connect_task, interpolated_sql_is_write, positional_url, pset_export_format,
-        run_editor, termination_signals, tick_toasts, wl_copy_with,
+        EventSender, clamp_popup, connect_task, interpolated_sql_is_write, positional_url,
+        pset_export_format, run_editor, run_included_script, termination_signals, tick_toasts,
+        wl_copy_with,
     };
     use crate::action::AppState;
     use pgx_db::{config::ConnectionConfig, export::Format, meta::Vars};
@@ -2688,5 +2749,47 @@ mod tests {
         assert!(!path.exists());
         assert!(run_editor("select 1;\n", &path, "false").is_err());
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn nested_include_applies_output_redirection() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgx-include-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("deep.out");
+        let deeper = dir.join("deeper.sql");
+        let inner = dir.join("inner.sql");
+        let outer = dir.join("outer.sql");
+        std::fs::write(&deeper, format!("\\o {}\n", target.display())).unwrap();
+        std::fs::write(&inner, format!("\\i {}\n", deeper.display())).unwrap();
+        std::fs::write(&outer, format!("\\i {}\n", inner.display())).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender { session: 1, tx };
+        let mut vars = Vars::default();
+        let mut output = None;
+        let mut sets = Vec::new();
+        let mut error = None;
+        run_included_script(
+            None,
+            None,
+            &mut vars,
+            &sender,
+            outer.to_str().unwrap(),
+            &mut output,
+            &mut sets,
+            &mut error,
+            0,
+        )
+        .await;
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(output.as_deref(), Some(target.as_path()));
+        assert!(target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,10 +7,13 @@ use crate::{
 };
 use std::{
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::Poll,
     time::Instant,
 };
-use tokio_postgres::{CancelToken, NoTls, SimpleQueryMessage, error::ErrorPosition};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_postgres::{AsyncMessage, CancelToken, NoTls, SimpleQueryMessage, error::ErrorPosition};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 #[derive(Clone)]
@@ -123,8 +126,46 @@ pub enum DbEvent {
         channel: String,
         payload: String,
     },
+    /// A server NOTICE/WARNING delivered on the main connection.
+    Notice {
+        severity: String,
+        message: String,
+    },
     /// Schema map tables/columns/foreign-key graph loaded in background.
     SchemaGraph(Box<crate::schema_graph::SchemaGraph>),
+}
+
+#[derive(Debug, Clone)]
+pub struct DbNotice {
+    pub severity: String,
+    pub message: String,
+}
+
+/// Drive the connection future while forwarding server notices instead of
+/// dropping them, matching `tokio_postgres::Connection::poll_message`.
+async fn drive_connection<S, T>(
+    mut connection: tokio_postgres::Connection<S, T>,
+    notices: tokio::sync::mpsc::UnboundedSender<DbNotice>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    std::future::poll_fn(|cx| {
+        loop {
+            match Pin::new(&mut connection).poll_message(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(AsyncMessage::Notice(notice)))) => {
+                    let _ = notices.send(DbNotice {
+                        severity: notice.severity().to_owned(),
+                        message: notice.message().to_owned(),
+                    });
+                }
+                Poll::Ready(Some(Ok(_))) => {}
+                Poll::Ready(Some(Err(_))) | Poll::Ready(None) => return Poll::Ready(()),
+            }
+        }
+    })
+    .await;
 }
 
 #[derive(Clone)]
@@ -133,38 +174,50 @@ pub struct DbConnection {
     cancel: CancelToken,
     connector: TlsConnector,
     txn: Arc<Mutex<String>>,
+    notices: Arc<Mutex<tokio::sync::mpsc::UnboundedReceiver<DbNotice>>>,
 }
 
 impl DbConnection {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
         let pg_config = config.to_tokio_config();
         let txn = Arc::new(Mutex::new("Idle".to_owned()));
+        let (notice_tx, notice_rx) = tokio::sync::mpsc::unbounded_channel();
+        let notices = Arc::new(Mutex::new(notice_rx));
         if config.sslmode == SslMode::Disable {
             let (client, connection) = pg_config.connect(NoTls).await?;
             let cancel = client.cancel_token();
-            tokio::spawn(async move {
-                let _ = connection.await;
-            });
+            tokio::spawn(drive_connection(connection, notice_tx));
             return Ok(Self {
                 client: Arc::new(client),
                 cancel,
                 connector: TlsConnector::Plain(NoTls),
                 txn,
+                notices,
             });
         }
 
         let tls = make_rustls_connector(config)?;
         let (client, connection) = pg_config.connect(tls.clone()).await?;
         let cancel = client.cancel_token();
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
+        tokio::spawn(drive_connection(connection, notice_tx));
         Ok(Self {
             client: Arc::new(client),
             cancel,
             connector: TlsConnector::Rustls(Arc::new(tls)),
             txn,
+            notices,
         })
+    }
+
+    /// Drain server notices accumulated by the connection driver.
+    pub fn drain_notices(&self) -> Vec<DbNotice> {
+        let mut out = Vec::new();
+        if let Ok(mut receiver) = self.notices.lock() {
+            while let Ok(notice) = receiver.try_recv() {
+                out.push(notice);
+            }
+        }
+        out
     }
 
     /// Enforce read-only mode on the server session.

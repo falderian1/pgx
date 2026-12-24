@@ -7683,6 +7683,29 @@ impl AppState {
                     self.notifications.drain(0..drop);
                 }
             }
+            DbEvent::Notice { severity, message } => {
+                let channel = if severity.is_empty() {
+                    "NOTICE".to_owned()
+                } else {
+                    severity.to_ascii_uppercase()
+                };
+                let viewing_inbox = self.page == Page::Sql
+                    && self.focus == Pane::Results
+                    && self.panel_tab == PanelTab::Output;
+                if !viewing_inbox {
+                    self.notifications_unseen = self.notifications_unseen.saturating_add(1);
+                }
+                self.status_message = format!("{channel}: {message}");
+                self.toasts.show(&format!("{channel}: {message}"), 15);
+                self.notifications.push(NotifyMessage {
+                    channel,
+                    payload: message,
+                });
+                if self.notifications.len() > 200 {
+                    let drop = self.notifications.len() - 200;
+                    self.notifications.drain(0..drop);
+                }
+            }
         }
         self.dirty = true;
     }
@@ -10875,5 +10898,20 @@ mod tests {
                 ),
             "unexpected first palette item: {first}"
         );
+    }
+
+    #[test]
+    fn server_notice_surfaces_in_notifications_and_toast() {
+        let mut state = AppState::default();
+        state.reduce(Action::DbEvent(DbEvent::Notice {
+            severity: "notice".into(),
+            message: "relation \"missing\" does not exist, skipping".into(),
+        }));
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].channel, "NOTICE");
+        assert!(state.notifications[0].payload.contains("does not exist"));
+        assert_eq!(state.notifications_unseen, 1);
+        assert!(state.status_message.contains("relation"));
+        assert!(!state.toasts.history().is_empty());
     }
 }
