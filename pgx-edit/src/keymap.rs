@@ -544,6 +544,65 @@ impl GlobalKeymap {
             ("global", vec![Key::Alt('3')], "page-3"),
             ("global", vec![Key::Alt('4')], "page-4"),
             ("global", vec![Key::Alt('5')], "page-5"),
+            ("keymap-editor", vec![Key::Esc], "cancel"),
+            ("keymap-editor", vec![Key::Ctrl('c')], "cancel"),
+            ("keymap-editor", vec![Key::Char('j')], "move-down"),
+            ("keymap-editor", vec![Key::Down], "move-down"),
+            ("keymap-editor", vec![Key::Char('k')], "move-up"),
+            ("keymap-editor", vec![Key::Up], "move-up"),
+            ("keymap-editor", vec![Key::Enter], "capture-start"),
+            ("keymap-editor", vec![Key::Char('x')], "clear"),
+            ("keymap-editor", vec![Key::Delete], "clear"),
+            ("keymap-editor", vec![Key::Char('r')], "reset"),
+            ("snippet-manager", vec![Key::Esc], "cancel"),
+            ("snippet-manager", vec![Key::Ctrl('c')], "cancel"),
+            ("snippet-manager", vec![Key::Char('j')], "move-down"),
+            ("snippet-manager", vec![Key::Down], "move-down"),
+            ("snippet-manager", vec![Key::Char('k')], "move-up"),
+            ("snippet-manager", vec![Key::Up], "move-up"),
+            ("snippet-manager", vec![Key::Char('n')], "new"),
+            ("snippet-manager", vec![Key::Char('e')], "edit"),
+            ("snippet-manager", vec![Key::Enter], "edit"),
+            ("snippet-manager", vec![Key::Char('d')], "delete"),
+            ("snippet-manager", vec![Key::Delete], "delete"),
+            ("snippet-edit", vec![Key::Tab], "field-next"),
+            ("snippet-edit", vec![Key::Down], "field-next"),
+            ("snippet-edit", vec![Key::BackTab], "field-prev"),
+            ("snippet-edit", vec![Key::Up], "field-prev"),
+            ("snippet-edit", vec![Key::Backspace], "backspace"),
+            ("snippet-edit", vec![Key::Enter], "save"),
+            ("snippet-edit", vec![Key::Esc], "cancel"),
+            ("snippet-edit", vec![Key::Ctrl('c')], "cancel"),
+            ("macro-manager", vec![Key::Esc], "cancel"),
+            ("macro-manager", vec![Key::Ctrl('c')], "cancel"),
+            ("macro-manager", vec![Key::Char('j')], "move-down"),
+            ("macro-manager", vec![Key::Down], "move-down"),
+            ("macro-manager", vec![Key::Char('k')], "move-up"),
+            ("macro-manager", vec![Key::Up], "move-up"),
+            ("macro-manager", vec![Key::Char('r')], "record-toggle"),
+            ("macro-manager", vec![Key::Enter], "play"),
+            ("macro-manager", vec![Key::Char('d')], "delete"),
+            ("macro-manager", vec![Key::Delete], "delete"),
+            ("export-dialog", vec![Key::Tab], "field-next"),
+            ("export-dialog", vec![Key::Down], "down"),
+            ("export-dialog", vec![Key::BackTab], "field-prev"),
+            ("export-dialog", vec![Key::Up], "up"),
+            ("export-dialog", vec![Key::Left], "value-prev"),
+            ("export-dialog", vec![Key::Right], "value-next"),
+            ("export-dialog", vec![Key::Enter], "submit"),
+            ("export-dialog", vec![Key::Ctrl('c')], "cancel"),
+            ("export-dialog", vec![Key::Esc], "cancel"),
+            ("export-dialog", vec![Key::Backspace], "backspace"),
+            ("copy-wizard", vec![Key::Tab], "field-next"),
+            ("copy-wizard", vec![Key::Down], "field-next"),
+            ("copy-wizard", vec![Key::BackTab], "field-prev"),
+            ("copy-wizard", vec![Key::Up], "field-prev"),
+            ("copy-wizard", vec![Key::Left], "left"),
+            ("copy-wizard", vec![Key::Right], "right"),
+            ("copy-wizard", vec![Key::Enter], "submit"),
+            ("copy-wizard", vec![Key::Ctrl('c')], "cancel"),
+            ("copy-wizard", vec![Key::Esc], "cancel"),
+            ("copy-wizard", vec![Key::Backspace], "backspace"),
         ];
         b.extend([
             ("grid", vec![Key::Char('g'), Key::Char('g')], "goto-top"),
@@ -791,5 +850,30 @@ mod tests {
     #[test]
     fn every_bound_key_is_data() {
         assert!(Keymap::normal().all_bindings().len() >= 30);
+    }
+
+    #[test]
+    fn global_keymap_overrides_scope_binding() {
+        let keymap = GlobalKeymap::new(&[("global.quit".into(), vec![Key::Ctrl('q')])]);
+        assert_eq!(keymap.lookup("global", &[Key::Char('q')]), None);
+        assert_eq!(keymap.lookup("global", &[Key::Ctrl('q')]), Some("quit"));
+        assert_eq!(
+            keymap.lookup("space", &[Key::Char('r')]),
+            Some("run-selection")
+        );
+    }
+
+    #[test]
+    fn global_keymap_has_modal_scopes() {
+        let keymap = GlobalKeymap::default();
+        assert_eq!(keymap.lookup("export-dialog", &[Key::Esc]), Some("cancel"));
+        assert_eq!(
+            keymap.lookup("keymap-editor", &[Key::Enter]),
+            Some("capture-start")
+        );
+        assert_eq!(
+            keymap.lookup("snippet-edit", &[Key::Tab]),
+            Some("field-next")
+        );
     }
 }

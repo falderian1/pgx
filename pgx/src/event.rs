@@ -233,100 +233,77 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
                 None => vec![],
             };
         }
-        return match key.code {
-            KeyCode::Esc => vec![Action::KeymapEditorCancel],
-            KeyCode::Char('j') | KeyCode::Down => vec![Action::KeymapEditorMove(true)],
-            KeyCode::Char('k') | KeyCode::Up => vec![Action::KeymapEditorMove(false)],
-            KeyCode::Enter => vec![Action::KeymapEditorCaptureStart],
-            KeyCode::Char('x') | KeyCode::Delete => vec![Action::KeymapEditorClear],
-            KeyCode::Char('r') => vec![Action::KeymapEditorReset],
-            _ => vec![],
-        };
+        if let Some(id) = keymap_id(state, "keymap-editor", key)
+            && let Some(actions) = dispatch_scope(state, "keymap-editor", id, key)
+        {
+            return actions;
+        }
+        return vec![];
     }
 
     if let Some(manager) = &state.snippet_manager {
-        if ctrl && key.code == KeyCode::Char('c') {
-            return vec![Action::SnippetManagerCancel];
-        }
         if manager.editing.is_some() {
+            if let Some(id) = keymap_id(state, "snippet-edit", key)
+                && let Some(actions) = dispatch_scope(state, "snippet-edit", id, key)
+            {
+                return actions;
+            }
             return match key.code {
-                KeyCode::Tab | KeyCode::Down => vec![Action::SnippetManagerField(true)],
-                KeyCode::BackTab | KeyCode::Up => vec![Action::SnippetManagerField(false)],
-                KeyCode::Backspace => vec![Action::SnippetManagerBackspace],
-                KeyCode::Enter => vec![Action::SnippetManagerSave],
-                KeyCode::Esc => vec![Action::SnippetManagerCancel],
                 KeyCode::Char(ch) if !ctrl && !alt => vec![Action::SnippetManagerChar(ch)],
                 _ => vec![],
             };
         }
-        return match key.code {
-            KeyCode::Esc => vec![Action::SnippetManagerCancel],
-            KeyCode::Char('j') | KeyCode::Down => vec![Action::SnippetManagerMove(true)],
-            KeyCode::Char('k') | KeyCode::Up => vec![Action::SnippetManagerMove(false)],
-            KeyCode::Char('n') => vec![Action::SnippetManagerNew],
-            KeyCode::Char('e') | KeyCode::Enter => vec![Action::SnippetManagerEdit],
-            KeyCode::Char('d') | KeyCode::Delete => vec![Action::SnippetManagerDelete],
-            _ => vec![],
-        };
+        if let Some(id) = keymap_id(state, "snippet-manager", key)
+            && let Some(actions) = dispatch_scope(state, "snippet-manager", id, key)
+        {
+            return actions;
+        }
+        return vec![];
     }
 
     if state.macro_manager.is_some() {
-        return match key.code {
-            KeyCode::Char('c') if ctrl => vec![Action::MacroManagerCancel],
-            KeyCode::Esc => vec![Action::MacroManagerCancel],
-            KeyCode::Char('j') | KeyCode::Down => vec![Action::MacroManagerMove(true)],
-            KeyCode::Char('k') | KeyCode::Up => vec![Action::MacroManagerMove(false)],
-            KeyCode::Char('r') => vec![Action::MacroManagerRecordToggle],
-            KeyCode::Enter => vec![Action::MacroManagerPlay],
-            KeyCode::Char('d') | KeyCode::Delete => vec![Action::MacroManagerDelete],
-            _ => vec![],
-        };
+        if let Some(id) = keymap_id(state, "macro-manager", key)
+            && let Some(actions) = dispatch_scope(state, "macro-manager", id, key)
+        {
+            return actions;
+        }
+        return vec![];
     }
 
-    if let Some(dialog) = &state.export_dialog {
+    if state.export_dialog.is_some() {
+        if let Some(id) = keymap_id(state, "export-dialog", key)
+            && let Some(actions) = dispatch_scope(state, "export-dialog", id, key)
+        {
+            return actions;
+        }
         return match key.code {
-            KeyCode::Tab | KeyCode::Down
-                if dialog.field == 2 && matches!(key.code, KeyCode::Down) =>
-            {
-                vec![Action::ExportDialogRecent(true)]
-            }
-            KeyCode::Up if dialog.field == 2 => vec![Action::ExportDialogRecent(false)],
-            KeyCode::Tab | KeyCode::Down => vec![Action::ExportDialogField(true)],
-            KeyCode::BackTab | KeyCode::Up => vec![Action::ExportDialogField(false)],
-            KeyCode::Left => vec![Action::ExportDialogValue(false)],
-            KeyCode::Right => vec![Action::ExportDialogValue(true)],
-            KeyCode::Enter => vec![Action::ExportDialogSubmit],
-            KeyCode::Char('c') if ctrl => vec![Action::ExportDialogCancel],
-            KeyCode::Esc => vec![Action::ExportDialogCancel],
-            KeyCode::Backspace => vec![Action::ExportDialogBackspace],
             KeyCode::Char(ch) if !ctrl && !alt => vec![Action::ExportDialogChar(ch)],
             _ => vec![],
         };
     }
 
-    if let Some(wizard) = &state.copy_wizard {
-        return match key.code {
-            KeyCode::Tab | KeyCode::Down => vec![Action::CopyWizardField(true)],
-            KeyCode::BackTab | KeyCode::Up => vec![Action::CopyWizardField(false)],
-            KeyCode::Char('i') | KeyCode::Char('e') if wizard.field == 0 && !ctrl && !alt => {
-                vec![Action::CopyWizardCycleDirection]
+    if state.copy_wizard.is_some() {
+        if let Some(id) = keymap_id(state, "copy-wizard", key)
+            && let Some(actions) = dispatch_scope(state, "copy-wizard", id, key)
+        {
+            return actions;
+        }
+        if let Some(wizard) = &state.copy_wizard {
+            let action = match key.code {
+                KeyCode::Char('i') | KeyCode::Char('e') if wizard.field == 0 && !ctrl && !alt => {
+                    Some(Action::CopyWizardCycleDirection)
+                }
+                KeyCode::Char('f') if wizard.field == 1 && !ctrl && !alt => {
+                    Some(Action::CopyWizardCycleFormat)
+                }
+                KeyCode::Char(ch) if !ctrl && !alt => Some(Action::CopyWizardChar(ch)),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return vec![action];
             }
-            KeyCode::Left | KeyCode::Right if wizard.field == 0 => {
-                vec![Action::CopyWizardCycleDirection]
-            }
-            KeyCode::Char('f') if wizard.field == 1 && !ctrl && !alt => {
-                vec![Action::CopyWizardCycleFormat]
-            }
-            KeyCode::Left | KeyCode::Right if wizard.field == 1 => {
-                vec![Action::CopyWizardCycleFormat]
-            }
-            KeyCode::Enter => vec![Action::CopyWizardSubmit],
-            KeyCode::Char('c') if ctrl => vec![Action::CopyWizardCancel],
-            KeyCode::Esc => vec![Action::CopyWizardCancel],
-            KeyCode::Backspace => vec![Action::CopyWizardBackspace],
-            KeyCode::Char(ch) if !ctrl && !alt => vec![Action::CopyWizardChar(ch)],
-            _ => vec![],
-        };
+        }
+        return vec![];
     }
 
     if state.pending_confirm.is_some() {
@@ -887,6 +864,73 @@ fn dispatch_scope(state: &AppState, scope: &str, id: &str, key: KeyEvent) -> Opt
             "move-up" => vec![Action::ContextMove(false)],
             _ => return None,
         },
+        "keymap-editor" => match id {
+            "cancel" => vec![Action::KeymapEditorCancel],
+            "move-down" => vec![Action::KeymapEditorMove(true)],
+            "move-up" => vec![Action::KeymapEditorMove(false)],
+            "capture-start" => vec![Action::KeymapEditorCaptureStart],
+            "clear" => vec![Action::KeymapEditorClear],
+            "reset" => vec![Action::KeymapEditorReset],
+            _ => return None,
+        },
+        "snippet-manager" => match id {
+            "cancel" => vec![Action::SnippetManagerCancel],
+            "move-down" => vec![Action::SnippetManagerMove(true)],
+            "move-up" => vec![Action::SnippetManagerMove(false)],
+            "new" => vec![Action::SnippetManagerNew],
+            "edit" => vec![Action::SnippetManagerEdit],
+            "delete" => vec![Action::SnippetManagerDelete],
+            _ => return None,
+        },
+        "snippet-edit" => match id {
+            "cancel" => vec![Action::SnippetManagerCancel],
+            "field-next" => vec![Action::SnippetManagerField(true)],
+            "field-prev" => vec![Action::SnippetManagerField(false)],
+            "backspace" => vec![Action::SnippetManagerBackspace],
+            "save" => vec![Action::SnippetManagerSave],
+            _ => return None,
+        },
+        "macro-manager" => match id {
+            "cancel" => vec![Action::MacroManagerCancel],
+            "move-down" => vec![Action::MacroManagerMove(true)],
+            "move-up" => vec![Action::MacroManagerMove(false)],
+            "record-toggle" => vec![Action::MacroManagerRecordToggle],
+            "play" => vec![Action::MacroManagerPlay],
+            "delete" => vec![Action::MacroManagerDelete],
+            _ => return None,
+        },
+        "export-dialog" => {
+            let field = state.export_dialog.as_ref().map(|dialog| dialog.field);
+            match id {
+                "field-next" => vec![Action::ExportDialogField(true)],
+                "field-prev" => vec![Action::ExportDialogField(false)],
+                "up" | "down" if field == Some(2) => {
+                    vec![Action::ExportDialogRecent(id == "down")]
+                }
+                "up" => vec![Action::ExportDialogField(false)],
+                "down" => vec![Action::ExportDialogField(true)],
+                "value-prev" => vec![Action::ExportDialogValue(false)],
+                "value-next" => vec![Action::ExportDialogValue(true)],
+                "submit" => vec![Action::ExportDialogSubmit],
+                "cancel" => vec![Action::ExportDialogCancel],
+                "backspace" => vec![Action::ExportDialogBackspace],
+                _ => return None,
+            }
+        }
+        "copy-wizard" => {
+            let field = state.copy_wizard.as_ref().map(|wizard| wizard.field);
+            match id {
+                "field-next" => vec![Action::CopyWizardField(true)],
+                "field-prev" => vec![Action::CopyWizardField(false)],
+                "left" | "right" if field == Some(0) => vec![Action::CopyWizardCycleDirection],
+                "left" | "right" if field == Some(1) => vec![Action::CopyWizardCycleFormat],
+                "left" | "right" => return None,
+                "submit" => vec![Action::CopyWizardSubmit],
+                "cancel" => vec![Action::CopyWizardCancel],
+                "backspace" => vec![Action::CopyWizardBackspace],
+                _ => return None,
+            }
+        }
         _ => None?,
     };
     Some(actions)

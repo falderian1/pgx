@@ -2487,7 +2487,7 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
         let y = area.y + area.height.saturating_sub(height + 3);
         if let Some(popup) = clamp_popup(area, x, y, width, height) {
             if state.space_prefix {
-                which_key::render_space(frame, popup, theme);
+                which_key::render_space(frame, popup, &state.global_keymap, theme);
             } else {
                 which_key::render(frame, popup, &state.key_prefix, &state.keymap, theme);
             }

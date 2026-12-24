@@ -1,7 +1,7 @@
 use crate::theme::Theme;
 use pgx_edit::{
     command::Command,
-    keymap::{Key, Keymap},
+    keymap::{GlobalKeymap, Key, Keymap},
 };
 use ratatui::{
     Frame,
@@ -47,36 +47,57 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, prefix: &[Key], keymap: &Keymap
     frame.render_widget(widget, area);
 }
 
-/// Space menu from §4 of the master plan.
-pub fn render_space(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
-    let entries = [
-        ("r", "run selection"),
-        ("R", "run buffer"),
-        ("q", "query page (editor)"),
-        ("t", "tables / tree"),
-        ("d", "schema graph (tab)"),
-        ("h", "history page"),
-        ("s", "snippets picker"),
-        ("n", "new tab"),
-        ("w", "close tab"),
-        ("1-9", "switch tab (existing)"),
-        ("e", "export CSV (results)"),
-        ("p", "pager (results)"),
-        ("c", "connections page"),
-        (",", "settings page"),
-        ("x", "expanded (results)"),
-        ("z", "maximize / restore pane"),
-        ("?", "help"),
+/// Space menu from §4 of the master plan, rendered from the global keymap so
+/// remapped bindings stay in sync with dispatch.
+pub fn render_space(frame: &mut Frame<'_>, area: Rect, keymap: &GlobalKeymap, theme: &Theme) {
+    const ORDER: &[(&str, &str)] = &[
+        ("run-selection", "run selection"),
+        ("run-buffer", "run buffer"),
+        ("sql-editor", "query page (editor)"),
+        ("sql-tree", "tables / tree"),
+        ("schema-map", "schema graph (tab)"),
+        ("history", "history page"),
+        ("snippets", "snippets picker"),
+        ("tab-new", "new tab"),
+        ("tab-close", "close tab"),
+        ("tab-1", "switch tab (existing)"),
+        ("export-csv", "export CSV (results)"),
+        ("pager-open", "pager (results)"),
+        ("connections", "connections page"),
+        ("settings", "settings page"),
+        ("toggle-expanded", "expanded (results)"),
+        ("toggle-maximize", "maximize / restore pane"),
+        ("help", "help"),
     ];
-    let lines: Vec<Line<'static>> = entries
-        .iter()
-        .map(|(key, label)| {
-            Line::from(vec![
-                Span::styled(format!(" {key:3} "), Style::new().fg(theme.accent_text())),
-                Span::styled((*label).to_owned(), Style::new().fg(theme.foreground())),
-            ])
-        })
-        .collect();
+    let bindings = keymap.bindings();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (action, label) in ORDER {
+        let sequences: Vec<&Vec<Key>> = bindings
+            .iter()
+            .filter(|(id, _)| {
+                id.strip_prefix("space.").is_some_and(|rest| {
+                    rest == *action
+                        || (*action == "tab-1"
+                            && rest.strip_prefix("tab-").is_some_and(|digit| {
+                                digit.len() == 1 && digit.parse::<u8>().is_ok()
+                            }))
+                })
+            })
+            .map(|(_, keys)| keys)
+            .collect();
+        if sequences.is_empty() {
+            continue;
+        }
+        let keys = if *action == "tab-1" && sequences.len() > 1 {
+            compact_tab_keys(&sequences)
+        } else {
+            key_sequence_label(sequences[0])
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {keys:3} "), Style::new().fg(theme.accent_text())),
+            Span::styled((*label).to_owned(), Style::new().fg(theme.foreground())),
+        ]));
+    }
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
@@ -122,6 +143,17 @@ fn key_sequence_label(keys: &[Key]) -> String {
         .map(key_label)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn compact_tab_keys(sequences: &[&Vec<Key>]) -> String {
+    let labels: Vec<String> = sequences
+        .iter()
+        .map(|keys| key_sequence_label(keys))
+        .collect();
+    if labels.len() == 2 {
+        return format!("{}-{}", labels[0], labels[1]);
+    }
+    format!("{}-{}", labels[0], labels[labels.len() - 1])
 }
 
 fn command_label(command: Command) -> String {
