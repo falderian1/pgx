@@ -57,21 +57,30 @@ impl ContextMenu {
     }
 }
 
+/// Widest menu label measured in terminal display cells.
+pub fn label_width(items: &[Item]) -> usize {
+    items
+        .iter()
+        .map(|item| unicode_width::UnicodeWidthStr::width(item.label))
+        .max()
+        .unwrap_or(0)
+}
+
 /// Render the menu, clamped so it always stays inside `area`.
 pub fn render(frame: &mut Frame<'_>, area: Rect, menu: &ContextMenu, theme: &Theme) {
     if !menu.open || menu.items.is_empty() {
         return;
     }
-    let label_width = menu
-        .items
-        .iter()
-        .map(|item| item.label.len())
-        .max()
-        .unwrap_or(0);
+    let label_width = label_width(&menu.items);
     let width = (label_width as u16 + 4).min(area.width);
     let height = (menu.items.len() as u16 + 2).min(area.height);
-    let x = menu.x.min(area.x + area.width.saturating_sub(width));
-    let y = menu.y.min(area.y + area.height.saturating_sub(height));
+    if width == 0 || height == 0 {
+        return;
+    }
+    let max_x = area.x + area.width.saturating_sub(width);
+    let max_y = area.y + area.height.saturating_sub(height);
+    let x = menu.x.clamp(area.x, max_x);
+    let y = menu.y.clamp(area.y, max_y);
     let rect = Rect {
         x,
         y,

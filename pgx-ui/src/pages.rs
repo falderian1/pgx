@@ -59,7 +59,7 @@ fn tab_width(page: Page) -> u16 {
 
 /// Which page tab contains `x` on the tab-bar row, if any.
 pub fn page_at(area: Rect, x: u16, y: u16) -> Option<Page> {
-    if y < area.y || y >= area.y + area.height || x < area.x {
+    if y < area.y || y >= area.y + area.height || x < area.x || x >= area.x + area.width {
         return None;
     }
     let mut start = area.x + UnicodeWidthStr::width(BRAND) as u16;
@@ -299,7 +299,7 @@ pub fn render_panel_tabs(
 
 /// Which page tab (if any) a click on the panel-tab row hit.
 pub fn panel_tab_at(area: Rect, x: u16, y: u16) -> Option<PanelTab> {
-    if y != area.y || x < area.x {
+    if y != area.y || x < area.x || x >= area.x + area.width {
         return None;
     }
     let mut start = area.x;

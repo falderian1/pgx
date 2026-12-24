@@ -352,6 +352,9 @@ fn trim_left(text: &str, skip: usize) -> String {
         let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
         if used < skip {
             used += width;
+            if used > skip {
+                out.push_str(&" ".repeat(used - skip));
+            }
             continue;
         }
         out.push(ch);
@@ -581,6 +584,13 @@ mod tests {
             render(frame, frame.area(), &state, &Theme::default(), false);
         });
         assert!(expanded.contains("▾ auth"), "rendered:\n{expanded}");
+    }
+
+    #[test]
+    fn trim_left_pads_a_wide_char_crossing_the_edge() {
+        assert_eq!(super::trim_left("界abc", 1), " abc");
+        assert_eq!(super::trim_left("界abc", 2), "abc");
+        assert_eq!(super::trim_left("abc", 1), "bc");
     }
 
     #[test]

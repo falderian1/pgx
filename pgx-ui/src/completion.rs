@@ -163,17 +163,25 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &CompletionState, theme:
         } else {
             Style::new().fg(theme.foreground())
         };
-        let label_width = UnicodeWidthStr::width(candidate.label.as_str());
-        let detail_width = (area.width as usize).saturating_sub(label_width + 4);
-        let detail = if candidate.detail.is_empty() {
+        let label = truncate(&candidate.label, 24);
+        let label_cell = format!(" {} ", pad_right(&label, 24));
+        let inner_width = usize::from(area.width.saturating_sub(2));
+        let remaining = inner_width.saturating_sub(UnicodeWidthStr::width(label_cell.as_str()));
+        let detail = if candidate.detail.is_empty() || remaining < 3 {
             String::new()
         } else {
-            format!(" {} ", pad_right(&candidate.detail, detail_width))
+            let cols = remaining.saturating_sub(2);
+            let text = truncate(&candidate.detail, cols);
+            format!(" {} ", pad_right(&text, cols))
         };
-        let label = truncate(&candidate.label, 24);
+        let detail_style = if selected {
+            style
+        } else {
+            Style::new().fg(theme.muted())
+        };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {} ", pad_right(&label, 24)), style),
-            Span::styled(detail, Style::new().fg(theme.muted())),
+            Span::styled(label_cell, style),
+            Span::styled(detail, detail_style),
         ]));
     }
 

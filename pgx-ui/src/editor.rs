@@ -482,12 +482,33 @@ pub fn render_search_prompt_state(
             title.to_owned()
         })
         .border_style(Style::new().fg(theme.accent()))
-        .style(Style::new().fg(theme.foreground()));
-    let text = if replacing {
+        .style(Style::new().fg(theme.foreground()).bg(theme.background()));
+    let raw = if replacing {
         format!("/{pattern}/→{replacement}▌")
     } else {
         format!("/{pattern}▌")
     };
+    let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
+    let text = if unicode_width::UnicodeWidthStr::width(raw.as_str()) <= inner_w {
+        raw
+    } else {
+        let budget = inner_w.saturating_sub(1);
+        let chars: Vec<char> = raw.chars().collect();
+        let mut used = 0usize;
+        let mut start = chars.len();
+        while start > 0 {
+            let width = unicode_width::UnicodeWidthChar::width(chars[start - 1]).unwrap_or(0);
+            if used + width > budget {
+                break;
+            }
+            used += width;
+            start -= 1;
+        }
+        let mut out = String::from("…");
+        out.extend(chars[start..].iter());
+        out
+    };
+    frame.render_widget(ratatui::widgets::Clear, area);
     frame.render_widget(Paragraph::new(text).block(block), area);
 }
 
@@ -655,6 +676,28 @@ mod tests {
         });
         assert!(rendered.contains("replace · regex"), "{rendered}");
         assert!(rendered.contains("/f.o/→bar"), "{rendered}");
+    }
+
+    #[test]
+    fn search_prompt_clears_background_and_scrolls_to_cursor() {
+        let rendered = render_to_string(20, 3, |frame| {
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new("XXXXXXXXXXXXXXXXXXXX"),
+                frame.area(),
+            );
+            super::render_search_prompt_state(
+                frame,
+                frame.area(),
+                "abcdefghijklmnopqrstuvwxyz",
+                "",
+                false,
+                false,
+                &Theme::default(),
+            );
+        });
+        assert!(!rendered.contains("XXXX"), "{rendered}");
+        assert!(rendered.contains('…'), "{rendered}");
+        assert!(rendered.contains('▌'), "{rendered}");
     }
 
     #[test]

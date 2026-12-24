@@ -415,7 +415,10 @@ async fn real_main() -> Result<()> {
                 // a double click.
                 let click = match &event {
                     Event::Mouse(mouse)
-                        if matches!(mouse.kind, ct_event::MouseEventKind::Down(_)) =>
+                        if matches!(
+                            mouse.kind,
+                            ct_event::MouseEventKind::Down(ct_event::MouseButton::Left)
+                        ) =>
                     {
                         Some((mouse.column, mouse.row))
                     }
@@ -1655,13 +1658,14 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
                 );
                 if state.grid.inspecting
                     && let Some(set) = state.active_set()
+                    && let Some(popup) = clamp_popup(
+                        rects.results,
+                        rects.results.x.saturating_add(2),
+                        rects.results.y.saturating_add(2),
+                        rects.results.width.saturating_sub(4).min(70),
+                        rects.results.height.saturating_sub(4),
+                    )
                 {
-                    let popup = Rect {
-                        x: rects.results.x + 2,
-                        y: rects.results.y + 2,
-                        width: rects.results.width.saturating_sub(4).min(70),
-                        height: rects.results.height.saturating_sub(4),
-                    };
                     let plan_text = if set.columns.len() == 1 {
                         let text: String = set
                             .rows
@@ -1950,13 +1954,25 @@ fn draw(frame: &mut Frame<'_>, state: &AppState) {
     let right: String = match state.page {
         pgx_ui::pages::Page::Sql => {
             if state.focus == Pane::Results {
-                let rows = state.active_set().map_or(0, |set| set.rows.len());
-                let cols = state.active_set().map_or(0, |set| {
-                    set.columns.len() - state.grid.hidden_columns.len().min(set.columns.len())
-                });
+                let (row, rows, cols) = if let Some(set) = state.active_set() {
+                    let indices = pgx_ui::results::visible_row_indices(set, &state.grid);
+                    let position = indices
+                        .iter()
+                        .position(|row| *row == state.grid.row)
+                        .map_or(0, |index| index + 1);
+                    let cols =
+                        set.columns.len() - state.grid.hidden_columns.len().min(set.columns.len());
+                    (
+                        if indices.is_empty() { 0 } else { position },
+                        indices.len(),
+                        cols,
+                    )
+                } else {
+                    (0, 0, 0)
+                };
                 format!(
                     "row {}/{} · col {}/{}",
-                    if rows == 0 { 0 } else { state.grid.row + 1 },
+                    row,
                     rows,
                     if cols == 0 { 0 } else { state.grid.col + 1 },
                     cols

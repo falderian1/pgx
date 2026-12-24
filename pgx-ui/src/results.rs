@@ -230,18 +230,65 @@ impl GridState {
 
     pub fn cell_at_point(&self, area: Rect, x: u16, y: u16) -> Option<(usize, usize)> {
         let inner = grid_inner(area, self.border);
-        if y <= inner.y || x < inner.x || y >= inner.y + inner.height {
+        if y <= inner.y || x < inner.x || x >= inner.x + inner.width || y >= inner.y + inner.height
+        {
             return None;
         }
+        let row = self.top + (y - inner.y - 1) as usize;
+        self.column_at_point(inner, x).map(|col| (row, col))
+    }
+
+    /// Cell hit test for a specific result set, mapping the clicked display
+    /// line through the active row filter and the rendered window.
+    pub fn cell_at_point_in_set(
+        &self,
+        set: &ResultSet,
+        area: Rect,
+        x: u16,
+        y: u16,
+    ) -> Option<(usize, usize)> {
+        let inner = grid_inner(area, self.border);
+        if y <= inner.y || x < inner.x || x >= inner.x + inner.width || y >= inner.y + inner.height
+        {
+            return None;
+        }
+        let line = (y - inner.y - 1) as usize;
+        let row = if self.detail_mode {
+            let row = self.top + line;
+            if row >= set.rows.len() {
+                return None;
+            }
+            row
+        } else {
+            let visible = (inner.height as usize)
+                .saturating_sub(1 + usize::from(set.truncated))
+                .max(1);
+            let indices = visible_row_indices(set, self);
+            if indices.is_empty() {
+                return None;
+            }
+            let start_pos = indices
+                .iter()
+                .position(|row| *row >= self.top)
+                .unwrap_or(indices.len().saturating_sub(1))
+                .min(indices.len().saturating_sub(visible));
+            *indices.get(start_pos + line)?
+        };
+        if self.detail_mode {
+            return Some((row, 0));
+        }
+        self.column_at_point(inner, x).map(|col| (row, col))
+    }
+
+    fn column_at_point(&self, inner: Rect, x: u16) -> Option<usize> {
         let gutter = if self.show_rownums {
             self.row_digits + 3
         } else {
             0
         };
-        if usize::from(x - inner.x) < gutter {
+        if usize::from(x.saturating_sub(inner.x)) < gutter {
             return None;
         }
-        let row = self.top + (y - inner.y - 1) as usize;
         let columns = visible_columns_filtered(
             &self.widths,
             self.col,
@@ -250,16 +297,17 @@ impl GridState {
             &self.hidden_columns,
         );
         let mut offset = 0usize;
+        let mut fallback = None;
         let relative = usize::from(x - inner.x) - gutter;
         for index in columns {
+            fallback = Some(index);
             let span = column_span(&self.widths, index, self.frozen);
             if relative < offset + span {
-                return Some((row, index));
+                return Some(index);
             }
             offset += span;
         }
-        let last = self.widths.len().saturating_sub(1);
-        Some((row, last))
+        fallback
     }
 
     pub fn border_at_point(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
@@ -1574,6 +1622,27 @@ mod tests {
         assert!(col_first > 0 && col_first < 7);
         let (_, col_last) = state.cell_at_point(area, 40, 2).expect("last visible cell");
         assert_eq!(col_last, 7);
+    }
+
+    #[test]
+    fn cell_at_point_ignores_border_and_maps_filtered_rows() {
+        let mut set = sample();
+        set.rows.push(vec![
+            Some("1204".into()),
+            Some("branch".into()),
+            Some("1".into()),
+        ]);
+        let state = GridState {
+            filter_only: true,
+            query: "1204".into(),
+            widths: vec![14; 3],
+            ..GridState::default()
+        };
+        let area = ratatui::layout::Rect::new(0, 0, 42, 8);
+        assert_eq!(state.cell_at_point_in_set(&set, area, 1, 2), Some((2, 0)));
+        assert_eq!(state.cell_at_point_in_set(&set, area, 40, 2), Some((2, 1)));
+        assert_eq!(state.cell_at_point_in_set(&set, area, 41, 2), None);
+        assert_eq!(state.cell_at_point(area, 41, 2), None);
     }
 
     #[test]

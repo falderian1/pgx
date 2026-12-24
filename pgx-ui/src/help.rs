@@ -142,6 +142,7 @@ fn key_label(key: &pgx_edit::keymap::Key) -> String {
         Key::Alt(ch) => format!("Alt-{ch}"),
         Key::Enter => "Enter".into(),
         Key::Tab => "Tab".into(),
+        Key::BackTab => "Shift-Tab".into(),
         Key::Backspace => "Backspace".into(),
         Key::Delete => "Delete".into(),
         Key::Esc => "Esc".into(),
@@ -150,7 +151,14 @@ fn key_label(key: &pgx_edit::keymap::Key) -> String {
         Key::Left => "Left".into(),
         Key::Right => "Right".into(),
         Key::Home => "Home".into(),
-        _ => "?".into(),
+        Key::End => "End".into(),
+        Key::PageUp => "PageUp".into(),
+        Key::PageDown => "PageDown".into(),
+        Key::ShiftLeft => "Shift-Left".into(),
+        Key::ShiftRight => "Shift-Right".into(),
+        Key::CtrlEnter => "Ctrl-Enter".into(),
+        Key::AltEnter => "Alt-Enter".into(),
+        Key::F12 => "F12".into(),
     }
 }
 

@@ -67,6 +67,40 @@ fn paste_actions(text: String, state: &AppState) -> Vec<Action> {
     if state.page == Page::Connections && state.conn_form.as_ref().is_some_and(|form| form.typing) {
         return vec![Action::ConnFormText(text)];
     }
+    if state.help_open && state.help_searching {
+        return plain(&text)
+            .into_iter()
+            .map(Action::HelpSearchChar)
+            .collect();
+    }
+    if state.page == Page::Schema && state.schema_map.filtering {
+        return plain(&text)
+            .into_iter()
+            .map(Action::SchemaMapFilterChar)
+            .collect();
+    }
+    if state
+        .snippet_manager
+        .as_ref()
+        .is_some_and(|manager| manager.editing.is_some())
+    {
+        return plain(&text)
+            .into_iter()
+            .map(Action::SnippetManagerChar)
+            .collect();
+    }
+    if state.export_dialog.is_some() {
+        return plain(&text)
+            .into_iter()
+            .map(Action::ExportDialogChar)
+            .collect();
+    }
+    if state.copy_wizard.is_some() {
+        return plain(&text)
+            .into_iter()
+            .map(Action::CopyWizardChar)
+            .collect();
+    }
     if state.help_open
         || state.context.open
         || state.pending_confirm.is_some()
@@ -191,36 +225,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             return vec![Action::KeymapEditorCancel];
         }
         if editor.capturing {
-            let captured = if ctrl {
-                match key.code {
-                    KeyCode::Char(ch) => Some(EditKey::Ctrl(ch)),
-                    KeyCode::Backspace => Some(EditKey::CtrlBackspace),
-                    KeyCode::Delete => Some(EditKey::CtrlDelete),
-                    _ => None,
-                }
-            } else if alt {
-                match key.code {
-                    KeyCode::Char(ch) => Some(EditKey::Alt(ch)),
-                    _ => None,
-                }
-            } else {
-                Some(match key.code {
-                    KeyCode::Char(ch) => EditKey::Char(ch),
-                    KeyCode::Enter => EditKey::Enter,
-                    KeyCode::Tab => EditKey::Tab,
-                    KeyCode::Backspace => EditKey::Backspace,
-                    KeyCode::Delete => EditKey::Delete,
-                    KeyCode::Esc => EditKey::Esc,
-                    KeyCode::Up => EditKey::Up,
-                    KeyCode::Down => EditKey::Down,
-                    KeyCode::Left => EditKey::Left,
-                    KeyCode::Right => EditKey::Right,
-                    KeyCode::Home => EditKey::Home,
-                    KeyCode::End => EditKey::End,
-                    _ => EditKey::Esc,
-                })
-            };
-            return match captured {
+            return match app_key(key) {
                 Some(captured) => vec![Action::KeymapEditorCaptureKey(captured)],
                 None => vec![],
             };
@@ -385,9 +390,9 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
             "picker-commands" => return vec![Action::PickerOpenCommands],
             "pane-prefix" => return vec![Action::PanePrefix],
             "page-1" | "page-2" | "page-3" | "page-4" | "page-5" => {
-                if let KeyCode::Char(ch @ '1'..='5') = key.code {
-                    let page = Page::ALL[(ch as usize) - ('1' as usize)];
-                    return vec![Action::PageSwitch(page)];
+                let index = id.trim_start_matches("page-").parse::<usize>().unwrap_or(0);
+                if let Some(page) = index.checked_sub(1).and_then(|i| Page::ALL.get(i)) {
+                    return vec![Action::PageSwitch(*page)];
                 }
             }
             _ => {}
@@ -415,23 +420,21 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
 
     if state.page == Page::Connections && !state.space_prefix {
         if let Some(form) = &state.conn_form {
-            let action = match key.code {
-                KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
-                    Some(Action::ConnFormMove(true))
+            if let Some(id) = keymap_id(state, "conn-form-nav", key) {
+                let actions = match id {
+                    "move-down" => vec![Action::ConnFormMove(true)],
+                    "move-up" => vec![Action::ConnFormMove(false)],
+                    "start-typing" => vec![Action::ConnFormStartTyping],
+                    "enter" if form.selected == pgx_ui::pages::CONN_SAVE_ROW => {
+                        vec![Action::ConnFormSave]
+                    }
+                    "enter" => vec![Action::ConnFormStartTyping],
+                    "cancel" => vec![Action::ConnFormCancel],
+                    _ => vec![],
+                };
+                if !actions.is_empty() {
+                    return actions;
                 }
-                KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
-                    Some(Action::ConnFormMove(false))
-                }
-                KeyCode::Char('i') => Some(Action::ConnFormStartTyping),
-                KeyCode::Enter if form.selected == pgx_ui::pages::CONN_SAVE_ROW => {
-                    Some(Action::ConnFormSave)
-                }
-                KeyCode::Enter => Some(Action::ConnFormStartTyping),
-                KeyCode::Esc => Some(Action::ConnFormCancel),
-                _ => None,
-            };
-            if let Some(action) = action {
-                return vec![action];
             }
         } else if let Some(id) = keymap_id(state, "connections", key)
             && let Some(actions) = dispatch_scope(state, "connections", id, key)
@@ -472,8 +475,7 @@ fn key_actions(key: KeyEvent, state: &AppState) -> Vec<Action> {
                 _ => vec![Action::GridPrefix],
             };
         }
-        if !(ctrl || alt)
-            && let Some(id) = keymap_id(state, "grid", key)
+        if let Some(id) = keymap_id(state, "grid", key)
             && let Some(actions) = dispatch_scope(state, "grid", id, key)
         {
             return actions;
@@ -1034,23 +1036,17 @@ fn layout_resize_action(divider: Divider, mouse: MouseEvent, rects: &LayoutRects
 
 fn context_menu_rect(state: &AppState, size: (u16, u16)) -> ratatui::layout::Rect {
     let area = ratatui::layout::Rect::new(0, 0, size.0, size.1);
-    let label_width = state
-        .context
-        .items
-        .iter()
-        .map(|item| item.label.len())
-        .max()
-        .unwrap_or(0);
+    let label_width = pgx_ui::context_menu::label_width(&state.context.items);
     let width = (label_width as u16 + 4).min(area.width);
     let height = (state.context.items.len() as u16 + 2).min(area.height);
     let x = state
         .context
         .x
-        .min(area.x + area.width.saturating_sub(width));
+        .clamp(area.x, area.x + area.width.saturating_sub(width));
     let y = state
         .context
         .y
-        .min(area.y + area.height.saturating_sub(height));
+        .clamp(area.y, area.y + area.height.saturating_sub(height));
     ratatui::layout::Rect {
         x,
         y,
@@ -1084,10 +1080,19 @@ fn mouse_actions_inner(
         && mouse.kind == MouseEventKind::Drag(MouseButton::Left)
         && let Some(col) = state.grid_drag_col
     {
-        return vec![
-            Action::Focus(Pane::Results),
-            Action::GridResize { col, delta: 1 },
-        ];
+        if let Some((origin_x, origin_width)) = state.grid_drag_origin {
+            let dx = i32::from(mouse.column) - i32::from(origin_x);
+            let target = (i32::from(origin_width) + dx).clamp(6, 80);
+            let current = state.grid.widths.get(col).copied().unwrap_or(14) as i32;
+            let delta = (target - current) as i16;
+            if delta != 0 {
+                return vec![
+                    Action::Focus(Pane::Results),
+                    Action::GridResize { col, delta },
+                ];
+            }
+        }
+        return vec![];
     }
     // Modal overlays absorb mouse input so background panes/page do not
     // change underneath them; wheel scrolling still works inside help,
@@ -1283,6 +1288,16 @@ fn mouse_actions_inner(
             mouse.kind == MouseEventKind::ScrollDown,
         )];
     }
+    if matches!(
+        mouse.kind,
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+    ) && state.page == Page::Connections
+        && state.conn_form.is_none()
+        && (in_rect(rects.tree, mouse.column, mouse.row)
+            || in_rect(rects.main, mouse.column, mouse.row))
+    {
+        return vec![Action::ConnMove(mouse.kind == MouseEventKind::ScrollDown)];
+    }
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Right)
@@ -1381,15 +1396,12 @@ fn mouse_actions_inner(
                 ]
             } else if in_rect(rects.results, mouse.column, mouse.row) {
                 if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
-                    && let Some(col) =
-                        state
-                            .grid
-                            .border_at_point(rects.results, mouse.column, mouse.row)
+                    && state
+                        .grid
+                        .border_at_point(rects.results, mouse.column, mouse.row)
+                        .is_some()
                 {
-                    vec![
-                        Action::Focus(Pane::Results),
-                        Action::GridResize { col, delta: 1 },
-                    ]
+                    vec![Action::Focus(Pane::Results)]
                 } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                     && mouse.column > rects.results.x
                     && let Some(col) =
@@ -1408,6 +1420,7 @@ fn mouse_actions_inner(
                     if double {
                         actions.push(Action::GridAutoFitColumn(col));
                     }
+                    actions.push(Action::GridDragAnchor(mouse.column));
                     actions
                 } else if let Some((set, row, col)) =
                     grid_pointer_at(state, rects, mouse.column, mouse.row)
@@ -1426,8 +1439,18 @@ fn mouse_actions_inner(
             } else if in_rect(rects.tree, mouse.column, mouse.row)
                 && mouse.kind == MouseEventKind::Down(MouseButton::Left)
             {
-                let index = (mouse.row.saturating_sub(rects.tree.y + 1)) as usize + state.tree.top;
-                vec![Action::Focus(Pane::Tree), Action::TreePointer { index }]
+                let inner = ratatui::layout::Rect {
+                    x: rects.tree.x.saturating_add(1),
+                    y: rects.tree.y.saturating_add(1),
+                    width: rects.tree.width.saturating_sub(2),
+                    height: rects.tree.height.saturating_sub(2),
+                };
+                if in_rect(inner, mouse.column, mouse.row) {
+                    let index = (mouse.row.saturating_sub(inner.y)) as usize + state.tree.top;
+                    vec![Action::Focus(Pane::Tree), Action::TreePointer { index }]
+                } else {
+                    vec![Action::Focus(Pane::Tree)]
+                }
             } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 pane_at(rects, mouse.column, mouse.row)
                     .map(Action::Focus)
@@ -1519,6 +1542,9 @@ fn grid_pointer_at(
     column: u16,
     row: u16,
 ) -> Option<(usize, usize, usize)> {
+    if state.grid.expanded || state.grid.inspecting {
+        return None;
+    }
     if state.results.len() > 1 && !state.grid.detail_mode {
         pgx_ui::results::combined_cell_at_point(
             &state.results,
@@ -1529,9 +1555,10 @@ fn grid_pointer_at(
             row,
         )
     } else {
+        let set = state.active_set()?;
         state
             .grid
-            .cell_at_point(rects.results, column, row)
+            .cell_at_point_in_set(set, rects.results, column, row)
             .map(|(row, col)| (state.result_index, row, col))
     }
 }
@@ -1787,7 +1814,15 @@ mod tests {
     #[test]
     fn right_click_opens_the_context_menu() {
         let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
-        let state = AppState::default();
+        let mut state = AppState::default();
+        let mut set = pgx_db::result::ResultSet::new("SELECT 1".into(), std::time::Duration::ZERO);
+        set.columns = vec!["a".into(), "b".into()];
+        set.rows = vec![
+            vec![Some("1".into()), Some("2".into())],
+            vec![Some("3".into()), Some("4".into())],
+        ];
+        state.results.push(set);
+        state.grid.widths = vec![10, 10];
         let actions = from_event(
             Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(crossterm::event::MouseButton::Right),
@@ -2354,6 +2389,159 @@ mod tests {
     }
 
     #[test]
+    fn grid_column_drag_tracks_pointer_origin() {
+        let size = (100, 40);
+        let mut state = AppState::default();
+        let mut set = pgx_db::result::ResultSet::new("SELECT 2".into(), std::time::Duration::ZERO);
+        set.columns = vec!["a".into(), "b".into()];
+        set.rows = vec![vec![Some("1".into()), Some("2".into())]];
+        state.results.push(set);
+        state.grid.widths = vec![14, 14];
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let border_x = rects.results.x + 15;
+        let border_y = rects.results.y + 1;
+        assert_eq!(
+            state
+                .grid
+                .border_at_point(rects.results, border_x, border_y),
+            Some(0)
+        );
+        let mouse = |kind, column, row| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        for action in from_event(
+            mouse(MouseEventKind::Down(MouseButton::Left), border_x, border_y),
+            &state,
+            &rects,
+            size,
+        ) {
+            state.reduce(action);
+        }
+        assert_eq!(state.grid_drag_origin, Some((border_x, 14)));
+        let actions = from_event(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                border_x + 4,
+                border_y,
+            ),
+            &state,
+            &rects,
+            size,
+        );
+        assert!(matches!(
+            actions[1],
+            Action::GridResize { col: 0, delta: 4 }
+        ));
+        for action in actions {
+            state.reduce(action);
+        }
+        assert_eq!(state.grid.widths[0], 18);
+        // A drag event only applies the offset from the original pointer
+        // position, not one more pixel per event.
+        let actions = from_event(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                border_x + 2,
+                border_y,
+            ),
+            &state,
+            &rects,
+            size,
+        );
+        assert!(matches!(
+            actions[1],
+            Action::GridResize { col: 0, delta: -2 }
+        ));
+        for action in actions {
+            state.reduce(action);
+        }
+        assert_eq!(state.grid.widths[0], 16);
+        let actions = from_event(
+            mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                border_x + 2,
+                border_y,
+            ),
+            &state,
+            &rects,
+            size,
+        );
+        assert!(matches!(actions[0], Action::GridDragEnd));
+        for action in actions {
+            state.reduce(action);
+        }
+        assert!(state.grid_drag_col.is_none());
+        assert!(state.grid_drag_origin.is_none());
+    }
+
+    #[test]
+    fn context_menu_rect_uses_display_width_and_clamps() {
+        let mut state = AppState::default();
+        state.context.show(
+            98,
+            38,
+            vec![pgx_ui::context_menu::Item {
+                id: "copy-cell",
+                label: "复制 漢字",
+            }],
+        );
+        let rect = super::context_menu_rect(&state, (100, 40));
+        assert_eq!(rect.width, 13);
+        assert_eq!(rect.x, 87);
+        assert_eq!(rect.y, 37);
+    }
+
+    #[test]
+    fn tree_border_click_only_focuses_without_moving_selection() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let state = AppState::default();
+        let actions = from_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rects.tree.x,
+                row: rects.tree.y + 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::Focus(pgx_ui::layout::Pane::Tree)
+        ));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::TreePointer { .. }))
+        );
+    }
+
+    #[test]
+    fn connections_page_wheel_moves_saved_connection_selection() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::PageSwitch(pgx_ui::pages::Page::Connections));
+        let actions = from_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: rects.tree.x + 2,
+                row: rects.tree.y + 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::ConnMove(true)));
+    }
+
+    #[test]
     fn tree_divider_drag_stays_glued_when_pointer_jumps() {
         use pgx_ui::layout::Divider;
         let size = (100, 40);
@@ -2558,7 +2746,23 @@ mod tests {
         state.results = vec![set];
         state.reduce(Action::ExportDialogOpen(pgx_db::export::Format::Csv));
         assert!(state.export_dialog.is_some());
-        assert!(from_event(Event::Paste("secret".into()), &state, &rects, (100, 40)).is_empty());
+        state.export_dialog.as_mut().unwrap().field = 1;
+        let actions = from_event(Event::Paste("secret\n".into()), &state, &rects, (100, 40));
+        assert_eq!(actions.len(), "secret".len());
+        assert!(
+            actions
+                .iter()
+                .all(|action| matches!(action, Action::ExportDialogChar(_)))
+        );
+        for action in actions {
+            state.reduce(action);
+        }
+        assert!(
+            state
+                .export_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.path.ends_with("secret"))
+        );
         state.reduce(Action::ExportDialogCancel);
 
         state.reduce(Action::PanelSwitch(pgx_ui::pages::PanelTab::Output));
@@ -2612,5 +2816,96 @@ mod tests {
             (100, 40),
         );
         assert!(!matches!(actions[0], Action::CommandSubmit));
+    }
+
+    #[test]
+    fn page_override_uses_action_id_not_original_digit() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state
+            .keymap_overrides
+            .insert("global.page-1".into(), vec!["alt:h".into()]);
+        state.rebuild_keymap();
+        let actions = from_event(
+            key(KeyCode::Char('h'), KeyModifiers::ALT),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::PageSwitch(page) if page == pgx_ui::pages::Page::ALL[0]
+        ));
+        let actions = from_event(
+            key(KeyCode::Char('1'), KeyModifiers::ALT),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(!matches!(actions[0], Action::PageSwitch(_)));
+    }
+
+    #[test]
+    fn grid_override_accepts_ctrl_and_alt_chords() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState {
+            focus: pgx_ui::layout::Pane::Results,
+            ..Default::default()
+        };
+        state
+            .keymap_overrides
+            .insert("grid.move-down".into(), vec!["ctrl:d".into()]);
+        state.rebuild_keymap();
+        let actions = from_event(
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(actions[0], Action::GridMove { drow: 1, dcol: 0 }));
+    }
+
+    #[test]
+    fn keymap_editor_captures_extended_keys() {
+        let rects = compute(Rect::new(0, 0, 100, 40), &LayoutState::default());
+        let mut state = AppState::default();
+        state.reduce(Action::KeymapEditorOpen);
+        state.keymap_editor.as_mut().unwrap().capturing = true;
+        let actions = from_event(
+            key(KeyCode::PageUp, KeyModifiers::NONE),
+            &state,
+            &rects,
+            (100, 40),
+        );
+        assert!(matches!(
+            actions[0],
+            Action::KeymapEditorCaptureKey(pgx_edit::keymap::Key::PageUp)
+        ));
+    }
+
+    #[test]
+    fn filtered_grid_scroll_follows_visible_rows() {
+        let mut state = AppState {
+            focus: pgx_ui::layout::Pane::Results,
+            ..Default::default()
+        };
+        let mut set =
+            pgx_db::result::ResultSet::new("select name".into(), std::time::Duration::ZERO);
+        set.columns = vec!["name".into()];
+        set.rows = vec![
+            vec![Some("alpha".into())],
+            vec![Some("beta".into())],
+            vec![Some("alpine".into())],
+            vec![Some("gamma".into())],
+        ];
+        state.results = vec![set];
+        state.grid.widths = vec![14];
+        state.grid.filter_only = true;
+        state.grid.query = "alp".into();
+        state.grid.row = 0;
+        state.reduce(Action::GridScroll(1));
+        assert_eq!(state.grid.row, 2);
+        state.reduce(Action::GridScroll(-1));
+        assert_eq!(state.grid.row, 0);
     }
 }

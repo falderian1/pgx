@@ -327,6 +327,7 @@ pub enum Action {
     GridToggleRowNumbers,
     GridAutoFitColumn(usize),
     GridDragStart(usize),
+    GridDragAnchor(u16),
     GridDragEnd,
     GridPointer {
         row: usize,
@@ -533,6 +534,8 @@ pub struct AppState {
     /// Column currently being resize-dragged, so the target border does not
     /// shift under the pointer as the width changes.
     pub grid_drag_col: Option<usize>,
+    /// Pointer x and starting column width captured when the drag began.
+    pub grid_drag_origin: Option<(u16, u16)>,
     /// Split divider currently being dragged, so fast pointer moves stay glued.
     pub layout_drag: Option<Divider>,
     pub grid_searching: bool,
@@ -719,6 +722,7 @@ impl Default for AppState {
             grid: GridState::default(),
             grid_prefix: false,
             grid_drag_col: None,
+            grid_drag_origin: None,
             layout_drag: None,
             grid_searching: false,
             pending_clipboard: None,
@@ -1090,9 +1094,25 @@ impl AppState {
                     let max_scroll = total.saturating_sub(height) as i32;
                     let next = (self.grid.combined_scroll as i32 + delta).clamp(0, max_scroll);
                     self.grid.combined_scroll = next as usize;
-                } else if let Some(rows) = self.first_set().map(|set| set.rows.len()) {
+                } else if let Some(set) = self.first_set() {
+                    let indices = if self.grid.filter_only && !self.grid.query.trim().is_empty() {
+                        Some(pgx_ui::results::visible_row_indices(set, &self.grid))
+                    } else {
+                        None
+                    };
+                    let rows = set.rows.len();
                     self.grid.manual_scroll = false;
-                    if rows > 0 {
+                    if let Some(indices) = indices {
+                        if !indices.is_empty() {
+                            let position = indices
+                                .iter()
+                                .position(|row| *row == self.grid.row)
+                                .unwrap_or(0) as i32;
+                            let next =
+                                (position + delta).clamp(0, indices.len() as i32 - 1) as usize;
+                            self.grid.row = indices[next];
+                        }
+                    } else if rows > 0 {
                         let next = (self.grid.row as i32 + delta).clamp(0, rows as i32 - 1);
                         self.grid.row = next as usize;
                     }
@@ -1111,8 +1131,24 @@ impl AppState {
                     let next = (self.grid.combined_scroll as i32 + delta).clamp(0, max_scroll);
                     self.grid.combined_scroll = next as usize;
                 } else if let Some(set) = self.first_set() {
-                    let rows = set.rows.len();
-                    self.grid.scroll_view(rows, self.grid_clamp_height(), delta);
+                    if self.grid.filter_only && !self.grid.query.trim().is_empty() {
+                        let indices = pgx_ui::results::visible_row_indices(set, &self.grid);
+                        if !indices.is_empty() {
+                            let visible = self.grid_clamp_height().saturating_sub(2).max(1);
+                            let max_start = indices.len().saturating_sub(visible);
+                            let current = indices
+                                .iter()
+                                .position(|row| *row >= self.grid.top)
+                                .unwrap_or(indices.len().saturating_sub(1))
+                                .min(max_start);
+                            let next = (current as i32 + delta).clamp(0, max_start as i32) as usize;
+                            self.grid.top = indices[next];
+                            self.grid.manual_scroll = true;
+                        }
+                    } else {
+                        let rows = set.rows.len();
+                        self.grid.scroll_view(rows, self.grid_clamp_height(), delta);
+                    }
                 }
                 self.dirty = true;
             }
@@ -1292,9 +1328,17 @@ impl AppState {
             }
             Action::GridDragStart(col) => {
                 self.grid_drag_col = Some(col);
+                self.grid_drag_origin = None;
                 self.dirty = true;
             }
+            Action::GridDragAnchor(x) => {
+                if let Some(col) = self.grid_drag_col {
+                    let width = self.grid.widths.get(col).copied().unwrap_or(14);
+                    self.grid_drag_origin = Some((x, width.min(80) as u16));
+                }
+            }
             Action::GridDragEnd => {
+                self.grid_drag_origin = None;
                 if self.grid_drag_col.take().is_some() {
                     self.remember_grid_widths();
                 }

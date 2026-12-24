@@ -226,7 +226,7 @@ pub fn render_bar(frame: &mut Frame<'_>, area: Rect, state: &TabsState, hint: &s
         Paragraph::new(Line::from(spans)).style(Style::new().bg(theme.sidebar())),
         area,
     );
-    let width = hint.chars().count() as u16 + 2;
+    let width = UnicodeWidthStr::width(hint) as u16 + 2;
     if !window.overflow && area.width > left + width + 4 {
         let rect = Rect {
             x: area.x + area.width.saturating_sub(width.saturating_add(1)),
@@ -246,7 +246,7 @@ pub fn render_bar(frame: &mut Frame<'_>, area: Rect, state: &TabsState, hint: &s
 /// Which buffer tab contains `x` on the tab-bar row, if any. The trailing
 /// `+` cell yields `tabs.len()` (create).
 pub fn tab_at(state: &TabsState, area: Rect, x: u16, y: u16) -> Option<usize> {
-    if y != area.y || x < area.x || state.tabs.is_empty() {
+    if y != area.y || x < area.x || x >= area.x + area.width || state.tabs.is_empty() {
         return None;
     }
     let window = tab_window(state, area.width);

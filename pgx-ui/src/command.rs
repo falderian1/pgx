@@ -29,8 +29,30 @@ pub fn render_with_prompt(
             })
             .bg(theme.sidebar()),
     );
+    let term_width = usize::from(area.width);
+    let prompt_width = unicode_width::UnicodeWidthStr::width(prompt_text);
+    let budget = term_width.saturating_sub(prompt_width);
+    let text = if unicode_width::UnicodeWidthStr::width(buffer) <= budget {
+        buffer.to_owned()
+    } else {
+        let budget = budget.saturating_sub(1);
+        let chars: Vec<char> = buffer.chars().collect();
+        let mut used = 0usize;
+        let mut start = chars.len();
+        while start > 0 {
+            let width = unicode_width::UnicodeWidthChar::width(chars[start - 1]).unwrap_or(0);
+            if used + width > budget {
+                break;
+            }
+            used += width;
+            start -= 1;
+        }
+        let mut out = String::from("…");
+        out.extend(chars[start..].iter());
+        out
+    };
     let text = Span::styled(
-        buffer.to_owned(),
+        text,
         Style::new().fg(theme.foreground()).bg(theme.sidebar()),
     );
     frame.render_widget(
@@ -56,6 +78,21 @@ mod tests {
             );
         });
         insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn long_command_line_keeps_the_tail_visible() {
+        let rendered = render_to_string(20, 1, |frame| {
+            render(
+                frame,
+                frame.area(),
+                true,
+                "012345678901234567890123456789",
+                &Theme::default(),
+            );
+        });
+        assert!(rendered.contains('…'), "{rendered}");
+        assert!(rendered.contains("6789"), "{rendered}");
     }
 
     #[test]

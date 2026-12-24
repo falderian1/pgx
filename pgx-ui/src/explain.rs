@@ -85,7 +85,7 @@ use ratatui::{
     layout::Rect,
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
 
 /// Render the plan into `area`.
@@ -130,11 +130,13 @@ pub fn render_scrolled(
     } else {
         "explain · Esc close".to_owned()
     };
+    frame.render_widget(Clear, area);
     let widget = Paragraph::new(rows).block(
         Block::default()
             .borders(Borders::ALL)
             .title(title)
-            .border_style(Style::new().fg(theme.accent())),
+            .border_style(Style::new().fg(theme.accent()))
+            .style(Style::new().fg(theme.foreground()).bg(theme.background())),
     );
     frame.render_widget(widget, area);
 }
@@ -210,6 +212,17 @@ mod tests {
         assert!(rendered.contains("explain 11:20"), "{rendered}");
         assert!(rendered.contains("Node 10"), "{rendered}");
         assert!(!rendered.contains("Node 0 "), "{rendered}");
+    }
+
+    #[test]
+    fn render_clears_content_behind_popup() {
+        let lines = build("Seq Scan on users  (cost=0.00..1.00 rows=1 width=4)");
+        let rendered = render_to_string(40, 6, |frame| {
+            frame.render_widget(ratatui::widgets::Paragraph::new("XXXX"), frame.area());
+            super::render(frame, frame.area(), &lines, None, &Theme::default());
+        });
+        assert!(!rendered.contains("XXXX"), "{rendered}");
+        assert!(rendered.contains("Seq Scan"), "{rendered}");
     }
 
     #[test]

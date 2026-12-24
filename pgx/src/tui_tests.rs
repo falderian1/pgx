@@ -70,7 +70,9 @@ impl Harness {
         let area = Rect::new(0, 0, size.width, size.height);
         let rects = compute(area, &self.app.layout);
         let click = match &ev {
-            Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)) => {
+            Event::Mouse(mouse)
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) =>
+            {
                 Some((mouse.column, mouse.row))
             }
             _ => None,
