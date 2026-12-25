@@ -96,3 +96,75 @@ async fn row_cap_marks_truncated() {
     assert_eq!(sets[0].rows.len(), 3);
     assert!(sets[0].truncated);
 }
+
+#[tokio::test]
+async fn cursor_streaming_reports_chunks_and_respects_cap() {
+    let Some(connection) = connection().await else {
+        return;
+    };
+    let mut chunks = Vec::new();
+    let sets = connection
+        .run_streaming("select generate_series(1, 5) as n", 3, 2, |chunk| {
+            chunks.push((
+                chunk.columns,
+                chunk.rows.len(),
+                chunk.row_count,
+                chunk.truncated,
+            ));
+        })
+        .await
+        .expect("streaming query succeeds");
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].columns, ["n"]);
+    assert_eq!(sets[0].rows.len(), 3);
+    assert!(sets[0].truncated);
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].0, ["n"]);
+    assert_eq!(chunks[0].1, 2);
+    assert_eq!(chunks[0].2, 2);
+    assert!(!chunks[0].3);
+    assert_eq!(chunks[1].1, 1);
+    assert_eq!(chunks[1].2, 3);
+    assert!(chunks[1].3);
+}
+
+#[tokio::test]
+async fn cursor_query_inside_transaction_keeps_transaction() {
+    let Some(connection) = connection().await else {
+        return;
+    };
+    let _ = connection.run("begin", 10).await.expect("begin succeeds");
+    assert_eq!(connection.transaction_status(), "InTransaction");
+    let sets = connection
+        .run("select generate_series(1, 2)", 10)
+        .await
+        .expect("select in transaction succeeds");
+    assert_eq!(sets[0].rows.len(), 2);
+    assert_eq!(connection.transaction_status(), "InTransaction");
+    let _ = connection
+        .run("rollback", 10)
+        .await
+        .expect("rollback succeeds");
+    assert_eq!(connection.transaction_status(), "Idle");
+}
+
+#[tokio::test]
+async fn cursor_declare_error_maps_position_and_recovers() {
+    let Some(connection) = connection().await else {
+        return;
+    };
+    let query = "select * from pgx_missing_table_for_cursor_test";
+    let error = connection
+        .run(query, 10)
+        .await
+        .expect_err("missing table must fail");
+    assert!(error.message().contains("does not exist"), "{error:?}");
+    let position = error.position().expect("mapped error position");
+    assert!(position < query.len(), "position {position}");
+    assert_eq!(connection.transaction_status(), "Idle");
+    let sets = connection
+        .run("select 1", 10)
+        .await
+        .expect("connection usable after declare error");
+    assert_eq!(sets[0].rows.len(), 1);
+}

@@ -4,14 +4,17 @@ Deferred work. Nothing here goes into the current milestone.
 
 ## Post-v1 (from master plan §9)
 
-All six remain deferred by scope decision. No new crates without a DECISIONS entry.
+Remaining five stay deferred by scope decision. No new crates without a DECISIONS entry.
 
 - Multi-cursor — needs editor selection sets + multi-caret rendering; skipped for v1 single-selection model.
 - SSH tunnel — explicit v1 non-goal (see AGENTS.md).
 - Saved connection manager with keyring — current TOML store (`connections.toml`, 0600) covers CRUD; keyring integration would need a new dependency and is deferred.
 - LSP bridge for SQL — heuristic completion/knowledge stays in-process for v1.
 - Plugin API — no stable extension surface in v1.
-- Server-side cursor streaming for huge plain SELECTs — design ready: `DECLARE ... CURSOR` inside a transaction, `FETCH` in chunks feeding the existing grid/event channel, with `COPY (query) TO STDOUT` for full export; current v1 caps in-memory rows (50k default) with truncation marker and full-result COPY export.
+
+## Promoted from post-v1
+
+- Server-side cursor streaming for plain SELECTs is implemented: `run_streaming` wraps eligible single-statement SELECTs in `DECLARE ... CURSOR` + chunked `FETCH` (5000-row chunks), feeds `ResultChunk` events into the grid as rows arrive, preserves the 50k in-memory cap with truncation marker, commits/rolls back the implicit transaction, and keeps `COPY (query) TO STDOUT` for full export. Multi-statement scripts and non-SELECT SQL keep the `simple_query` path.
 
 ## Prototype ideas, not in v1
 
@@ -20,8 +23,8 @@ All six remain deferred by scope decision. No new crates without a DECISIONS ent
 
 ## Open decisions (from master plan §11)
 
-- Run keys: keep `Alt-Enter` / `<space>r` or choose another.
-- Theme importer vs built-in themes only.
+Resolved and recorded in `docs/DECISIONS.md`: run keys stay
+`Alt-Enter` / `<space>r`; built-in themes only, no Helix theme importer.
 
 ## psql compatibility (deferred from M6)
 
@@ -50,7 +53,7 @@ All six remain deferred by scope decision. No new crates without a DECISIONS ent
 - NOTIFY delivery depends on tokio-postgres `poll_message` driving a dedicated connection; server NOTICE/WARNING messages are forwarded to the notifications inbox and toasts.
 - AUR publish, tag creation, and the clean-container install test are user actions.
 - `.deb`, musl, macOS/Windows: out of scope by locked decision.
-- `pgx/src/action.rs` and `pgx/src/main.rs` remain large; split by feature module for maintainability.
+- `pgx/src/action.rs` and `pgx/src/main.rs` feature split completed: `action/commands.rs`, `action/editor.rs`, `action/events.rs`, `action/pickers.rs`, and `draw.rs` now hold the large method groups; the central `reduce` dispatch stays in `action.rs`.
 
 ## Packaging notes
 

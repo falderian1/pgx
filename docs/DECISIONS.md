@@ -153,11 +153,12 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 - Dec 23 2026 — GUI Fieldnote skin — implemented option 1 (`prototype/gui-option-1-fieldnote.html`): light paper/slate palette, Roboto + Caskaydia/Hack optional system fonts, custom top bar, sidebar tree with glyph rows, line-numbered syntax-highlighted editor, styled virtualized results grid with footer actions, right-hand parsed structure inspector (columns/indexes/constraints/total size) replacing the bottom detail tab; PKGBUILD pkgrel 17.
 - <PII type="DATE" id="118"/> — GUI parity — added file-backed SQL tabs/open/save/recent files, autocomplete and format, multi-page navigation (Query/History/Snippets/Pinned/Connections/Schema/Settings/Macros), history/snippets/macros persistence, result sort/filter/expanded/inspect/edit/delete staging + commit/rollback, export/copy dialog for all formats, pager, pinned compare/lineage, schema graph SVG/text export, connection CRUD/test, LISTEN notifications, help and command palette, guard/read-only modal, `\o`/`\watch`/`\c`/`\i`/`\g`/`\pset`/`\copy`/`\e` hooks; PKGBUILD pkgrel 18.
 
-## Open
+## Resolved decisions
 
-- Run keys: `Alt-Enter` / `<space>r` or alternative (§11 item 3).
-- Theme importer vs built-in themes (§11 item 4).
+- Run keys: `Alt-Enter` / `<space>r` (§11 item 3, resolved above).
+- Themes: built-in themes only, no importer (§11 item 4, resolved above).
 
 ## Post-v1 scope decision
 
 - Dec 23 2026 — post-v1 — multi-cursor, SSH tunnel, keyring saved-connection manager, SQL LSP bridge, plugin API, and server-side cursor streaming stay deferred beyond v1. Existing connection store stays TOML (0600), no keyring dependency; huge SELECTs keep the 50k row cap + `COPY (query) TO STDOUT` full export until cursor streaming (`DECLARE CURSOR` + chunked `FETCH`) is scheduled. This records the explicit scope boundary rather than leaving the items ambiguous.
+- 2026-12-25 — cursor streaming — promoted from post-v1. Eligible plain single-statement SELECTs now run via `run_streaming`: implicit transaction when idle, `DECLARE ... CURSOR`, chunked `FETCH FORWARD` (5000 rows default), `ResultChunk` progress events rendered incrementally, existing 50k cap with truncation marker, rollback/cleanup on errors, position remapped to the user query. `run()` uses the same cursor path with a no-op callback so CLI/meta/catalog queries remain consistent; a per-connection async query lock prevents interleaving. Multi-statement and non-SELECT statements keep `simple_query`. No new crates; `COPY` remains the full-export path.

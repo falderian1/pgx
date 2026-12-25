@@ -8,7 +8,10 @@ use crate::{
 use std::{
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::Poll,
     time::Instant,
 };
@@ -50,6 +53,8 @@ pub enum DbEvent {
         /// Resolved SQL that produced these sets (for `\g` / full COPY export).
         sql: Option<String>,
     },
+    /// Progressive rows from a server-side cursor for a plain SELECT.
+    ResultChunk(ResultChunk),
     Error {
         message: String,
         position: Option<usize>,
@@ -141,6 +146,21 @@ pub struct DbNotice {
     pub message: String,
 }
 
+/// Rows fetched so far from a server-side cursor. `rows` contains only the
+/// newly fetched batch; `row_count` is the total stored after the batch.
+#[derive(Debug, Clone, Default)]
+pub struct ResultChunk {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub row_count: usize,
+    pub truncated: bool,
+}
+
+/// Default number of rows requested per `FETCH FORWARD`.
+pub const CURSOR_CHUNK_ROWS: usize = 5_000;
+
+static CURSOR_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Drive the connection future while forwarding server notices instead of
 /// dropping them, matching `tokio_postgres::Connection::poll_message`.
 async fn drive_connection<S, T>(
@@ -175,6 +195,9 @@ pub struct DbConnection {
     connector: TlsConnector,
     txn: Arc<Mutex<String>>,
     notices: Arc<Mutex<tokio::sync::mpsc::UnboundedReceiver<DbNotice>>>,
+    /// Serializes multi-message cursor operations with other queries so a
+    /// cursor transaction cannot absorb or abort a concurrent query.
+    query_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DbConnection {
@@ -193,6 +216,7 @@ impl DbConnection {
                 connector: TlsConnector::Plain(NoTls),
                 txn,
                 notices,
+                query_lock: Arc::new(tokio::sync::Mutex::new(())),
             });
         }
 
@@ -206,6 +230,7 @@ impl DbConnection {
             connector: TlsConnector::Rustls(Arc::new(tls)),
             txn,
             notices,
+            query_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -250,6 +275,44 @@ impl DbConnection {
     }
 
     pub async fn run(&self, sql: &str, cap: usize) -> Result<Vec<ResultSet>, DbError> {
+        let _guard = self.query_lock.lock().await;
+        self.run_locked(sql, cap, CURSOR_CHUNK_ROWS, |_| {}).await
+    }
+
+    /// Run SQL, streaming progressive `ResultChunk`s for eligible plain SELECTs.
+    pub async fn run_streaming<F>(
+        &self,
+        sql: &str,
+        cap: usize,
+        chunk_rows: usize,
+        mut on_chunk: F,
+    ) -> Result<Vec<ResultSet>, DbError>
+    where
+        F: FnMut(ResultChunk) + Send,
+    {
+        let _guard = self.query_lock.lock().await;
+        self.run_locked(sql, cap, chunk_rows, &mut on_chunk).await
+    }
+
+    async fn run_locked<F>(
+        &self,
+        sql: &str,
+        cap: usize,
+        chunk_rows: usize,
+        on_chunk: F,
+    ) -> Result<Vec<ResultSet>, DbError>
+    where
+        F: FnMut(ResultChunk),
+    {
+        if self.transaction_status() != "Failed"
+            && let Some(query) = cursor_query(sql)
+        {
+            return self.run_cursor(&query, cap, chunk_rows, on_chunk).await;
+        }
+        self.run_simple(sql, cap).await
+    }
+
+    async fn run_simple(&self, sql: &str, cap: usize) -> Result<Vec<ResultSet>, DbError> {
         let started = Instant::now();
         let messages = match self.client.simple_query(sql).await {
             Ok(messages) => messages,
@@ -261,16 +324,7 @@ impl DbConnection {
                 } else {
                     &next
                 });
-                let position =
-                    error
-                        .as_db_error()
-                        .and_then(|db| db.position())
-                        .and_then(|position| match position {
-                            ErrorPosition::Original(offset) => {
-                                Some(offset.saturating_sub(1) as usize)
-                            }
-                            ErrorPosition::Internal { .. } => None,
-                        });
+                let position = raw_error_position(&error);
                 return Err(DbError::Query(error, position));
             }
         };
@@ -333,6 +387,162 @@ impl DbConnection {
         }
         Ok(sets)
     }
+
+    async fn run_cursor<F>(
+        &self,
+        query: &str,
+        cap: usize,
+        chunk_rows: usize,
+        mut on_chunk: F,
+    ) -> Result<Vec<ResultSet>, DbError>
+    where
+        F: FnMut(ResultChunk),
+    {
+        let started = Instant::now();
+        let started_txn = self.transaction_status() == "Idle";
+        if started_txn {
+            if let Err(error) = self.client.simple_query("BEGIN").await {
+                let position = raw_error_position(&error);
+                self.set_txn("Failed");
+                return Err(DbError::Query(error, position));
+            }
+            self.set_txn("InTransaction");
+        }
+
+        let cursor = format!("pgx_cursor_{}", CURSOR_SEQ.fetch_add(1, Ordering::Relaxed));
+        let declare = format!("DECLARE {cursor} CURSOR FOR {query}");
+        let prefix_chars = declare.chars().count() - query.chars().count();
+        if let Err(error) = self.client.simple_query(&declare).await {
+            let position =
+                raw_error_position(&error).map(|offset| offset.saturating_sub(prefix_chars));
+            self.abort_cursor(started_txn).await;
+            return Err(DbError::Query(error, position));
+        }
+
+        let chunk_rows = chunk_rows.max(1);
+        let mut columns: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut truncated = false;
+        let mut sent_any = false;
+        loop {
+            let fetch_sql = format!("FETCH FORWARD {chunk_rows} FROM {cursor}");
+            let messages = match self.client.simple_query(&fetch_sql).await {
+                Ok(messages) => messages,
+                Err(error) => {
+                    self.abort_cursor(started_txn).await;
+                    return Err(DbError::Query(error, None));
+                }
+            };
+            let mut fetched = 0usize;
+            let mut fresh: Vec<Vec<Option<String>>> = Vec::new();
+            for message in messages {
+                match message {
+                    SimpleQueryMessage::RowDescription(description) => {
+                        if columns.is_empty() {
+                            columns = description
+                                .iter()
+                                .map(|column| column.name().to_owned())
+                                .collect();
+                        }
+                    }
+                    SimpleQueryMessage::Row(row) => {
+                        fetched += 1;
+                        if columns.is_empty() {
+                            columns = row
+                                .columns()
+                                .iter()
+                                .map(|column| column.name().to_owned())
+                                .collect();
+                        }
+                        if rows.len() < cap {
+                            let values: Vec<Option<String>> = (0..row.len())
+                                .map(|index| row.get(index).map(str::to_owned))
+                                .collect();
+                            rows.push(values.clone());
+                            fresh.push(values);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !sent_any || !fresh.is_empty() {
+                sent_any = true;
+                on_chunk(ResultChunk {
+                    columns: columns.clone(),
+                    rows: fresh,
+                    row_count: rows.len(),
+                    truncated,
+                });
+            }
+            if truncated || fetched < chunk_rows {
+                break;
+            }
+        }
+
+        if let Err(error) = self.client.simple_query(&format!("CLOSE {cursor}")).await {
+            self.abort_cursor(started_txn).await;
+            return Err(DbError::Query(error, None));
+        }
+        if started_txn {
+            if let Err(error) = self.client.simple_query("COMMIT").await {
+                self.abort_cursor(true).await;
+                return Err(DbError::Query(error, None));
+            }
+            self.set_txn("Idle");
+        }
+
+        let elapsed = started.elapsed();
+        let mut set = ResultSet::new(
+            command_tag_for(Some("SELECT"), rows.len() as u64, !columns.is_empty()),
+            elapsed,
+        );
+        set.columns = columns;
+        set.rows = rows;
+        set.truncated = truncated;
+        Ok(vec![set])
+    }
+
+    async fn abort_cursor(&self, started_txn: bool) {
+        if started_txn {
+            match self.client.simple_query("rollback").await {
+                Ok(_) => self.set_txn("Idle"),
+                Err(_) => self.set_txn("Failed"),
+            }
+        } else {
+            self.set_txn("Failed");
+        }
+    }
+}
+
+/// Plain single-statement SELECTs can be run through a server-side cursor.
+fn cursor_query(sql: &str) -> Option<String> {
+    let statements = crate::splitter::split(sql);
+    if statements.len() != 1 {
+        return None;
+    }
+    let statement = statements[0].sql.trim();
+    if leading_verb(statement).as_deref() != Some("SELECT") {
+        return None;
+    }
+    let query = statement.strip_suffix(';').unwrap_or(statement).trim();
+    (!query.is_empty()).then(|| query.to_owned())
+}
+
+/// True when `sql` is a plain single-statement SELECT eligible for cursoring.
+pub fn cursor_eligible(sql: &str) -> bool {
+    cursor_query(sql).is_some()
+}
+
+fn raw_error_position(error: &tokio_postgres::Error) -> Option<usize> {
+    error
+        .as_db_error()
+        .and_then(|db| db.position())
+        .and_then(|position| match position {
+            ErrorPosition::Original(offset) => Some(offset.saturating_sub(1) as usize),
+            ErrorPosition::Internal { .. } => None,
+        })
 }
 
 /// Apply transaction-control statements in `sql` to `current`.
@@ -511,6 +721,22 @@ mod tests {
         assert_eq!(txn_after("InTransaction", "begin; commit;"), "Idle");
         assert_eq!(txn_after("InTransaction", "select 1"), "InTransaction");
         assert_eq!(txn_after("Idle", "select 'begin'"), "Idle");
+    }
+
+    #[test]
+    fn cursor_eligibility_covers_plain_selects_only() {
+        assert!(cursor_eligible("select 1"));
+        assert!(cursor_eligible("  -- note\n SELECT * FROM t;"));
+        assert!(cursor_eligible("SELECT 1;;"));
+        assert_eq!(
+            cursor_query(" SELECT 'a;b' AS s; ").as_deref(),
+            Some("SELECT 'a;b' AS s")
+        );
+        assert!(!cursor_eligible("select 1; select 2"));
+        assert!(!cursor_eligible("insert into t values (1)"));
+        assert!(!cursor_eligible("with x as (select 1) select * from x"));
+        assert!(!cursor_eligible("explain select 1"));
+        assert!(!cursor_eligible("  -- only a comment"));
     }
 
     #[test]

@@ -2717,6 +2717,62 @@ fn reconnect_countdown_error_assistant_and_palette_hints() {
 }
 
 #[test]
+fn cursor_chunks_accumulate_results_and_finish_on_results() {
+    let mut state = AppState {
+        connected: true,
+        running: true,
+        ..AppState::default()
+    };
+    state.reduce(Action::DbEvent(DbEvent::ResultChunk(
+        pgx_db::exec::ResultChunk {
+            columns: vec!["n".into()],
+            rows: vec![vec![Some("1".into())], vec![Some("2".into())]],
+            row_count: 2,
+            truncated: false,
+        },
+    )));
+    assert!(state.streaming_result);
+    assert!(state.running);
+    assert_eq!(state.results[0].columns, ["n"]);
+    assert_eq!(state.results[0].rows.len(), 2);
+    assert_eq!(state.status_message, "fetching rows… 2");
+    state.reduce(Action::DbEvent(DbEvent::ResultChunk(
+        pgx_db::exec::ResultChunk {
+            columns: vec!["n".into()],
+            rows: vec![vec![Some("3".into())]],
+            row_count: 3,
+            truncated: true,
+        },
+    )));
+    assert_eq!(state.results[0].rows.len(), 3);
+    assert!(state.results[0].truncated);
+    assert_eq!(state.status_message, "fetching rows… 3+");
+    state.reduce(Action::DbEvent(DbEvent::Results {
+        sets: vec![{
+            let mut set = ResultSet::new("3 rows".into(), std::time::Duration::from_millis(4));
+            set.columns = vec!["n".into()];
+            set.rows = vec![
+                vec![Some("1".into())],
+                vec![Some("2".into())],
+                vec![Some("3".into())],
+            ];
+            set.truncated = true;
+            set
+        }],
+        elapsed: std::time::Duration::from_millis(4),
+        txn: "Idle".into(),
+        sql: Some("select generate_series(1, 3)".into()),
+    }));
+    assert!(!state.streaming_result);
+    assert!(!state.running);
+    assert_eq!(state.results[0].rows.len(), 3);
+    assert_eq!(
+        state.result_sql.as_deref(),
+        Some("select generate_series(1, 3)")
+    );
+}
+
+#[test]
 fn server_notice_surfaces_in_notifications_and_toast() {
     let mut state = AppState::default();
     state.reduce(Action::DbEvent(DbEvent::Notice {
