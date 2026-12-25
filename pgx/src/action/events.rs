@@ -92,7 +92,7 @@ impl AppState {
                     }
                 }
             }
-            DbEvent::ResultChunk(chunk) => {
+            DbEvent::ResultChunk(chunk) if self.running => {
                 if !self.streaming_result {
                     self.streaming_result = true;
                     let mut set = ResultSet::new(String::new(), std::time::Duration::ZERO);
@@ -129,6 +129,7 @@ impl AppState {
                     if chunk.truncated { "+" } else { "" }
                 );
             }
+            DbEvent::ResultChunk(_) => {}
             DbEvent::Results {
                 sets,
                 elapsed,

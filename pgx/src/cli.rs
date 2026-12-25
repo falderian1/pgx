@@ -518,6 +518,21 @@ mod tests {
     }
 
     #[test]
+    fn parses_read_only_with_positional_url() {
+        let parsed = parse_args(&args(&[
+            "--read-only",
+            "-c",
+            "select 1",
+            "postgres://u@h/db",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(parsed.read_only);
+        assert_eq!(parsed.url.as_deref(), Some("postgres://u@h/db"));
+        assert!(matches!(parsed.mode, CliMode::Command(sql) if sql == "select 1"));
+    }
+
+    #[test]
     fn no_mode_is_interactive() {
         assert!(parse_args(&args(&["postgres://u@h/db"])).unwrap().is_none());
     }

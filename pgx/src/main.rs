@@ -391,7 +391,7 @@ async fn real_main() -> Result<()> {
             reconnect_tick = std::time::Instant::now();
         }
         while let Ok((event_session, event)) = rx.try_recv() {
-            if event_session != session {
+            if !session_matches(session, event_session) {
                 continue;
             }
             let disconnected = matches!(event, DbEvent::Disconnected);
@@ -1380,6 +1380,10 @@ async fn real_main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn session_matches(current: u64, event_session: u64) -> bool {
+    current == event_session
 }
 
 fn install_panic_hook() {

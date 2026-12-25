@@ -10,7 +10,8 @@ use crossterm::event::{
 };
 use pgx_db::{
     catalog::{NodeKind, make_node},
-    exec::DbEvent,
+    config::ConnectionConfig,
+    exec::{DbConnection, DbEvent},
     history::HistoryEntry,
     meta::Vars,
     result::ResultSet,
@@ -22,7 +23,7 @@ use pgx_ui::{
     pages::{CONN_SAVE_ROW, Page, SETTING_COUNT},
 };
 use proptest::prelude::*;
-use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Color};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -226,6 +227,52 @@ impl Harness {
         self
     }
 
+    fn cell(&self, x: u16, y: u16) -> &ratatui::buffer::Cell {
+        let buffer = self.term.backend().buffer();
+        assert!(
+            x < buffer.area.width && y < buffer.area.height,
+            "cycle {}: cell ({x},{y}) outside {}x{}",
+            self.cycle,
+            buffer.area.width,
+            buffer.area.height
+        );
+        &buffer[(x, y)]
+    }
+
+    fn fg_at(&self, x: u16, y: u16) -> Color {
+        self.cell(x, y).fg
+    }
+
+    fn bg_at(&self, x: u16, y: u16) -> Color {
+        self.cell(x, y).bg
+    }
+
+    fn has_fg(&self, color: Color) -> bool {
+        let buffer = self.term.backend().buffer();
+        (0..buffer.area.height).any(|y| (0..buffer.area.width).any(|x| buffer[(x, y)].fg == color))
+    }
+
+    fn has_colors(&self, fg: Color, bg: Color) -> bool {
+        let buffer = self.term.backend().buffer();
+        (0..buffer.area.height).any(|y| {
+            (0..buffer.area.width).any(|x| {
+                let cell = &buffer[(x, y)];
+                cell.fg == fg && cell.bg == bg
+            })
+        })
+    }
+
+    fn expect_fg(&self, x: u16, y: u16, color: Color, label: &str) -> &Self {
+        assert_eq!(
+            self.fg_at(x, y),
+            color,
+            "cycle {}: {label} at ({x},{y}) fg\n{}",
+            self.cycle,
+            self.screen()
+        );
+        self
+    }
+
     fn check_invariants(&self) {
         let app = &self.app;
         let cycle = self.cycle;
@@ -341,6 +388,22 @@ impl Harness {
             app.tree.top,
             tree_rows
         );
+        if app.streaming_result {
+            assert!(
+                app.running,
+                "cycle {cycle}: streaming without running query"
+            );
+            assert!(
+                !app.results.is_empty(),
+                "cycle {cycle}: streaming without partial results"
+            );
+        }
+        if let Some(manager) = &app.snippet_manager {
+            assert!(
+                manager.selected < app.snippets.snippets.len().max(1),
+                "cycle {cycle}: snippet manager selection out of range"
+            );
+        }
     }
 }
 
@@ -3142,6 +3205,397 @@ fn new_modal_overlays_render_and_route_input() {
     h.app
         .reduce(Action::ExportDialogOpen(pgx_db::export::Format::Csv));
     h.tick();
+}
+
+#[test]
+fn key_release_and_repeat_events_do_not_route() {
+    let mut h = Harness::default_at(80, 24);
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        h.send(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('?'),
+            KeyModifiers::NONE,
+            kind,
+        )));
+        assert!(!h.app.help_open, "{kind:?} must not open help");
+    }
+    h.key(KeyCode::Char('?'));
+    assert!(h.app.help_open);
+}
+
+#[test]
+fn cancel_during_streaming_ignores_late_chunks() {
+    let mut state = AppState {
+        connected: true,
+        running: true,
+        ..AppState::default()
+    };
+    state.reduce(Action::DbEvent(DbEvent::ResultChunk(
+        pgx_db::exec::ResultChunk {
+            columns: vec!["n".into()],
+            rows: vec![vec![Some("1".into())]],
+            row_count: 1,
+            truncated: false,
+        },
+    )));
+    assert!(state.streaming_result);
+    assert_eq!(state.results[0].rows.len(), 1);
+    state.reduce(Action::CancelQuery);
+    assert_eq!(state.status_message, "cancelling");
+    state.reduce(Action::DbEvent(DbEvent::Cancelled));
+    assert!(!state.running && !state.streaming_result);
+    let before = state.results[0].rows.len();
+    state.reduce(Action::DbEvent(DbEvent::ResultChunk(
+        pgx_db::exec::ResultChunk {
+            columns: vec!["n".into()],
+            rows: vec![vec![Some("stale".into())]],
+            row_count: 2,
+            truncated: false,
+        },
+    )));
+    assert_eq!(state.results[0].rows.len(), before);
+    assert_eq!(state.status_message, "cancelled");
+}
+
+#[test]
+fn session_helper_accepts_only_current_events() {
+    assert!(crate::session_matches(7, 7));
+    assert!(!crate::session_matches(7, 6));
+    assert!(!crate::session_matches(7, 8));
+}
+
+#[test]
+fn unicode_combining_emoji_tabs_and_long_cells_stay_in_bounds() {
+    let mut app = database_app();
+    let mut set = ResultSet::new("SELECT 4".into(), Duration::from_millis(1));
+    set.columns = vec!["kind".into(), "value".into()];
+    set.rows = vec![
+        vec![Some("combining".into()), Some("e\u{301}".into())],
+        vec![Some("emoji".into()), Some("👩‍👩‍👧‍👦".into())],
+        vec![Some("tab".into()), Some("a\tb".into())],
+        vec![Some("long".into()), Some("x".repeat(120))],
+    ];
+    app.reduce(Action::DbEvent(DbEvent::Results {
+        sets: vec![set],
+        elapsed: Duration::from_millis(1),
+        txn: "Idle".into(),
+        sql: Some("select * from unicode_fixture".into()),
+    }));
+    let h = Harness::new(app, 30, 20);
+    h.expect_text("combining");
+    for line in h.screen().lines() {
+        let width = unicode_width::UnicodeWidthStr::width(line);
+        assert!(width <= 30, "line width {width} > 30: {line:?}");
+    }
+    h.snap("golden_unicode_combining_30x20");
+}
+
+#[test]
+fn visual_theme_tokens_drive_status_focus_and_error_cells() {
+    for name in [
+        "vscode",
+        "petrol",
+        "nord",
+        "tokyo",
+        "catppuccin",
+        "terminal",
+    ] {
+        let mut h = Harness::new(database_app(), 80, 24);
+        h.app.theme = pgx_ui::theme::Theme::builtin(name);
+        h.app.theme_name = name.into();
+        h.app.dirty = true;
+        h.tick();
+        let theme = h.app.theme.clone();
+        assert!(
+            h.has_colors(theme.on_status(), theme.status()),
+            "{name}: no status-bar cell with on_status/status colors\n{}",
+            h.screen()
+        );
+        let rects = h.rects();
+        assert_eq!(
+            h.bg_at(rects.results.x + 1, rects.results.y + 1),
+            theme.background(),
+            "{name}: results background"
+        );
+        h.expect_fg(
+            rects.editor.x,
+            rects.editor.y,
+            theme.accent(),
+            "focused editor border",
+        );
+        h.expect_fg(
+            rects.results.x,
+            rects.results.y,
+            theme.border(),
+            "unfocused results border",
+        );
+
+        h.app.reduce(Action::Focus(Pane::Results));
+        h.tick();
+        h.expect_fg(
+            rects.editor.x,
+            rects.editor.y,
+            theme.border(),
+            "unfocused editor border",
+        );
+        h.expect_fg(
+            rects.results.x,
+            rects.results.y,
+            theme.accent(),
+            "focused results border",
+        );
+
+        h.app.connection_lost = true;
+        h.app.dirty = true;
+        h.tick();
+        let banner_x = (80 - 72) / 2;
+        let banner_y = rects.tabs.y + rects.tabs.height;
+        h.expect_fg(
+            banner_x,
+            banner_y,
+            theme.error(),
+            "connection banner border",
+        );
+
+        h.app.pending_confirm = Some(crate::action::RunRequest {
+            sql: "delete from users".into(),
+            start: 0,
+        });
+        h.app.connection_lost = false;
+        h.app.dirty = true;
+        h.tick();
+        assert!(
+            h.has_fg(theme.error()),
+            "{name}: danger modal has no error-colored text"
+        );
+    }
+}
+
+#[test]
+fn visual_golden_surfaces_at_standard_small_and_tiny_sizes() {
+    let h = Harness::default_at(80, 24);
+    h.snap("golden_boot_80x24");
+
+    let mut h = Harness::default_at(80, 24);
+    h.key(KeyCode::Char('?'));
+    h.snap("golden_help_80x24");
+
+    let mut h = Harness::default_at(80, 24);
+    h.key(KeyCode::Char(' '));
+    h.snap("golden_space_menu_80x24");
+
+    let h = Harness::new(database_app(), 80, 24);
+    h.expect_text("Ada").snap("golden_results_80x24");
+    let h = Harness::new(database_app(), 40, 12);
+    h.snap("golden_results_40x12");
+    let h = Harness::new(database_app(), 10, 4);
+    h.snap("golden_results_10x4");
+
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.alt('2');
+    h.snap("golden_history_80x24");
+    h.alt('3');
+    h.snap("golden_connections_80x24");
+    h.alt('4');
+    h.snap("golden_settings_80x24");
+    h.alt('5');
+    h.snap("golden_schema_80x24");
+
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.app
+        .reduce(Action::ExportDialogOpen(pgx_db::export::Format::Csv));
+    h.tick();
+    h.snap("golden_export_dialog_80x24");
+
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.app.reduce(Action::CopyWizardOpen);
+    h.tick();
+    h.snap("golden_copy_wizard_80x24");
+
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.app.reduce(Action::SnippetManagerOpen);
+    h.tick();
+    h.snap("golden_snippet_manager_80x24");
+
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.app.reduce(Action::KeymapEditorOpen);
+    h.tick();
+    h.snap("golden_keymap_editor_80x24");
+
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.app.reduce(Action::MacroManagerOpen);
+    h.tick();
+    h.snap("golden_macro_manager_80x24");
+
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.app.pending_confirm = Some(crate::action::RunRequest {
+        sql: "delete from users".into(),
+        start: 0,
+    });
+    h.tick();
+    h.snap("golden_danger_confirm_80x24");
+
+    let mut h = Harness::new(database_app(), 80, 24);
+    h.app.connecting = true;
+    h.app.connect_started = Some(Instant::now());
+    h.app.connect_label = "localhost".into();
+    h.app.dirty = true;
+    h.tick();
+    h.snap("golden_connecting_banner_80x24");
+}
+
+#[test]
+fn visual_golden_pages_and_overlays_at_tiny_size() {
+    let mut h = Harness::new(database_app(), 20, 8);
+    h.alt('2');
+    h.snap("golden_tiny_history_20x8");
+    h.alt('3');
+    h.snap("golden_tiny_connections_20x8");
+    h.alt('4');
+    h.snap("golden_tiny_settings_20x8");
+    h.alt('5');
+    h.snap("golden_tiny_schema_20x8");
+
+    let mut h = Harness::new(database_app(), 20, 8);
+    h.key(KeyCode::Char(' '));
+    h.snap("golden_tiny_space_menu_20x8");
+
+    for (label, action) in [
+        (
+            "golden_tiny_export_dialog_20x8",
+            Action::ExportDialogOpen(pgx_db::export::Format::Csv),
+        ),
+        ("golden_tiny_copy_wizard_20x8", Action::CopyWizardOpen),
+        (
+            "golden_tiny_snippet_manager_20x8",
+            Action::SnippetManagerOpen,
+        ),
+        ("golden_tiny_keymap_editor_20x8", Action::KeymapEditorOpen),
+        ("golden_tiny_macro_manager_20x8", Action::MacroManagerOpen),
+    ] {
+        let mut h = Harness::new(database_app(), 20, 8);
+        h.app.reduce(action);
+        h.tick();
+        h.snap(label);
+    }
+
+    let mut h = Harness::new(database_app(), 20, 8);
+    h.app.pending_confirm = Some(crate::action::RunRequest {
+        sql: "delete from users".into(),
+        start: 0,
+    });
+    h.tick();
+    h.snap("golden_tiny_danger_confirm_20x8");
+
+    let mut h = Harness::new(database_app(), 20, 8);
+    h.app.connecting = true;
+    h.app.connect_started = Some(Instant::now());
+    h.app.connect_label = "localhost".into();
+    h.app.dirty = true;
+    h.tick();
+    h.snap("golden_tiny_connecting_banner_20x8");
+}
+
+#[tokio::test]
+async fn live_db_tui_events_stream_results_transactions_and_errors() {
+    let Ok(url) = std::env::var("PGX_TEST_URL") else {
+        return;
+    };
+    let config = ConnectionConfig::from_url(&url).expect("valid PGX_TEST_URL");
+    let connection = DbConnection::connect(&config)
+        .await
+        .expect("connect PGX_TEST_URL");
+    let mut chunks = Vec::new();
+    let sets = connection
+        .run_streaming("select generate_series(1, 5) as n", 3, 2, |chunk| {
+            chunks.push(chunk);
+        })
+        .await
+        .expect("streaming query succeeds");
+    assert_eq!(chunks.len(), 2);
+    let mut state = AppState {
+        connected: true,
+        running: true,
+        ..isolated_app()
+    };
+    for chunk in chunks {
+        state.reduce(Action::DbEvent(DbEvent::ResultChunk(chunk)));
+    }
+    assert!(state.streaming_result);
+    assert_eq!(state.results[0].rows.len(), 3);
+    assert!(state.results[0].truncated);
+    state.reduce(Action::DbEvent(DbEvent::Results {
+        sets,
+        elapsed: Duration::from_millis(1),
+        txn: "Idle".into(),
+        sql: Some("select generate_series(1, 5) as n".into()),
+    }));
+    assert!(!state.streaming_result);
+    assert!(!state.running);
+
+    let empty = connection
+        .run("select 1 as a, 'x' as b where false", 10)
+        .await
+        .expect("zero-row query");
+    assert_eq!(empty[0].columns, ["a", "b"]);
+    assert!(empty[0].rows.is_empty());
+
+    let _ = connection.run("begin", 10).await.expect("begin");
+    assert_eq!(connection.transaction_status(), "InTransaction");
+    let rows = connection
+        .run("select generate_series(1, 2)", 10)
+        .await
+        .expect("select in transaction");
+    assert_eq!(rows[0].rows.len(), 2);
+    assert_eq!(connection.transaction_status(), "InTransaction");
+    let _ = connection.run("rollback", 10).await.expect("rollback");
+    assert_eq!(connection.transaction_status(), "Idle");
+
+    let error = connection
+        .run("select * from pgx_missing_table_for_tui_test", 10)
+        .await
+        .expect_err("missing table must fail");
+    assert!(error.message().contains("does not exist"), "{error:?}");
+    let position = error.position().expect("mapped error position");
+    state.reduce(Action::DbEvent(DbEvent::Error {
+        message: error.message().to_owned(),
+        position: Some(position),
+        buffer_start: 0,
+        txn: connection.transaction_status(),
+    }));
+    assert_eq!(state.error_caret, Some(position));
+    let usable = connection
+        .run("select 1", 10)
+        .await
+        .expect("connection usable after error");
+    assert_eq!(usable[0].rows.len(), 1);
+}
+
+#[test]
+#[ignore = "performance budget check; run with --ignored"]
+fn performance_100k_row_scroll_and_render_budget() {
+    let mut app = database_app();
+    let mut set = ResultSet::new("SELECT 100000".into(), Duration::from_millis(1));
+    set.columns = vec!["n".into(), "payload".into()];
+    set.rows = (0..100_000)
+        .map(|index| vec![Some(index.to_string()), Some("payload row".into())])
+        .collect();
+    app.reduce(Action::DbEvent(DbEvent::Results {
+        sets: vec![set],
+        elapsed: Duration::from_millis(1),
+        txn: "Idle".into(),
+        sql: Some("select * from big".into()),
+    }));
+    app.focus = Pane::Results;
+    let mut h = Harness::new(app, 120, 40);
+    let started = Instant::now();
+    for _ in 0..200 {
+        h.key(KeyCode::PageDown);
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "100k-row scroll/render took {:?}",
+        started.elapsed()
+    );
 }
 
 proptest! {

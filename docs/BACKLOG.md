@@ -37,6 +37,10 @@ Resolved and recorded in `docs/DECISIONS.md`: run keys stay
 - Unqualified relation aliases resolve through the catalog (`resolve_relation`), and aliases declared later in the current statement are scanned when completing a dot.
 - Completion refresh after DDL is best-effort in mixed meta batches; reconnect or manual refresh remains the reliable path.
 
+## Testing
+
+- TUI testing plan implemented: cycle harness style helpers and invariants, golden scenes at standard/narrow/tiny sizes, all-theme token checks, PTY lifecycle/mouse/resize/paste/signal/CLI coverage, gated live TUI DB tests, and manual checklist (`docs/TUI_MANUAL_CHECKLIST.md`, pending hardware run).
+
 ## History and snippets (M8 gaps)
 
 - Snippet placeholders open in a centered modal listing every field; Tab/Shift-Tab (and Up/Down) move between fields with drafts retained, Enter advances/applies, Esc cancels.

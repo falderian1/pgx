@@ -48,6 +48,22 @@ struct Session {
 
 impl Session {
     fn spawn(tag: &str, cols: u16, rows: u16) -> Self {
+        Self::spawn_with(
+            tag,
+            cols,
+            rows,
+            &["postgres://pgx:pgx@127.0.0.1:1/pgx_test"],
+            &[],
+        )
+    }
+
+    fn spawn_with(
+        tag: &str,
+        cols: u16,
+        rows: u16,
+        args: &[&str],
+        extra_env: &[(&str, String)],
+    ) -> Self {
         let home = TempHome::new(tag);
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -58,9 +74,9 @@ impl Session {
             })
             .expect("open pty");
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_pgx"));
-        // Unreachable local port: the UI starts in disconnected mode quickly
-        // and never touches any real database.
-        cmd.arg("postgres://pgx:pgx@127.0.0.1:1/pgx_test");
+        for arg in args {
+            cmd.arg(arg);
+        }
         cmd.env_clear();
         cmd.env("TERM", "xterm-256color");
         cmd.env(
@@ -72,6 +88,9 @@ impl Session {
         cmd.env("XDG_DATA_HOME", home.path.join("data"));
         cmd.env("LANG", "C.UTF-8");
         cmd.env("LC_ALL", "C.UTF-8");
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
         let child = pair.slave.spawn_command(cmd).expect("spawn pgx");
         drop(pair.slave);
 
@@ -189,6 +208,16 @@ impl Session {
         self.settle();
     }
 
+    fn terminate(&mut self, signal: &str) {
+        let pid = self.child.process_id().expect("child pid");
+        let status = std::process::Command::new("/usr/bin/kill")
+            .arg(format!("-{signal}"))
+            .arg(pid.to_string())
+            .status()
+            .expect("run /usr/bin/kill");
+        assert!(status.success(), "kill -{signal} failed: {status:?}");
+    }
+
     fn wait_exit(&mut self, timeout: Duration) -> portable_pty::ExitStatus {
         let deadline = Instant::now() + timeout;
         loop {
@@ -230,6 +259,7 @@ fn pty_drives_help_paste_resize_tiny_and_clean_quit() {
     let raw = String::from_utf8_lossy(&s.raw);
     assert!(raw.contains("\x1b[?1049h"), "entered alternate screen");
     assert!(raw.contains("\x1b[?2004h"), "enabled bracketed paste");
+    assert!(raw.contains("\x1b[?1000h"), "enabled mouse capture");
 
     // Ctrl-p opens the command palette; help is reachable without modal keys.
     s.send("\x10");
@@ -276,6 +306,30 @@ fn pty_drives_help_paste_resize_tiny_and_clean_quit() {
     let raw = String::from_utf8_lossy(&s.raw);
     assert!(raw.contains("\x1b[?1049l"), "left alternate screen");
     assert!(raw.contains("\x1b[?2004l"), "disabled bracketed paste");
+    assert!(raw.contains("\x1b[?1000l"), "disabled mouse capture");
+}
+
+#[test]
+fn pty_mouse_click_focuses_results_pane() {
+    let mut s = Session::spawn("mouse", 100, 30);
+    s.wait_for("No results", Duration::from_secs(5));
+    assert!(s.screen().contains("editor idle"), "{}", s.screen());
+
+    // SGR left press/release inside the results pane.
+    s.send("\x1b[<0;60;22M");
+    s.send("\x1b[<0;60;22m");
+    s.wait_for("results idle", Duration::from_secs(2));
+
+    // Right click opens the grid context menu.
+    s.send("\x1b[<2;60;22M");
+    s.send("\x1b[<2;60;22m");
+    s.wait_for("copy cell", Duration::from_secs(2));
+    s.send("\x1b");
+    s.wait_for("No results", Duration::from_secs(2));
+
+    s.send("\x03");
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(status.success(), "exit status {status:?}");
 }
 
 #[test]
@@ -299,4 +353,249 @@ fn pty_forced_panic_restores_terminal() {
         raw.contains("\x1b[?2004l"),
         "disabled bracketed paste on panic"
     );
+    assert!(
+        raw.contains("\x1b[?1000l"),
+        "disabled mouse capture on panic"
+    );
+}
+
+#[test]
+fn pty_sigterm_restores_terminal_and_exits() {
+    let mut s = Session::spawn("sigterm", 100, 30);
+    s.wait_for("No results", Duration::from_secs(5));
+    s.terminate("TERM");
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(status.success(), "exit status {status:?}");
+    let raw = String::from_utf8_lossy(&s.raw);
+    assert!(raw.contains("\x1b[?1049l"), "left alternate screen");
+    assert!(raw.contains("\x1b[?2004l"), "disabled bracketed paste");
+    assert!(raw.contains("\x1b[?1000l"), "disabled mouse capture");
+}
+
+#[test]
+fn pty_sigint_restores_terminal_and_exits() {
+    let mut s = Session::spawn("sigint", 100, 30);
+    s.wait_for("No results", Duration::from_secs(5));
+    s.terminate("INT");
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(status.success(), "exit status {status:?}");
+    let raw = String::from_utf8_lossy(&s.raw);
+    assert!(raw.contains("\x1b[?1049l"), "left alternate screen");
+    assert!(raw.contains("\x1b[?2004l"), "disabled bracketed paste");
+}
+
+#[test]
+fn pty_resize_during_help_overlay_and_rapid_resizes() {
+    let mut s = Session::spawn("resize", 100, 30);
+    s.wait_for("No results", Duration::from_secs(5));
+    s.send("?");
+    s.wait_for("pgx help", Duration::from_secs(2));
+    s.resize(40, 12);
+    s.wait_for("pgx help", Duration::from_secs(2));
+    s.resize(8, 3);
+    s.wait_for("pgx:", Duration::from_secs(2));
+    s.resize(100, 30);
+    s.wait_for("pgx help", Duration::from_secs(2));
+    for (cols, rows) in [(60, 20), (80, 24), (40, 12), (100, 30)] {
+        s.resize(cols, rows);
+    }
+    s.send("\x1b");
+    s.wait_for("No results", Duration::from_secs(2));
+    s.send("\x03");
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(status.success(), "exit status {status:?}");
+}
+
+#[test]
+fn pty_bracketed_paste_keeps_newlines_unicode_and_literal_question_mark() {
+    let mut s = Session::spawn("paste", 100, 30);
+    s.wait_for("No results", Duration::from_secs(5));
+    s.send("\r");
+    s.wait_for("EDIT", Duration::from_secs(2));
+    s.send("\x1b[200~select '??' as mark,\n  '日本語' as text;\x1b[201~");
+    assert!(s.screen().contains("??"), "{}", s.screen());
+    assert!(s.screen().contains("日本語"), "{}", s.screen());
+    assert!(s.screen().contains("mark"), "{}", s.screen());
+    s.send("\x1b");
+    s.wait_for("CASUAL", Duration::from_secs(2));
+    assert!(!s.screen().contains("pgx help"), "{}", s.screen());
+    s.send("\x03");
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(status.success(), "exit status {status:?}");
+}
+
+#[test]
+fn pty_live_watch_runs_cancels_and_quits_cleanly() {
+    let Ok(url) = std::env::var("PGX_TEST_URL") else {
+        return;
+    };
+    let mut s = Session::spawn_with("watch-live", 100, 30, &[url.as_str()], &[]);
+    s.wait_for("connected", Duration::from_secs(5));
+    s.send("\r");
+    s.wait_for("EDIT", Duration::from_secs(2));
+    s.send("\x1b[200~select 42 as answer;\x1b[201~");
+    s.send("\x1b\r");
+    s.wait_for("42", Duration::from_secs(5));
+    s.send("\x1b[200~\n\\watch 1\n\x1b[201~");
+    s.send("\x1b\r");
+    s.wait_for("watching ·", Duration::from_secs(5));
+
+    // First Ctrl-c cancels the watch loop; second quits the idle application.
+    s.send("\x03");
+    s.wait_for("cancelled", Duration::from_secs(5));
+    s.send("\x03");
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(status.success(), "exit status {status:?}");
+}
+
+#[test]
+fn pty_cli_flags_fail_fast_without_entering_tui() {
+    let mut s = Session::spawn_with("cli-flag", 80, 24, &["--unknown"], &[]);
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(!status.success(), "unknown flag should fail: {status:?}");
+    let text = String::from_utf8_lossy(&s.raw);
+    assert!(text.contains("unknown flag"), "{text}");
+    assert!(
+        !text.contains("\x1b[?1049h"),
+        "must not enter alternate screen"
+    );
+
+    let mut s = Session::spawn_with("cli-c", 80, 24, &["-c"], &[]);
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(!status.success(), "missing -c arg should fail: {status:?}");
+    let text = String::from_utf8_lossy(&s.raw);
+    assert!(text.contains("-c requires"), "{text}");
+
+    let mut s = Session::spawn_with(
+        "cli-f-missing",
+        80,
+        24,
+        &[
+            "-f",
+            "/tmp/pgx-pty-missing-script.sql",
+            "postgres://pgx:pgx@127.0.0.1:1/pgx_test",
+        ],
+        &[],
+    );
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(!status.success(), "missing -f file should fail: {status:?}");
+    let text = String::from_utf8_lossy(&s.raw);
+    assert!(text.contains("cannot read"), "{text}");
+    assert!(
+        !text.contains("\x1b[?1049h"),
+        "must not enter alternate screen"
+    );
+
+    let mut s = Session::spawn_with(
+        "cli-readonly",
+        80,
+        24,
+        &[
+            "--read-only",
+            "-c",
+            "select 1",
+            "postgres://pgx:pgx@127.0.0.1:1/pgx_test",
+        ],
+        &[],
+    );
+    let status = s.wait_exit(Duration::from_secs(5));
+    assert!(
+        !status.success(),
+        "unreachable --read-only should fail: {status:?}"
+    );
+    let text = String::from_utf8_lossy(&s.raw);
+    assert!(text.contains("connect failed"), "{text}");
+    assert!(
+        !text.contains("\x1b[?1049h"),
+        "must not enter alternate screen"
+    );
+}
+
+#[test]
+fn pty_live_osc52_copy_and_editor_roundtrip() {
+    let Ok(url) = std::env::var("PGX_TEST_URL") else {
+        return;
+    };
+    let editor_home = TempHome::new("editor");
+    let script = editor_home.path.join("editor.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf '\\n-- edited-by-script\\n' >> \"$1\"\n",
+    )
+    .expect("write editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .expect("chmod editor script");
+    }
+    let mut s = Session::spawn_with(
+        "live",
+        100,
+        30,
+        &[url.as_str()],
+        &[("EDITOR", script.display().to_string())],
+    );
+    s.wait_for("connected", Duration::from_secs(5));
+    s.send("\r");
+    s.wait_for("EDIT", Duration::from_secs(2));
+    s.send("\x1b[200~select 42 as answer;\x1b[201~");
+    s.send("\x1b\r");
+    s.wait_for("42", Duration::from_secs(5));
+
+    s.send("\x1b[<0;60;22M");
+    s.send("\x1b[<0;60;22m");
+    s.wait_for("results idle", Duration::from_secs(2));
+    s.send("y");
+    s.wait_for("cell copied", Duration::from_secs(2));
+    let raw = String::from_utf8_lossy(&s.raw);
+    assert!(
+        raw.contains("\x1b]52;c;"),
+        "OSC52 escape missing in raw stream"
+    );
+
+    s.send("\x1b[<0;50;8M");
+    s.send("\x1b[<0;50;8m");
+    s.send("\x1b[200~\n\\e\n\x1b[201~");
+    s.send("\x1b\r");
+    s.wait_for("-- edited-by-script", Duration::from_secs(5));
+    s.send("\x03");
+    let _ = s.wait_exit(Duration::from_secs(3));
+}
+
+#[test]
+fn pty_live_cli_file_and_read_only_execution() {
+    let Ok(url) = std::env::var("PGX_TEST_URL") else {
+        return;
+    };
+    let home = TempHome::new("cli-live");
+    let script = home.path.join("query.sql");
+    fs::write(&script, "select 7 as seven;\n").expect("write SQL script");
+    let script_arg = script.display().to_string();
+
+    let mut s = Session::spawn_with("live-file", 80, 24, &["-f", &script_arg, &url], &[]);
+    let status = s.wait_exit(Duration::from_secs(10));
+    assert!(status.success(), "-f query should succeed: {status:?}");
+    let text = String::from_utf8_lossy(&s.raw);
+    assert!(text.contains('7'), "missing query output: {text}");
+
+    let mut s = Session::spawn_with(
+        "live-readonly",
+        80,
+        24,
+        &[
+            "--read-only",
+            "-c",
+            "select current_setting('transaction_read_only') as ro",
+            &url,
+        ],
+        &[],
+    );
+    let status = s.wait_exit(Duration::from_secs(10));
+    assert!(
+        status.success(),
+        "--read-only query should succeed: {status:?}"
+    );
+    let text = String::from_utf8_lossy(&s.raw);
+    assert!(text.contains("on"), "read-only setting not on: {text}");
 }
