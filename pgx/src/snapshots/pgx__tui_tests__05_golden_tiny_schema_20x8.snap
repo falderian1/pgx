@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History
+                    
+╭ ◆ schema graph  0╮
+│◇ no tables loaded│
+╰──────────────────╯
+ Tab select …       
+ NORMAL schema idl… 
+:

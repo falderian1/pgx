@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History
+                    
+┌co┐┌connections───┐
+│no││● current:    │
+└──┘└──────────────┘
+ j/k move …         
+ NORMAL sidebar id… 
+:

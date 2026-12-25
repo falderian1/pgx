@@ -1,0 +1,28 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History  Connections  Settings  Schema      space menu · : commands
+                     ─────────────                                              
+┌connections───┐┌connections───────────────────────────────────────────────────┐
+│no saved      ││● current: postgres://pgx:***@localhost:55432/pgx_test        │
+│connections   ││  transaction: idle · read-only: no                           │
+│press n to    ││                                                              │
+│create one    ││  (no saved connections — press n to create one)              │
+│              ││                                                              │
+│              ││  :conn add <url> · :connect <url> · :conn remove <name>      │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+│              ││                                                              │
+└──────────────┘└──────────────────────────────────────────────────────────────┘
+ j/k move · Enter connect · n new · e edit · d delete · r reconnect · D dup …   
+ NORMAL sidebar idle pgx@localhost:55432/pgx_test 3 rows                        
+:

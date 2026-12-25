@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ ┌space · Ctrl-Spa┐y
+ │ r   run selecti│ 
+┌│ R   run buffer │ 
+││ q   query page │┐
+└└────────────────┘┐
+ r run · R all …    
+ NLn 3, Col 1 · SQL 
+:

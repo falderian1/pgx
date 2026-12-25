@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+┌ copy wizard ─────┐
+│> direc…          │
+│  forma…          │
+│  table…          │
+│                  │
+│                  │
+└ Tab field · i/e d┘
+:

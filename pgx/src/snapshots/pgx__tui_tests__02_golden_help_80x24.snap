@@ -1,0 +1,28 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+┌ pgx help [Keys] Commands Schema Cheat · Tab switch · / search ───────────────┐
+│ Space r                             run selection                            │
+│ Space R                             run buffer                               │
+│ Space / Ctrl-Space                  which-key menu (Ctrl-Space while typing) │
+│ Alt-Enter                           run selection                            │
+│ Enter / i (casual)                  start editing; Esc returns to idle       │
+│ Ctrl-w h/j/k/l                      focus pane                               │
+│ Shift ←/→ (editor)                  scroll wide lines horizontally; tree ←/→,│
+│ Ctrl-w z / Space z                  maximize / restore pane                  │
+│ Tab / Shift-Tab                     next / previous pane                     │
+│ Space q                             query page (editor)                      │
+│ Space t                             schema tree                              │
+│ Space d                             schema graph (tab)                       │
+│ Space h                             history page                             │
+│ Space s                             snippets picker                          │
+│ Space e                             export CSV                               │
+│ Space p                             pager                                    │
+│ Space c                             connections page                         │
+│ Space ,                             settings page                            │
+│ Alt-1..5                            switch page                              │
+│ Enter/n/e/d (conn.)                 connect / new / edit / delete connection │
+│ D/R/t/y (conn.)                     duplicate / rename / test / copy connecti│
+│ :export / :copywizard               export dialog / CSV import-export wizard │
+└──────────────────────────────────────────────────────────────────────────────┘

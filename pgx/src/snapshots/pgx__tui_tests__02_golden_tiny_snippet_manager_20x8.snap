@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History
+┌ snippet manager ─┐
+│  no snippets yet │
+│                  │
+│                  │
+│                  │
+└ j/k select · Ente┘
+:

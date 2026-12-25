@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History
+            ────────
+┌hi┐┌history detail┐
+│no││no history yet│
+└──┘└──────────────┘
+ j/k move …         
+ NORMAL history id… 
+:

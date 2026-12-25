@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+┌ confirm dangerous┐
+│⚠ UnqualifiedDml  │
+│                  │
+│delete from users │
+│                  │
+│                  │
+└ y / Enter run · n┘
+:

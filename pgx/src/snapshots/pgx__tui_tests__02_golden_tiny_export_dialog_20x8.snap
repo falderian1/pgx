@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+┌ export results ──┐
+│  forma…          │
+│> path:…          │
+│recent directories│
+│                  │
+│                  │
+└ Tab field · ←/→ v┘
+:

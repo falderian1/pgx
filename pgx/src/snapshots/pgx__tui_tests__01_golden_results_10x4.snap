@@ -1,0 +1,5 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+pgx: termi

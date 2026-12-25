@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+┌ macro manager ───┐
+│not recording — r │
+│  no macros yet — │
+│                  │
+│                  │
+│                  │
+└ j/k select · Ente┘
+:

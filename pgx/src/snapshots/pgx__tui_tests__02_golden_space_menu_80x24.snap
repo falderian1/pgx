@@ -1,0 +1,28 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History  Connections  Settings  Schema      space menu · : commands
+     ───────                         ┌space · Ctrl-Space while typing─────────┐ 
+┌schema────────┐ ▌ buffer 1  +       │ r   run selection                      │ 
+│              │┌editor──────────────│ R   run buffer                         │┐
+│              ││  1 -- pgx          │ q   query page (editor)                ││
+│              ││  2 select 1;       │ t   tables / tree                      ││
+│              ││  3                 │ d   schema graph (tab)                 ││
+│              ││                    │ h   history page                       ││
+│              ││                    │ s   snippets picker                    ││
+│              ││                    │ n   new tab                            ││
+│              ││                    │ w   close tab                          ││
+│              │└────────────────────│ 1-9 switch tab (existing)              │┘
+│              │▌DATA  MESSAGES      │ e   export CSV (results)               │ 
+│              │┌results─────────────│ p   pager (results)                    │┐
+│              ││No results          │ c   connections page                   ││
+│              ││                    │ ,   settings page                      ││
+│              ││connect  :connect <u│ x   expanded (results)                 ││
+│              ││run      Alt-Enter /│ z   maximize / restore pane            ││
+│              ││schema   Alt-5 / :sc│ ?   help                               ││
+│              ││menu     Space   hel│                                        ││
+└──────────────┘└────────────────────└────────────────────────────────────────┘┘
+ r run · R all · q query · t tree · d map · h history · c connections …         
+ NORMAL editor idle not connected ready                       Ln 3, Col 1 · SQL 
+:

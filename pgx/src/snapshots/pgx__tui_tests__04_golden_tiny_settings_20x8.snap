@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History
+                    
+┌settings · saved t┐
+│    built-in them…│
+└──────────────────┘
+ j/k move …         
+ NORMAL settings i… 
+:

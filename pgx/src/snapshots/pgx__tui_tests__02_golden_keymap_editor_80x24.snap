@@ -1,0 +1,28 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+ pgx  Query  History  Connections  Settings  Schema      space menu · : commands
+     ───────                                                                    
+┌schema────────┐ ▌ buffer 1  +                                                  
+│┌ keymap editor ─────────────────────────────────────────────────────────────┐┐
+││Enter rebind · x restore · r reset all · Esc close                          ││
+││> await-find  [f]                                                           ││
+││  await-find-back  [F]                                                      ││
+││  await-till  [t]                                                           ││
+││  await-till-back  [T]                                                      ││
+││  clear-editor  [Ctrl-l]                                                    ││
+││  command.backspace  [Backspace]                                            ││
+││  command.cancel  [Ctrl-c]                                                  │┘
+││  command.cancel  [Esc]                                                     │s
+││  command.next-field  [Tab]                                                 │┐
+││  command.next-field  [Down]                                                ││
+││  command.prev-field  [Up]                                                  ││
+││  command.prev-field  [BackTab]                                             ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+└└ j/k move · Enter rebind · x restore default · r reset all · Esc close ─────┘┘
+ keymap · j/k move · Enter rebind · x restore · r reset · Esc close             
+ NORMAL editor idle pgx@localhost:55432/pgx_test 3 rows       Ln 3, Col 1 · SQL 
+:

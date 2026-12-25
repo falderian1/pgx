@@ -1,0 +1,12 @@
+---
+source: pgx/src/tui_tests.rs
+expression: self.screen()
+---
+┌ keymap editor ───┐
+│Enter rebind · x r│
+│> await…          │
+│  await…          │
+│                  │
+│                  │
+└ j/k move · Enter ┘
+:
