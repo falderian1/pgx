@@ -298,6 +298,7 @@ async fn real_main() -> Result<()> {
         layout: pgx_ui::layout::LayoutState {
             tree_width: config.tree_width,
             editor_height: config.editor_height,
+            compact: config.compact,
             ..Default::default()
         },
         confirm_dangerous: config.confirm_dangerous,

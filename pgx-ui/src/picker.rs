@@ -190,6 +190,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PickerState, theme: &Th
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_type(theme.border_type())
             .title(format!("{}: {}", state.title, state.query))
             .style(Style::new().fg(theme.foreground()).bg(theme.background()))
             .border_style(Style::new().fg(theme.accent())),

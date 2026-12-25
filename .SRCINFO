@@ -1,0 +1,14 @@
+pkgbase = pgx
+	pkgdesc = Fast keyboard-first PostgreSQL TUI and GUI: Helix-style editing, results grid, schema browser, native psql commands
+	pkgver = 0.1.0
+	pkgrel = 20
+	url = https://example.invalid/pgx
+	arch = x86_64
+	arch = aarch64
+	license = custom
+	makedepends = cargo
+	depends = glibc
+	options = !lto
+	options = !debug
+
+pkgname = pgx

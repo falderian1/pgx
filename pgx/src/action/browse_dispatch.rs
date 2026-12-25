@@ -449,6 +449,11 @@ impl AppState {
                         ":pinned · browse pinned results",
                     ),
                     command_item("themes", "theme gallery", ":themes · live preview"),
+                    command_item(
+                        "designs",
+                        "design directions",
+                        ":design · choose beacon, atrium or velvet",
+                    ),
                     command_item("plans", "query plans", ":plans · saved EXPLAIN plans"),
                     command_item(
                         "compare_plans",
@@ -711,6 +716,13 @@ impl AppState {
                         self.theme = self.theme_by_name(&name);
                         self.theme_name = name;
                     }
+                    if self.picker_mode == PickerMode::Designs
+                        && let Some(name) =
+                            self.picker.selected_item().map(|item| item.value.clone())
+                        && let Some(design) = pgx_ui::design::get(&name)
+                    {
+                        self.preview_design(design);
+                    }
                     self.dirty = true;
                 }
                 None
@@ -790,6 +802,7 @@ impl AppState {
                                 "pin_result" => self.reduce(Action::GridPinResult),
                                 "pinned_results" => self.reduce(Action::PickerOpenPinned),
                                 "themes" => self.reduce(Action::PickerOpenThemes),
+                                "designs" => self.reduce(Action::PickerOpenDesigns),
                                 "plans" => self.reduce(Action::PickerOpenPlans),
                                 "compare_plans" => self.reduce(Action::ComparePlans),
                                 "lineage" => self.reduce(Action::ShowLineage),
@@ -966,6 +979,12 @@ impl AppState {
                         }
                         self.theme_preview_original = None;
                     }
+                    PickerMode::Designs => {
+                        self.design_preview_original = None;
+                        if let Some(item) = picked {
+                            self.apply_design(&item.value);
+                        }
+                    }
                     PickerMode::RecentFiles => {
                         if let Some(item) = picked {
                             self.open_file(&item.value);
@@ -991,6 +1010,11 @@ impl AppState {
                     self.theme = self.theme_by_name(&original);
                     self.theme_name = original.clone();
                     self.status_message = format!("theme: {original}");
+                }
+                if self.picker_mode == PickerMode::Designs
+                    && let Some(original) = self.design_preview_original.take()
+                {
+                    self.restore_design_preview(original);
                 }
                 self.picker.close();
                 self.picker_mode = PickerMode::None;

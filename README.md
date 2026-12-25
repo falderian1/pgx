@@ -19,8 +19,10 @@ cargo run -p pgx
 ```
 
 `cargo run -p pgx` opens the interactive TUI; press `q` to quit in Normal
-mode (`Esc` closes overlays and returns to the SQL page). The static UI
-prototype lives in [`prototype/`](prototype/) and needs no build step.
+mode (`Esc` closes overlays and returns to the SQL page). Try `:designs` for
+the Beacon, Atrium and Velvet design directions, or `:design beacon` directly.
+The static UI prototype lives in [`prototype/`](prototype/) and needs no build
+step.
 
 On Arch Linux the package is built and installed with `makepkg -sif` from the
 repository root; `PKGBUILD` builds both the TUI (`pgx`) and GUI (`pgx-gui`)
@@ -65,6 +67,7 @@ connection or fixture failure fails the test loudly instead of skipping.
 
 - [`AGENTS.md`](AGENTS.md) — engineering rules for coding agents.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md) — decisions log.
+- [`docs/DESIGNS.md`](docs/DESIGNS.md) — three TUI design directions.
 - [`docs/BACKLOG.md`](docs/BACKLOG.md) — deferred work.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — prioritized roadmap.
 - [`docs/milestones/README.md`](docs/milestones/README.md) — milestone index.

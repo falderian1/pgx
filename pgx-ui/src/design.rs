@@ -17,6 +17,8 @@ pub struct Design {
     pub zebra: bool,
     pub row_numbers: bool,
     pub casual: bool,
+    pub compact: bool,
+    pub chrome: &'static str,
 }
 
 /// Recommended directions, in gallery order. Names are also theme names.
@@ -30,6 +32,8 @@ pub const DESIGNS: &[Design] = &[
         zebra: false,
         row_numbers: true,
         casual: true,
+        compact: true,
+        chrome: "plain",
     },
     Design {
         name: "atrium",
@@ -40,6 +44,8 @@ pub const DESIGNS: &[Design] = &[
         zebra: true,
         row_numbers: true,
         casual: true,
+        compact: false,
+        chrome: "rounded",
     },
     Design {
         name: "velvet",
@@ -50,6 +56,8 @@ pub const DESIGNS: &[Design] = &[
         zebra: false,
         row_numbers: false,
         casual: false,
+        compact: false,
+        chrome: "double",
     },
 ];
 
@@ -70,7 +78,9 @@ pub fn names() -> String {
 
 impl Design {
     pub fn theme(&self) -> Theme {
-        Theme::builtin(self.name)
+        let mut theme = Theme::builtin(self.name);
+        theme.chrome = self.chrome.to_owned();
+        theme
     }
 
     /// Apply the design's layout preset, restoring a maximized pane first so
@@ -79,12 +89,44 @@ impl Design {
         layout.tree_width = self.tree_width;
         layout.editor_height = self.editor_height;
         layout.maximized = None::<Pane>;
+        layout.compact = self.compact;
     }
+
+    /// True when the current theme and layout settings match this complete preset.
+    pub fn matches(
+        &self,
+        theme_name: &str,
+        layout: &LayoutState,
+        zebra: bool,
+        row_numbers: bool,
+        casual: bool,
+    ) -> bool {
+        theme_name == self.name
+            && layout.tree_width == self.tree_width
+            && layout.editor_height == self.editor_height
+            && layout.compact == self.compact
+            && zebra == self.zebra
+            && row_numbers == self.row_numbers
+            && casual == self.casual
+    }
+}
+
+/// Return the design direction whose complete preset matches the current state.
+pub fn active(
+    theme_name: &str,
+    layout: &LayoutState,
+    zebra: bool,
+    row_numbers: bool,
+    casual: bool,
+) -> Option<&'static Design> {
+    DESIGNS
+        .iter()
+        .find(|design| design.matches(theme_name, layout, zebra, row_numbers, casual))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DESIGNS, get, names};
+    use super::{DESIGNS, active, get, names};
     use crate::layout::{LayoutState, Pane};
 
     #[test]
@@ -111,5 +153,31 @@ mod tests {
         assert_eq!(layout.tree_width, 0.22);
         assert_eq!(layout.editor_height, 0.58);
         assert_eq!(layout.maximized, None);
+        assert!(!layout.compact);
+        let beacon = get("beacon").expect("beacon design");
+        beacon.apply_layout(&mut layout);
+        assert!(layout.compact);
+    }
+
+    #[test]
+    fn active_requires_theme_and_every_preset_field_to_match() {
+        let atrium = get("atrium").expect("atrium design");
+        let layout = LayoutState {
+            tree_width: atrium.tree_width,
+            editor_height: atrium.editor_height,
+            compact: atrium.compact,
+            ..Default::default()
+        };
+        assert_eq!(
+            active("atrium", &layout, atrium.zebra, true, true).map(|d| d.name),
+            Some("atrium")
+        );
+        assert!(active("atrium", &layout, false, true, true).is_none());
+        assert!(active("atrium", &layout, atrium.zebra, false, true).is_none());
+        assert!(active("atrium", &layout, atrium.zebra, true, false).is_none());
+        let mut wrong_layout = layout;
+        wrong_layout.compact = !atrium.compact;
+        assert!(active("atrium", &wrong_layout, atrium.zebra, true, true).is_none());
+        assert!(active("beacon", &layout, atrium.zebra, true, true).is_none());
     }
 }

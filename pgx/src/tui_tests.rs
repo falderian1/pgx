@@ -3387,9 +3387,42 @@ fn visual_design_directions_render_distinct_surfaces() {
         assert_eq!(h.app.grid.zebra, design.zebra);
         assert_eq!(h.app.grid.show_rownums, design.row_numbers);
         assert_eq!(h.app.casual_editing, design.casual);
+        assert_eq!(h.app.layout.compact, design.compact);
+        assert_eq!(h.rects().hint.height, if design.compact { 0 } else { 1 });
+        assert_eq!(h.app.theme.chrome, design.chrome);
+        assert_eq!(h.app.theme.border_type(), design.theme().border_type());
+        let corner = h.rects().editor;
+        let expected = match design.chrome {
+            "rounded" => "╭",
+            "double" => "╔",
+            _ => "┌",
+        };
+        assert_eq!(h.cell(corner.x, corner.y).symbol(), expected);
         assert!(h.has_colors(theme.on_status(), theme.status()));
         h.snap(&format!("golden_design_{}_80x24", design.name));
     }
+}
+
+#[test]
+fn visual_design_picker_previews_at_standard_and_tiny_sizes() {
+    let open_picker = |down: bool| {
+        let mut app = database_app();
+        app.reduce(Action::SetMode(Mode::Command));
+        for ch in "designs".chars() {
+            app.reduce(Action::CommandInsert(ch));
+        }
+        app.reduce(Action::CommandSubmit);
+        if down {
+            app.reduce(Action::PickerMove(true));
+        }
+        app
+    };
+    let h = Harness::new(open_picker(true), 80, 24);
+    assert_eq!(h.app.picker_mode, crate::action::PickerMode::Designs);
+    assert_eq!(h.app.theme_name, "atrium");
+    h.snap("golden_design_picker_80x24");
+    let h = Harness::new(open_picker(false), 20, 8);
+    h.snap("golden_tiny_design_picker_20x8");
 }
 
 #[test]

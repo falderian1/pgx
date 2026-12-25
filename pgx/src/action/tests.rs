@@ -195,6 +195,7 @@ fn design_command_applies_full_preset_and_persists() {
     assert!(!state.grid.zebra);
     assert!(!state.grid.show_rownums);
     assert!(!state.casual_editing);
+    assert!(!state.layout.compact);
     assert!(state.status_message.contains("design: velvet"));
     let saved = crate::config::Config::load_from_path(&path);
     assert_eq!(saved.theme, "velvet");
@@ -203,6 +204,7 @@ fn design_command_applies_full_preset_and_persists() {
     assert!(!saved.zebra);
     assert!(!saved.row_numbers);
     assert!(!saved.casual);
+    assert!(!saved.compact);
 
     state.reduce(Action::SetMode(Mode::Command));
     for ch in "design atrium".chars() {
@@ -224,6 +226,69 @@ fn design_command_applies_full_preset_and_persists() {
     }
     state.reduce(Action::CommandSubmit);
     assert!(state.status_message.contains("unknown design: nope"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn design_picker_previews_applies_and_cancels() {
+    let dir = std::env::temp_dir().join(format!(
+        "pgx-design-picker-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let path = dir.join("pgx").join("config.toml");
+    let mut state = AppState {
+        config_path: Some(path.clone()),
+        ..AppState::default()
+    };
+    let original_theme = state.theme_name.clone();
+    let original_layout = (state.layout.tree_width, state.layout.editor_height);
+    let original_casual = state.casual_editing;
+    let original_compact = state.layout.compact;
+    state.reduce(Action::SetMode(Mode::Command));
+    for ch in "design".chars() {
+        state.reduce(Action::CommandInsert(ch));
+    }
+    state.reduce(Action::CommandSubmit);
+    assert!(state.picker.open);
+    assert_eq!(state.picker_mode, PickerMode::Designs);
+    assert!(state.design_preview_original.is_some());
+    state.reduce(Action::PickerMove(true));
+    assert_eq!(state.theme_name, "atrium");
+    assert_eq!(state.layout.tree_width, 0.24);
+    assert!(state.grid.zebra);
+    assert!(!state.layout.compact);
+    assert!(state.status_message.contains("preview design: atrium"));
+    assert!(!path.exists());
+    state.reduce(Action::PickerMove(false));
+    assert_eq!(state.theme_name, "beacon");
+    assert!(state.layout.compact);
+    state.reduce(Action::PickerCancel);
+    assert_eq!(state.theme_name, original_theme);
+    assert_eq!(
+        (state.layout.tree_width, state.layout.editor_height),
+        original_layout
+    );
+    assert_eq!(state.casual_editing, original_casual);
+    assert_eq!(state.layout.compact, original_compact);
+    assert!(state.design_preview_original.is_none());
+    assert!(!state.picker.open);
+
+    state.reduce(Action::SetMode(Mode::Command));
+    for ch in "designs".chars() {
+        state.reduce(Action::CommandInsert(ch));
+    }
+    state.reduce(Action::CommandSubmit);
+    assert_eq!(state.picker_mode, PickerMode::Designs);
+    state.reduce(Action::PickerAccept);
+    assert_eq!(state.theme_name, "beacon");
+    assert_eq!(state.layout.tree_width, 0.16);
+    assert!(state.layout.compact);
+    assert!(!state.picker.open);
+    assert!(state.design_preview_original.is_none());
+    let saved = crate::config::Config::load_from_path(&path);
+    assert_eq!(saved.theme, "beacon");
+    assert!(saved.compact);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -253,6 +318,8 @@ fn settings_changes_persist_to_config_file() {
     state.reduce(Action::SettingsToggle);
     state.settings_selected = 7;
     state.reduce(Action::SettingsToggle);
+    state.settings_selected = 9;
+    state.reduce(Action::SettingsToggle);
     state.reduce(Action::SetTheme("nord".into()));
 
     let saved = crate::config::Config::load_from_path(&path);
@@ -264,6 +331,145 @@ fn settings_changes_persist_to_config_file() {
     assert_eq!(saved.zebra, state.grid.zebra);
     assert_eq!(saved.row_numbers, state.grid.show_rownums);
     assert_eq!(saved.casual, state.casual_editing);
+    assert_eq!(saved.compact, state.layout.compact);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_design_row_cycles_full_presets() {
+    let dir = std::env::temp_dir().join(format!(
+        "pgx-design-row-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let path = dir.join("pgx").join("config.toml");
+    let mut state = AppState {
+        config_path: Some(path.clone()),
+        ..AppState::default()
+    };
+    state.settings_selected = 8;
+    state.reduce(Action::SettingsToggle);
+    assert_eq!(state.theme_name, "beacon");
+    assert_eq!(state.layout.tree_width, 0.16);
+    assert!(state.layout.compact);
+    assert_eq!(crate::config::Config::load_from_path(&path).theme, "beacon");
+
+    state.reduce(Action::SettingsToggle);
+    assert_eq!(state.theme_name, "atrium");
+    assert!(state.grid.zebra);
+    assert!(!state.layout.compact);
+    assert_eq!(crate::config::Config::load_from_path(&path).theme, "atrium");
+
+    state.reduce(Action::SettingsToggle);
+    assert_eq!(state.theme_name, "velvet");
+    assert!(!state.casual_editing);
+    assert_eq!(crate::config::Config::load_from_path(&path).theme, "velvet");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn design_picker_selects_active_preset_only() {
+    let mut state = AppState::default();
+    let velvet = pgx_ui::design::get("velvet").expect("velvet design");
+    state.theme = velvet.theme();
+    state.theme_name = velvet.name.into();
+    velvet.apply_layout(&mut state.layout);
+    state.grid.zebra = velvet.zebra;
+    state.grid.show_rownums = velvet.row_numbers;
+    state.casual_editing = velvet.casual;
+    run_command(&mut state, "design");
+    assert_eq!(state.picker_mode, PickerMode::Designs);
+    assert_eq!(state.picker.selected, 2);
+    state.reduce(Action::PickerCancel);
+    state.layout.tree_width = 0.30;
+    run_command(&mut state, "designs");
+    assert_eq!(state.picker.selected, 0);
+    state.reduce(Action::PickerCancel);
+}
+
+#[test]
+fn set_command_handles_compact_and_chrome_settings() {
+    let dir = std::env::temp_dir().join(format!(
+        "pgx-set-design-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let path = dir.join("pgx").join("config.toml");
+    let mut state = AppState {
+        config_path: Some(path.clone()),
+        ..AppState::default()
+    };
+    run_command(&mut state, "set compact on");
+    assert!(state.layout.compact);
+    assert!(state.status_message.contains("compact density: on"));
+    assert!(crate::config::Config::load_from_path(&path).compact);
+    run_command(&mut state, "set compact-density off");
+    assert!(!state.layout.compact);
+    assert!(!crate::config::Config::load_from_path(&path).compact);
+
+    run_command(&mut state, "set chrome rounded");
+    assert_eq!(state.theme_name, "custom");
+    assert_eq!(state.theme.component("chrome"), Some("rounded"));
+    assert!(state.status_message.contains("chrome: rounded"));
+    let saved = crate::config::Config::load_from_path(&path);
+    assert_eq!(
+        saved
+            .custom_theme
+            .and_then(|theme| theme.component("chrome").map(str::to_owned)),
+        Some("rounded".into())
+    );
+    run_command(&mut state, "set chrome bogus");
+    assert!(state.status_message.contains("unknown chrome: bogus"));
+    assert_eq!(state.theme.component("chrome"), Some("rounded"));
+    run_command(&mut state, "set chrome");
+    assert!(state.status_message.contains("usage: :set chrome"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_theme_survives_design_preview_apply_and_return() {
+    let dir = std::env::temp_dir().join(format!(
+        "pgx-design-custom-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let path = dir.join("pgx").join("config.toml");
+    let mut state = AppState {
+        config_path: Some(path.clone()),
+        ..AppState::default()
+    };
+    run_command(&mut state, "set chrome double");
+    assert_eq!(state.theme_name, "custom");
+    assert_eq!(state.theme.component("chrome"), Some("double"));
+
+    run_command(&mut state, "designs");
+    assert_eq!(state.picker_mode, PickerMode::Designs);
+    assert_eq!(state.picker.selected, 0);
+    state.reduce(Action::PickerMove(true));
+    assert_eq!(state.theme_name, "atrium");
+    assert_eq!(state.theme.component("chrome"), Some("rounded"));
+    state.reduce(Action::PickerCancel);
+    assert_eq!(state.theme_name, "custom");
+    assert_eq!(state.theme.component("chrome"), Some("double"));
+    assert!(state.design_preview_original.is_none());
+
+    run_command(&mut state, "design atrium");
+    assert_eq!(state.theme_name, "atrium");
+    assert_eq!(state.theme.component("chrome"), Some("rounded"));
+    let saved = crate::config::Config::load_from_path(&path);
+    assert_eq!(saved.theme, "atrium");
+    assert_eq!(
+        saved
+            .custom_theme
+            .as_ref()
+            .and_then(|theme| theme.component("chrome")),
+        Some("double")
+    );
+
+    run_command(&mut state, "theme custom");
+    assert_eq!(state.theme_name, "custom");
+    assert_eq!(state.theme.component("chrome"), Some("double"));
+    assert_eq!(crate::config::Config::load_from_path(&path).theme, "custom");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

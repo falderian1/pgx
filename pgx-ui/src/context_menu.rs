@@ -106,6 +106,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, menu: &ContextMenu, theme: &The
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_type(theme.border_type())
             .border_style(Style::new().fg(theme.accent()))
             .style(Style::new().fg(theme.foreground()).bg(theme.background())),
     );

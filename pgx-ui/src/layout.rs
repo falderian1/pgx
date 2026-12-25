@@ -37,6 +37,8 @@ pub struct LayoutState {
     pub editor_height: f32,
     /// Temporarily show only the focused SQL pane; cleared on page switch.
     pub maximized: Option<Pane>,
+    /// Hide the contextual hint bar to give the work area an extra row.
+    pub compact: bool,
 }
 
 impl Default for LayoutState {
@@ -45,6 +47,7 @@ impl Default for LayoutState {
             tree_width: 0.20,
             editor_height: 0.50,
             maximized: None,
+            compact: false,
         }
     }
 }
@@ -71,12 +74,13 @@ pub struct LayoutRects {
 /// Split the terminal VS Code-style: page tabs on top, sidebar + stacked editor/results,
 /// then hint, status bar and command line.
 pub fn compute(area: Rect, state: &LayoutState) -> LayoutRects {
+    let hint_height = if state.compact { 0 } else { 1 };
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
             Constraint::Min(3),
-            Constraint::Length(1),
+            Constraint::Length(hint_height),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -234,6 +238,23 @@ mod tests {
         assert_eq!(rects.hint.height, 1);
         assert_eq!(rects.status.height, 1);
         assert_eq!(rects.command.height, 1);
+    }
+
+    #[test]
+    fn compact_hides_hint_and_expands_the_work_area() {
+        let area = Rect::new(0, 0, 100, 40);
+        let normal = compute(area, &LayoutState::default());
+        let compact = compute(
+            area,
+            &LayoutState {
+                compact: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(compact.hint.height, 0);
+        assert_eq!(compact.main.height, normal.main.height + 1);
+        assert_eq!(compact.status.height, 1);
+        assert_eq!(compact.command.height, 1);
     }
 
     #[test]

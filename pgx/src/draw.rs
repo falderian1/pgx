@@ -146,6 +146,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &AppState) {
                 };
                 let block = Block::default()
                     .borders(Borders::ALL)
+                    .border_type(theme.border_type())
                     .title(format!(
                         "messages · {} notifications · {} toasts",
                         state.notifications.len(),
@@ -306,6 +307,15 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &AppState) {
         }
         pgx_ui::pages::Page::Settings => {
             let content = pgx_ui::layout::content_area(&rects);
+            let design = pgx_ui::design::active(
+                &state.theme_name,
+                &state.layout,
+                state.grid.zebra,
+                state.grid.show_rownums,
+                state.casual_editing,
+            )
+            .map(|design| design.name)
+            .unwrap_or("custom");
             pgx_ui::pages::render_settings(
                 frame,
                 content,
@@ -318,6 +328,8 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &AppState) {
                     zebra: state.grid.zebra,
                     row_numbers: state.grid.show_rownums,
                     casual: state.casual_editing,
+                    design,
+                    compact: state.layout.compact,
                     selected: state.settings_selected,
                 },
                 true,
@@ -581,6 +593,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &AppState) {
         .block(
             ratatui::widgets::Block::default()
                 .borders(ratatui::widgets::Borders::ALL)
+                .border_type(theme.border_type())
                 .border_style(Style::new().fg(theme.accent()))
                 .style(Style::new().bg(theme.background())),
         );
@@ -623,6 +636,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &AppState) {
         .block(
             ratatui::widgets::Block::default()
                 .borders(ratatui::widgets::Borders::ALL)
+                .border_type(theme.border_type())
                 .border_style(ratatui::style::Style::new().fg(theme.error()))
                 .style(ratatui::style::Style::new().bg(theme.background())),
         );

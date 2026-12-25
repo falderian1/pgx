@@ -4,7 +4,7 @@ expression: self.screen()
 ---
  pgx  Query  History  Connections  Settings  Schema      space menu · : commands
                                             ────────                            
-╭ ◆ schema graph  0 tables · 0 relations ──────────────────────────────────────╮
+┌ ◆ schema graph  0 tables · 0 relations ──────────────────────────────────────┐
 │ / filter tables & columns                                                    │
 │                                                                              │
 │                                                                              │
@@ -22,7 +22,7 @@ expression: self.screen()
 │                                                                              │
 │                                                                              │
 │                                                                              │
-╰──────────────────────────────────────────────────────────────────────────────╯
+└──────────────────────────────────────────────────────────────────────────────┘
  Tab select · hjkl pan · f fit · c scope · e labels · v layout · t tree …       
  NORMAL schema idle pgx@localhost:55432/pgx_test loading schema graph           
 :

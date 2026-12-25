@@ -46,6 +46,9 @@ pub struct Config {
     pub zebra: bool,
     pub row_numbers: bool,
     pub casual: bool,
+    /// Hide the contextual hint bar for dense layouts.
+    #[serde(default)]
+    pub compact: bool,
     /// Name of the last successfully used saved connection.
     pub last_connection: Option<String>,
     /// Persisted result-grid column widths keyed by normalized query hash.
@@ -76,6 +79,7 @@ impl Default for Config {
             zebra: false,
             row_numbers: false,
             casual: true,
+            compact: false,
             last_connection: None,
             column_widths: BTreeMap::new(),
             custom_theme: None,
@@ -149,7 +153,7 @@ mod tests {
     #[test]
     fn parses_new_settings_fields() {
         let config: Config = toml::from_str(
-            "confirm_dangerous = false\nread_only = true\nzebra = true\nrow_numbers = true\ncasual = false\n",
+            "confirm_dangerous = false\nread_only = true\nzebra = true\nrow_numbers = true\ncasual = false\ncompact = true\n",
         )
         .expect("valid config");
         assert!(!config.confirm_dangerous);
@@ -157,6 +161,7 @@ mod tests {
         assert!(config.zebra);
         assert!(config.row_numbers);
         assert!(!config.casual);
+        assert!(config.compact);
     }
 
     #[test]
@@ -176,6 +181,7 @@ mod tests {
             zebra: true,
             row_numbers: true,
             casual: true,
+            compact: true,
             last_connection: Some("dev".into()),
             column_widths: std::collections::BTreeMap::from([("abc".into(), vec![12, 20])]),
             custom_theme: Some(pgx_ui::theme::Theme::builtin("nord")),

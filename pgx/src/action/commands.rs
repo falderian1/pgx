@@ -87,6 +87,7 @@ impl AppState {
             "compare" | "compare-results" => self.compare_results(),
             "lineage" => self.reduce(Action::ShowLineage),
             "themes" | "theme-gallery" => self.reduce(Action::PickerOpenThemes),
+            "designs" | "design-gallery" => self.reduce(Action::PickerOpenDesigns),
             "run" => {
                 let whole = matches!(parts.next(), Some("all") | Some("buffer"));
                 let confirm = self.pending_confirm.is_some();
@@ -372,12 +373,7 @@ impl AppState {
             "design" => {
                 let name = command["design".len()..].trim();
                 if name.is_empty() {
-                    let names = pgx_ui::design::DESIGNS
-                        .iter()
-                        .map(|design| format!("{} ({})", design.name, design.summary))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    self.status_message = format!("designs: {names}");
+                    self.reduce(Action::PickerOpenDesigns);
                 } else {
                     self.apply_design(name);
                 }
@@ -487,6 +483,33 @@ impl AppState {
                         self.syntax_hints = false;
                         self.status_message = "syntax hints: off".into();
                         self.persist_settings();
+                    }
+                    ("compact" | "compact-density", "on" | "true" | "1") => {
+                        self.layout.compact = true;
+                        self.status_message = "compact density: on".into();
+                        self.persist_settings();
+                    }
+                    ("compact" | "compact-density", "off" | "false" | "0") => {
+                        self.layout.compact = false;
+                        self.status_message = "compact density: off".into();
+                        self.persist_settings();
+                    }
+                    ("chrome", value @ ("plain" | "rounded" | "double" | "thick")) => {
+                        let mut theme = self.theme.clone();
+                        theme.chrome = value.to_owned();
+                        self.theme = theme.clone();
+                        self.custom_theme = Some(theme);
+                        self.theme_name = "custom".into();
+                        self.status_message = format!("chrome: {value}");
+                        self.persist_settings();
+                    }
+                    ("chrome", "") => {
+                        self.status_message =
+                            "usage: :set chrome plain|rounded|double|thick".into();
+                    }
+                    ("chrome", value) => {
+                        self.status_message =
+                            format!("unknown chrome: {value} (plain|rounded|double|thick)");
                     }
                     ("", _) => self.status_message = "usage: :set <key> <value>".into(),
                     (key, "") => self.status_message = format!("usage: :set {key} <value>"),

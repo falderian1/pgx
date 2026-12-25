@@ -432,6 +432,10 @@ impl AppState {
                 self.open_themes_picker();
                 None
             }
+            Action::PickerOpenDesigns => {
+                self.open_designs_picker();
+                None
+            }
             Action::PickerOpenRecentFiles => {
                 self.open_recent_files_picker();
                 None

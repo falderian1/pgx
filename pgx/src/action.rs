@@ -347,6 +347,7 @@ pub enum Action {
     PickerOpenPlans,
     PickerOpenPinned,
     PickerOpenThemes,
+    PickerOpenDesigns,
     PickerOpenRecentFiles,
     PickerOpenStartup,
     GridPinResult,
@@ -592,6 +593,7 @@ pub struct AppState {
     pub column_widths: BTreeMap<String, Vec<usize>>,
     pub custom_theme: Option<pgx_ui::theme::Theme>,
     pub theme_preview_original: Option<String>,
+    pub design_preview_original: Option<DesignPreviewOriginal>,
     pub sessions: BTreeMap<String, SessionSnapshot>,
     pub recent_export_dirs: Vec<String>,
     pub recent_files: Vec<String>,
@@ -690,7 +692,21 @@ pub enum PickerMode {
     Plans,
     PinnedResults,
     Themes,
+    Designs,
     RecentFiles,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesignPreviewOriginal {
+    theme: pgx_ui::theme::Theme,
+    theme_name: String,
+    tree_width: f32,
+    editor_height: f32,
+    maximized: Option<Pane>,
+    compact: bool,
+    zebra: bool,
+    show_rownums: bool,
+    casual_editing: bool,
 }
 
 fn binding_scope(id: &str) -> &str {
@@ -774,6 +790,7 @@ impl Default for AppState {
             column_widths: BTreeMap::new(),
             custom_theme: None,
             theme_preview_original: None,
+            design_preview_original: None,
             sessions: BTreeMap::new(),
             recent_export_dirs: Vec::new(),
             recent_files: Vec::new(),
@@ -1863,11 +1880,32 @@ impl AppState {
                     if self.casual_editing { "on" } else { "off" }
                 );
             }
+            8 => {
+                let designs = pgx_ui::design::DESIGNS;
+                let index = pgx_ui::design::active(
+                    &self.theme_name,
+                    &self.layout,
+                    self.grid.zebra,
+                    self.grid.show_rownums,
+                    self.casual_editing,
+                )
+                .and_then(|active| designs.iter().position(|design| design.name == active.name))
+                .map(|index| (index + 1) % designs.len())
+                .unwrap_or(0);
+                self.apply_design(designs[index].name);
+            }
+            9 => {
+                self.layout.compact = !self.layout.compact;
+                self.status_message = format!(
+                    "compact density: {}",
+                    if self.layout.compact { "on" } else { "off" }
+                );
+            }
             _ => {
                 self.status_message = "h/l to adjust".into();
             }
         }
-        if matches!(self.settings_selected, 0 | 3 | 4 | 5 | 6 | 7) {
+        if matches!(self.settings_selected, 0 | 3 | 4 | 5 | 6 | 7 | 9) {
             self.persist_settings();
         }
     }
@@ -1882,6 +1920,7 @@ impl AppState {
             zebra: self.grid.zebra,
             row_numbers: self.grid.show_rownums,
             casual: self.casual_editing,
+            compact: self.layout.compact,
             last_connection: self.last_connection.clone(),
             column_widths: self.column_widths.clone(),
             custom_theme: self.custom_theme.clone(),
@@ -2078,17 +2117,42 @@ impl AppState {
             self.dirty = true;
             return;
         };
+        self.apply_design_preset(design, true);
+        self.status_message = format!("design: {} — {}", design.name, design.summary);
+        self.persist_settings();
+        self.dirty = true;
+    }
+
+    fn apply_design_preset(&mut self, design: &pgx_ui::design::Design, change_mode: bool) {
         self.theme = design.theme();
         self.theme_name = design.name.into();
         design.apply_layout(&mut self.layout);
         self.grid.zebra = design.zebra;
         self.grid.show_rownums = design.row_numbers;
         self.casual_editing = design.casual;
-        if !self.casual_editing {
+        if change_mode && !self.casual_editing {
             self.editor.set_mode(EditorMode::Normal);
         }
-        self.status_message = format!("design: {} — {}", design.name, design.summary);
-        self.persist_settings();
+    }
+
+    /// Preview a design direction inside the picker without persisting it.
+    fn preview_design(&mut self, design: &pgx_ui::design::Design) {
+        self.apply_design_preset(design, false);
+        self.status_message = format!("preview design: {} — {}", design.name, design.summary);
+        self.dirty = true;
+    }
+
+    fn restore_design_preview(&mut self, original: DesignPreviewOriginal) {
+        self.theme = original.theme;
+        self.theme_name = original.theme_name;
+        self.layout.tree_width = original.tree_width;
+        self.layout.editor_height = original.editor_height;
+        self.layout.maximized = original.maximized;
+        self.layout.compact = original.compact;
+        self.grid.zebra = original.zebra;
+        self.grid.show_rownums = original.show_rownums;
+        self.casual_editing = original.casual_editing;
+        self.status_message = "design preview cancelled".into();
         self.dirty = true;
     }
 

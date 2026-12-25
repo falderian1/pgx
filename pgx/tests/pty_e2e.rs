@@ -42,7 +42,8 @@ struct Session {
     parser: vt100::Parser,
     rx: Receiver<Vec<u8>>,
     raw: Vec<u8>,
-    _home: TempHome,
+    home_path: PathBuf,
+    _home: Option<TempHome>,
     exited: bool,
 }
 
@@ -65,6 +66,28 @@ impl Session {
         extra_env: &[(&str, String)],
     ) -> Self {
         let home = TempHome::new(tag);
+        let mut session = Self::spawn_in(&home, cols, rows, args, extra_env);
+        session._home = Some(home);
+        session
+    }
+
+    fn spawn_with_home(home: &TempHome, cols: u16, rows: u16) -> Self {
+        Self::spawn_in(
+            home,
+            cols,
+            rows,
+            &["postgres://pgx:pgx@127.0.0.1:1/pgx_test"],
+            &[],
+        )
+    }
+
+    fn spawn_in(
+        home: &TempHome,
+        cols: u16,
+        rows: u16,
+        args: &[&str],
+        extra_env: &[(&str, String)],
+    ) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows,
@@ -119,7 +142,8 @@ impl Session {
             parser: vt100::Parser::new(rows, cols, 0),
             rx,
             raw: Vec::new(),
-            _home: home,
+            home_path: home.path.clone(),
+            _home: None,
             exited: false,
         }
     }
@@ -144,6 +168,13 @@ impl Session {
 
     fn screen(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.home_path
+            .join("config")
+            .join("pgx")
+            .join("config.toml")
     }
 
     /// Read until the screen has been stable for about 80 ms.
@@ -598,4 +629,139 @@ fn pty_live_cli_file_and_read_only_execution() {
     );
     let text = String::from_utf8_lossy(&s.raw);
     assert!(text.contains("on"), "read-only setting not on: {text}");
+}
+
+#[test]
+fn pty_design_picker_previews_persists_and_restores() {
+    let mut s = Session::spawn("design-picker", 100, 30);
+    s.wait_for("No results", Duration::from_secs(5));
+
+    s.send("\x10");
+    s.send("designs");
+    s.send("\r");
+    s.wait_for("designs:", Duration::from_secs(2));
+    assert!(
+        s.screen().contains("Beacon"),
+        "missing Beacon:\n{}",
+        s.screen()
+    );
+    s.send("\x1b[B");
+    s.wait_for("preview design: atrium", Duration::from_secs(2));
+    assert!(
+        s.screen().contains('╭'),
+        "Atrium should use rounded chrome:\n{}",
+        s.screen()
+    );
+    assert!(!s.config_path().exists(), "preview must not persist config");
+    s.send("\x1b");
+    s.wait_for("design preview cancelled", Duration::from_secs(2));
+    assert!(
+        s.screen().contains('┌'),
+        "Esc should restore plain chrome:\n{}",
+        s.screen()
+    );
+    assert!(
+        !s.screen().contains('╭'),
+        "rounded chrome leaked after cancel"
+    );
+    assert!(!s.config_path().exists(), "cancel must not persist config");
+
+    s.send("\x10");
+    s.send("design");
+    s.send("\r");
+    s.wait_for("designs:", Duration::from_secs(2));
+    s.send("\x1b[B");
+    s.wait_for("preview design: atrium", Duration::from_secs(2));
+    s.send("\r");
+    s.wait_for("design: atrium", Duration::from_secs(2));
+    let config = fs::read_to_string(s.config_path()).expect("atrium config written");
+    assert!(config.contains("theme = \"atrium\""), "config:\n{config}");
+    assert!(
+        s.screen().contains('╭'),
+        "Atrium chrome not applied:\n{}",
+        s.screen()
+    );
+
+    s.send("\x10");
+    s.send("designs");
+    s.send("\r");
+    s.wait_for("designs:", Duration::from_secs(2));
+    s.send("\x1b[A");
+    s.wait_for("preview design: beacon", Duration::from_secs(2));
+    s.send("\r");
+    s.wait_for("design: beacon", Duration::from_secs(2));
+    let config = fs::read_to_string(s.config_path()).expect("beacon config written");
+    assert!(config.contains("theme = \"beacon\""), "config:\n{config}");
+    assert!(config.contains("compact = true"), "config:\n{config}");
+    assert!(
+        !s.screen().contains('╭'),
+        "Beacon should not use rounded chrome:\n{}",
+        s.screen()
+    );
+
+    s.send("\x03");
+    let status = s.wait_exit(Duration::from_secs(3));
+    assert!(
+        status.success(),
+        "design test should exit cleanly: {status:?}"
+    );
+}
+
+#[test]
+fn pty_design_restores_after_restart() {
+    let home = TempHome::new("design-restart");
+    {
+        let mut s = Session::spawn_with_home(&home, 100, 30);
+        s.wait_for("No results", Duration::from_secs(5));
+        s.send("\x10");
+        s.send("designs");
+        s.send("\r");
+        s.wait_for("designs:", Duration::from_secs(2));
+        s.send("\x1b[B");
+        s.wait_for("preview design: atrium", Duration::from_secs(2));
+        s.send("\r");
+        s.wait_for("design: atrium", Duration::from_secs(2));
+        assert!(
+            s.screen().contains('╭'),
+            "Atrium chrome missing:\n{}",
+            s.screen()
+        );
+        s.send("\x03");
+        assert!(s.wait_exit(Duration::from_secs(3)).success());
+        let config = fs::read_to_string(s.config_path()).expect("config saved");
+        assert!(config.contains("theme = \"atrium\""), "config:\n{config}");
+    }
+    {
+        let mut s = Session::spawn_with_home(&home, 100, 30);
+        s.wait_for("No results", Duration::from_secs(5));
+        assert!(
+            s.screen().contains('╭'),
+            "Atrium chrome not restored after restart:\n{}",
+            s.screen()
+        );
+        s.send("\x10");
+        s.send("designs");
+        s.send("\r");
+        s.wait_for("designs:", Duration::from_secs(2));
+        s.send("\x1b[A");
+        s.wait_for("preview design: beacon", Duration::from_secs(2));
+        s.send("\r");
+        s.wait_for("design: beacon", Duration::from_secs(2));
+        assert!(!s.screen().contains('╭'), "Beacon chrome should be plain");
+        s.send("\x03");
+        assert!(s.wait_exit(Duration::from_secs(3)).success());
+        let config = fs::read_to_string(s.config_path()).expect("config saved");
+        assert!(config.contains("theme = \"beacon\""), "config:\n{config}");
+        assert!(config.contains("compact = true"), "config:\n{config}");
+    }
+    {
+        let mut s = Session::spawn_with_home(&home, 100, 30);
+        s.wait_for("No results", Duration::from_secs(5));
+        assert!(s.screen().contains('┌'), "Beacon plain chrome missing");
+        assert!(!s.screen().contains('╭'), "Beacon should not be rounded");
+        let config = fs::read_to_string(s.config_path()).expect("config readable");
+        assert!(config.contains("compact = true"), "config:\n{config}");
+        s.send("\x03");
+        assert!(s.wait_exit(Duration::from_secs(3)).success());
+    }
 }

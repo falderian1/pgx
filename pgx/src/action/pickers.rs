@@ -139,6 +139,7 @@ impl AppState {
                 hint: "Enter".into(),
             })
             .collect();
+        self.design_preview_original = None;
         self.theme_preview_original = Some(self.theme_name.clone());
         self.picker.set_items(items, "themes");
         if let Some(position) = self
@@ -151,6 +152,65 @@ impl AppState {
         }
         self.picker.open = true;
         self.picker_mode = PickerMode::Themes;
+        self.dirty = true;
+    }
+
+    pub(super) fn open_designs_picker(&mut self) {
+        let items: Vec<PickerItem> = pgx_ui::design::DESIGNS
+            .iter()
+            .map(|design| PickerItem {
+                label: design.label.to_owned(),
+                value: design.name.to_owned(),
+                preview: format!(
+                    "{} · {} chrome · sidebar {:.0}% · editor {:.0}% · zebra {} · row numbers {} · {} · {}",
+                    design.summary,
+                    design.chrome,
+                    design.tree_width * 100.0,
+                    design.editor_height * 100.0,
+                    if design.zebra { "on" } else { "off" },
+                    if design.row_numbers { "on" } else { "off" },
+                    if design.compact {
+                        "compact hints off"
+                    } else {
+                        "hint bar on"
+                    },
+                    if design.casual {
+                        "casual editing"
+                    } else {
+                        "Helix Normal mode"
+                    }
+                ),
+                hint: "Enter".into(),
+            })
+            .collect();
+        self.theme_preview_original = None;
+        self.design_preview_original = Some(crate::action::DesignPreviewOriginal {
+            theme: self.theme.clone(),
+            theme_name: self.theme_name.clone(),
+            tree_width: self.layout.tree_width,
+            editor_height: self.layout.editor_height,
+            maximized: self.layout.maximized,
+            compact: self.layout.compact,
+            zebra: self.grid.zebra,
+            show_rownums: self.grid.show_rownums,
+            casual_editing: self.casual_editing,
+        });
+        self.picker.set_items(items, "designs");
+        let active = pgx_ui::design::active(
+            &self.theme_name,
+            &self.layout,
+            self.grid.zebra,
+            self.grid.show_rownums,
+            self.casual_editing,
+        )
+        .map(|design| design.name);
+        if let Some(position) =
+            active.and_then(|name| self.picker.items.iter().position(|item| item.value == name))
+        {
+            self.picker.selected = position;
+        }
+        self.picker.open = true;
+        self.picker_mode = PickerMode::Designs;
         self.dirty = true;
     }
 

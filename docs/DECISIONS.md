@@ -157,6 +157,7 @@ Append one line per non-obvious choice. Format: `YYYY-MM-DD — area — decisio
 
 - Run keys: `Alt-Enter` / `<space>r` (§11 item 3, resolved above).
 - Themes: built-in themes only, no importer (§11 item 4, resolved above).
+- Design directions: three complete selectable presets (`beacon`, `atrium`, `velvet`) span palette, chrome borders, panel proportions, grid density, compact hint layout and editing mode; applied via `:design <name>`, live `:designs` picker or Settings, with every field remaining individually editable and persisted. Existing palettes stay built-in for compatibility. No new crates.
 
 ## Post-v1 scope decision
 

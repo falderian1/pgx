@@ -41,6 +41,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, prefix: &[Key], keymap: &Keymap
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_type(theme.border_type())
             .title(title)
             .style(Style::new().fg(theme.foreground()).bg(theme.background()))
             .border_style(Style::new().fg(theme.accent())),
@@ -103,6 +104,7 @@ pub fn render_space(frame: &mut Frame<'_>, area: Rect, keymap: &GlobalKeymap, th
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_type(theme.border_type())
             .title("space · Ctrl-Space while typing")
             .style(Style::new().fg(theme.foreground()).bg(theme.background()))
             .border_style(Style::new().fg(theme.accent())),

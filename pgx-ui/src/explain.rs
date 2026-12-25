@@ -134,6 +134,7 @@ pub fn render_scrolled(
     let widget = Paragraph::new(rows).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_type(theme.border_type())
             .title(title)
             .border_style(Style::new().fg(theme.accent()))
             .style(Style::new().fg(theme.foreground()).bg(theme.background())),

@@ -2,7 +2,7 @@
 source: pgx-ui/src/schema_map.rs
 expression: rendered
 ---
-╭ ◆ schema graph  2 tables · 1 relation ─────────────────────────────────────────────────╮
+┌ ◆ schema graph  2 tables · 1 relation ─────────────────────────────────────────────────┐
 │ / filter tables & columns     public.orders · 3 cols · 1 rel · zoom 0 · all · layered  │
 │                                                                                        │
 │                                                                                        │
@@ -25,4 +25,4 @@ expression: rendered
 │                                                                                        │
 │                                                                                        │
 │                                                                                        │
-╰────────────────────────────────────────────────────────────────────────────────────────╯
+└────────────────────────────────────────────────────────────────────────────────────────┘

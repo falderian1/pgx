@@ -4,8 +4,8 @@ expression: self.screen()
 ---
  pgx  Query  History  Connections  Settings  Schema      space menu · : commands
      ───────                                                                    
-┌schema───────────┐ ▌ buffer 1  +                                               
-│                 │┌editor─────────────────────────────────────────────────────┐
+╭schema───────────╮ ▌ buffer 1  +                                               
+│                 │╭editor─────────────────────────────────────────────────────╮
 │                 ││  1 -- pgx                                                 │
 │                 ││  2 select 1;                                              │
 │                 ││  3                                                        │
@@ -13,16 +13,16 @@ expression: self.screen()
 │                 ││                                                           │
 │                 ││                                                           │
 │                 ││                                                           │
-│                 │└───────────────────────────────────────────────────────────┘
+│                 │╰───────────────────────────────────────────────────────────╯
 │                 │▌DATA  MESSAGES                                 3 rows · 7 ms
-│                 │┌results────────────────────────────────────────────────────┐
+│                 │╭results────────────────────────────────────────────────────╮
 │                 ││── result 1 · 3 rows ──                                    │
 │                 ││ # │  id name   note                                       │
 │                 ││ 1 │   1 Ada    {"role":"admin","active":true}             │
 │                 ││ 2 │   2 Grace  null                                       │
 │                 ││ 3 │   3 Linus  日本語                                     │
 │                 ││                                                           │
-└─────────────────┘└───────────────────────────────────────────────────────────┘
+╰─────────────────╯╰───────────────────────────────────────────────────────────╯
  i / Enter edit · arrows/hjkl move · Shift←→ scroll · Space menu …              
  CASUAL editor idle pgx@localhost:55432/pgx_test design: at…  Ln 3, Col 1 · SQL 
 :

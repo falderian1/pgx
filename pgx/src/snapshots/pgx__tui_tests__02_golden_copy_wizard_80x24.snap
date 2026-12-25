@@ -13,11 +13,11 @@ expression: self.screen()
 ││  path: export.csv▌                                                         ││
 ││  columns (optional mapping): ▌                                             ││
 ││preview:                                                                    ││
-││mapping: id, name, note → table columns (auto)                              │┘
-││file columns (3): id, name, note                                            │s
-││row: 1,Ada,"{""role"":""admin"",""active"":true}"                           │┐
-││row: 2,Grace,                                                               ││
-││row: 3,Linus,日本語                                                         ││
+││mapping: detail → table columns (auto)                                      │┘
+││file columns (1): detail                                                    │s
+││row: "Table ""public.users"""                                               │┐
+││row: Columns:                                                               ││
+││row:  id integer                                                            ││
 ││                                                                            ││
 ││                                                                            ││
 ││                                                                            ││

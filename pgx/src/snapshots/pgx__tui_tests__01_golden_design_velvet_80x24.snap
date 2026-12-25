@@ -4,25 +4,25 @@ expression: self.screen()
 ---
  pgx  Query  History  Connections  Settings  Schema      space menu · : commands
      ───────                                                                    
-┌schema──────────┐ ▌ buffer 1  +                                                
-│                │┌editor──────────────────────────────────────────────────────┐
-│                ││  1 -- pgx                                                  │
-│                ││  2 select 1;                                               │
-│                ││  3                                                         │
-│                ││                                                            │
-│                ││                                                            │
-│                ││                                                            │
-│                ││                                                            │
-│                ││                                                            │
-│                │└────────────────────────────────────────────────────────────┘
-│                │▌DATA  MESSAGES                                  3 rows · 7 ms
-│                │┌results─────────────────────────────────────────────────────┐
-│                ││── result 1 · 3 rows ──                                     │
-│                ││  id name   note                                            │
-│                ││   1 Ada    {"role":"admin","active":true}                  │
-│                ││   2 Grace  null                                            │
-│                ││   3 Linus  日本語                                          │
-└────────────────┘└────────────────────────────────────────────────────────────┘
+╔schema══════════╗ ▌ buffer 1  +                                                
+║                ║╔editor══════════════════════════════════════════════════════╗
+║                ║║  1 -- pgx                                                  ║
+║                ║║  2 select 1;                                               ║
+║                ║║  3                                                         ║
+║                ║║                                                            ║
+║                ║║                                                            ║
+║                ║║                                                            ║
+║                ║║                                                            ║
+║                ║║                                                            ║
+║                ║╚════════════════════════════════════════════════════════════╝
+║                ║▌DATA  MESSAGES                                  3 rows · 7 ms
+║                ║╔results═════════════════════════════════════════════════════╗
+║                ║║── result 1 · 3 rows ──                                     ║
+║                ║║  id name   note                                            ║
+║                ║║   1 Ada    {"role":"admin","active":true}                  ║
+║                ║║   2 Grace  null                                            ║
+║                ║║   3 Linus  日本語                                          ║
+╚════════════════╝╚════════════════════════════════════════════════════════════╝
  i insert · Alt-Enter run · Space menu · : command · / search · Shift←→ scroll …
  NORMAL editor idle pgx@localhost:55432/pgx_test design: ve…  Ln 3, Col 1 · SQL 
 :

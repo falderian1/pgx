@@ -9,7 +9,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear},
+    widgets::{Block, Borders, Clear},
 };
 use std::{
     cell::RefCell,
@@ -1057,7 +1057,7 @@ pub fn render(
     frame.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(theme.border_type())
         .title(title)
         .border_style(Style::new().fg(theme.border()))
         .style(Style::new().fg(theme.foreground()).bg(theme.background()));

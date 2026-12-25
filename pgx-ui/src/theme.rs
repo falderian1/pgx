@@ -1,4 +1,5 @@
 use ratatui::style::Color;
+use ratatui::widgets::BorderType;
 use serde::{Deserialize, Serialize};
 
 /// Theme stored as hex strings so it can come from TOML.
@@ -26,6 +27,8 @@ pub struct Theme {
     pub highlight: String,
     pub error: String,
     pub success: String,
+    /// Frame chrome: `plain`, `rounded`, `double` or `thick`.
+    pub chrome: String,
 }
 
 impl Default for Theme {
@@ -82,6 +85,7 @@ impl Theme {
             "highlight" => self.highlight.as_str(),
             "error" => self.error.as_str(),
             "success" => self.success.as_str(),
+            "chrome" => self.chrome.as_str(),
             _ => return None,
         })
     }
@@ -105,6 +109,7 @@ impl Theme {
             "highlight" => &mut self.highlight,
             "error" => &mut self.error,
             "success" => &mut self.success,
+            "chrome" => &mut self.chrome,
             _ => return false,
         };
         *slot = value.to_owned();
@@ -129,6 +134,7 @@ impl Theme {
             highlight: "#E5C07B".into(),
             error: "#F48771".into(),
             success: "#89D185".into(),
+            chrome: "plain".into(),
         }
     }
 
@@ -150,6 +156,7 @@ impl Theme {
             highlight: "#E9B44C".into(),
             error: "#D97062".into(),
             success: "#73C991".into(),
+            chrome: "plain".into(),
         }
     }
 
@@ -171,6 +178,7 @@ impl Theme {
             highlight: "#EBCB8B".into(),
             error: "#D98E96".into(),
             success: "#A3BE8C".into(),
+            chrome: "plain".into(),
         }
     }
 
@@ -192,6 +200,7 @@ impl Theme {
             highlight: "#E0AF68".into(),
             error: "#F7768E".into(),
             success: "#9ECE6A".into(),
+            chrome: "plain".into(),
         }
     }
 
@@ -213,6 +222,7 @@ impl Theme {
             highlight: "#F9E2AF".into(),
             error: "#F38BA8".into(),
             success: "#A6E3A1".into(),
+            chrome: "plain".into(),
         }
     }
 
@@ -234,6 +244,7 @@ impl Theme {
             highlight: "#F2B544".into(),
             error: "#F58A7A".into(),
             success: "#84D8A9".into(),
+            chrome: "plain".into(),
         }
     }
 
@@ -255,6 +266,7 @@ impl Theme {
             highlight: "#8A5A00".into(),
             error: "#B1231C".into(),
             success: "#1B6B43".into(),
+            chrome: "rounded".into(),
         }
     }
 
@@ -276,6 +288,7 @@ impl Theme {
             highlight: "#F4D36A".into(),
             error: "#FF6B81".into(),
             success: "#82E0B7".into(),
+            chrome: "double".into(),
         }
     }
 
@@ -300,11 +313,22 @@ impl Theme {
             highlight: "yellow".into(),
             error: "red".into(),
             success: "green".into(),
+            chrome: "plain".into(),
         }
     }
 
     pub fn foreground(&self) -> Color {
         self.color(&self.foreground)
+    }
+
+    /// Border glyph style for pane and overlay frames.
+    pub fn border_type(&self) -> BorderType {
+        match self.chrome.as_str() {
+            "rounded" => BorderType::Rounded,
+            "double" => BorderType::Double,
+            "thick" => BorderType::Thick,
+            _ => BorderType::Plain,
+        }
     }
 
     pub fn muted(&self) -> Color {
@@ -323,6 +347,11 @@ impl Theme {
     /// Text drawn on top of the status bar fill.
     pub fn on_status(&self) -> Color {
         readable_on(&self.status, Color::White)
+    }
+
+    /// Text drawn on top of a `success`-filled badge.
+    pub fn on_success(&self) -> Color {
+        readable_on(&self.success, Color::White)
     }
 
     /// Accent color safe for foreground text on both background and sidebar.
@@ -949,6 +978,11 @@ mod tests {
                 "{name}: status text contrast is {:.2}:1",
                 color_contrast(theme.on_status(), theme.status())
             );
+            assert!(
+                color_contrast(theme.on_success(), theme.success()) >= 4.5,
+                "{name}: success badge text contrast is {:.2}:1",
+                color_contrast(theme.on_success(), theme.success())
+            );
         }
     }
 
@@ -959,6 +993,15 @@ mod tests {
             assert_eq!(theme.on_accent(), Color::Black, "{name}");
             assert_eq!(theme.on_status(), Color::Black, "{name}");
         }
+    }
+
+    #[test]
+    fn dark_success_uses_light_ink_and_light_success_uses_dark_ink() {
+        assert_eq!(
+            Theme::builtin("atrium").on_success(),
+            Color::Rgb(255, 255, 255)
+        );
+        assert_eq!(Theme::builtin("beacon").on_success(), Color::Black);
     }
 
     #[test]
@@ -1102,5 +1145,23 @@ black = "#666666"
                 .unwrap_err()
                 .contains("invalid color")
         );
+    }
+
+    #[test]
+    fn chrome_component_round_trips_and_controls_border_type() {
+        use ratatui::widgets::BorderType;
+        let mut theme = Theme::default();
+        assert_eq!(theme.component("chrome"), Some("plain"));
+        assert_eq!(theme.border_type(), BorderType::Plain);
+        assert!(theme.set_component("chrome", "rounded"));
+        assert_eq!(theme.component("chrome"), Some("rounded"));
+        assert_eq!(theme.border_type(), BorderType::Rounded);
+        assert!(theme.set_component("chrome", "double"));
+        assert_eq!(theme.border_type(), BorderType::Double);
+        assert!(theme.set_component("chrome", "thick"));
+        assert_eq!(theme.border_type(), BorderType::Thick);
+        assert!(theme.set_component("chrome", "unexpected"));
+        assert_eq!(theme.border_type(), BorderType::Plain);
+        assert!(!theme.set_component("not_a_component", "x"));
     }
 }

@@ -21,7 +21,7 @@ expression: self.screen()
 │    sticky row-number gutter in the results grid                              │
 │  Casual editing          [ ] off                                             │
 │    type directly in the editor; off = Helix modal keymap                     │
-│                                                                              │
+│  Design                  custom                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
  j/k move · h/l adjust · Enter toggle · Esc back                                
  NORMAL settings idle pgx@localhost:55432/pgx_test 3 rows                       

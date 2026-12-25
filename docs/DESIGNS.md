@@ -1,11 +1,19 @@
 # pgx design directions
 
 Three complete TUI directions built from scratch for the query workbench. Each
-direction owns a palette, default panel proportions, grid density, and an
-editing mode preset. Pick one with `:design <name>`; a direction writes the
-existing persisted fields (theme, sidebar width, editor/results split, zebra
-stripes, row numbers, casual editing), so every setting stays individually
-adjustable afterward.
+direction owns a palette, border chrome shape, default panel proportions, grid
+density, compact-hint layout and an editing mode preset. Pick one with `:design
+<name>`, the `:designs` live preview picker, the command palette, or `:design`
+with no argument; a direction writes the existing persisted fields (theme,
+chrome, sidebar width, editor/results split, zebra stripes, row numbers,
+compact density, casual editing), so every setting stays individually
+adjustable afterward. Settings has Design and Compact density rows; Design reports `custom` until
+the palette and every preset field match one direction, and cycling it starts
+from Beacon when the current state is partial. `:set compact on|off` toggles
+the same row and `:set chrome plain|rounded|double|thick` updates the current
+palette as a custom theme.
+Moving in the picker previews the full direction; Enter applies and persists
+it, Esc restores the previous state.
 
 The old palettes remain available for compatibility. The three directions
 below are the recommended starting points.
@@ -27,7 +35,8 @@ large result sets without losing the connection status.
 
 **Layout.** Sidebar 16% / editor 42%. Narrow schema rail gives the results grid
 more horizontal room; row numbers stay on, zebra stripes stay off. Square,
-tight framing, no decorative whitespace.
+tight framing (plain borders), no decorative whitespace. Compact density hides
+the contextual hint bar and gives that row to the work area.
 
 ```
 ┌ pages ──────────────────────────────────────────────┐
@@ -40,7 +49,6 @@ tight framing, no decorative whitespace.
 │       │ Results | Output          3 rows · 4 ms     │
 │       │   #  id    name        created_at            │
 ├───────┴─────────────────────────────────────────────┤
-│ hints                                               │
 │ NORMAL  connection · idle · 3 rows                  │
 │ :                                                   │
 └─────────────────────────────────────────────────────┘
@@ -71,7 +79,8 @@ long reading sessions where dark chrome disappears into glare.
 - error `#B1231C`, success `#1B6B43`
 
 **Layout.** Sidebar 24% / editor 50%. Wider schema rail and zebra striping give
-rows a readable rhythm on bright backgrounds; row numbers stay on.
+rows a readable rhythm on bright backgrounds; row numbers stay on, with
+rounded chrome framing every pane. The hint bar stays visible for orientation.
 
 ```
 ┌ pages ──────────────────────────────────────────────┐
@@ -114,7 +123,8 @@ plans.
 
 **Layout.** Sidebar 22% / editor 58%. Editor-first split; zebra and row numbers
 off so result cells read as one continuous table. Focus lines are violet-coral
-rather than white.
+rather than white, with double-line chrome framing the writing surface. The
+hint bar stays visible.
 
 ```
 ┌ pages ──────────────────────────────────────────────┐

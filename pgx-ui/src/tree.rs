@@ -275,6 +275,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
     };
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(theme.border_type())
         .title(title)
         .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()).bg(theme.sidebar()));

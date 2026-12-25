@@ -624,8 +624,8 @@ fn rows_for_tab_impl(keymap: &Keymap, g: &GlobalHelp, tab: HelpTab) -> Vec<HelpR
                 "switch theme or open live gallery",
             ),
             row(
-                ":design <name>",
-                "apply a full design direction (beacon/atrium/velvet)",
+                ":design [name] | :designs",
+                "choose a design direction (beacon/atrium/velvet)",
             ),
             row(
                 ":set <key> <value>",
@@ -795,6 +795,7 @@ pub fn render_tab(
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_type(theme.border_type())
             .title(title)
             .style(Style::new().fg(theme.foreground()).bg(theme.background()))
             .border_style(Style::new().fg(theme.accent())),

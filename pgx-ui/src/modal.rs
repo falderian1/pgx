@@ -41,6 +41,7 @@ pub fn render(
     frame.render_widget(Clear, rect);
     let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(theme.border_type())
         .title(format!(" {title} "))
         .border_style(Style::new().fg(theme.accent()))
         .style(Style::new().fg(theme.foreground()).bg(theme.background()));

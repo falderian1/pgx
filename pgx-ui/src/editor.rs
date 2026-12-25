@@ -47,6 +47,7 @@ pub fn render(
     }
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(theme.border_type())
         .title(title)
         .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()).bg(theme.background()));
@@ -476,6 +477,7 @@ pub fn render_search_prompt_state(
     let title = if replacing { "replace" } else { "search" };
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(theme.border_type())
         .title(if regex {
             format!("{title} · regex")
         } else {

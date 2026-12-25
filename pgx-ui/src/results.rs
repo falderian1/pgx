@@ -703,7 +703,7 @@ pub fn render(
     let (borders, border_type) = match state.border {
         0 => (Borders::NONE, ratatui::widgets::BorderType::Plain),
         2 => (Borders::ALL, ratatui::widgets::BorderType::Double),
-        _ => (Borders::ALL, ratatui::widgets::BorderType::Plain),
+        _ => (Borders::ALL, theme.border_type()),
     };
     let inner = grid_inner(area, state.border);
     let selected_set = sets.get(active).or_else(|| sets.first());
@@ -1291,6 +1291,7 @@ pub fn render_inspector(
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(theme.border_type())
                 .title(title)
                 .border_style(Style::new().fg(theme.accent()))
                 .style(Style::new().fg(theme.foreground()).bg(theme.background())),
@@ -1469,6 +1470,21 @@ mod tests {
             render_inspector(frame, frame.area(), &set, &state, &Theme::default());
         });
         insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn inspector_uses_theme_chrome_border() {
+        let set = sample();
+        let mut state = GridState::default();
+        state.ensure_widths(3);
+        let velvet = render_to_string(40, 8, |frame| {
+            render_inspector(frame, frame.area(), &set, &state, &Theme::builtin("velvet"));
+        });
+        assert!(velvet.contains('╔'), "{velvet}");
+        let atrium = render_to_string(40, 8, |frame| {
+            render_inspector(frame, frame.area(), &set, &state, &Theme::builtin("atrium"));
+        });
+        assert!(atrium.contains('╭'), "{atrium}");
     }
 
     #[test]

@@ -22,7 +22,7 @@ expression: self.screen()
 │           ││                                                                 │
 │           ││── result 2 · 2 rows ──                                          │
 │           ││ # │   x y                                                       │
+│           ││ 1 │  10 ten                                                     │
 └───────────┘└─────────────────────────────────────────────────────────────────┘
- i / Enter edit · arrows/hjkl move · Shift←→ scroll · Space menu …              
  CASUAL editor idle pgx@localhost:55432/pgx_test design: be…  Ln 3, Col 1 · SQL 
 :

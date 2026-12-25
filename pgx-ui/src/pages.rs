@@ -178,6 +178,7 @@ fn block(title: &str, focused: bool, theme: &Theme) -> Block<'static> {
     };
     Block::default()
         .borders(Borders::ALL)
+        .border_type(theme.border_type())
         .title(title.to_owned())
         .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()).bg(theme.background()))
@@ -191,6 +192,7 @@ fn sidebar_block(title: &str, focused: bool, theme: &Theme) -> Block<'static> {
     };
     Block::default()
         .borders(Borders::ALL)
+        .border_type(theme.border_type())
         .title(title.to_owned())
         .border_style(Style::new().fg(border))
         .style(Style::new().fg(theme.foreground()).bg(theme.sidebar()))
@@ -315,7 +317,7 @@ pub fn panel_tab_at(area: Rect, x: u16, y: u16) -> Option<PanelTab> {
 
 // ---------------------------------------------------------------- settings
 
-pub const SETTING_COUNT: usize = 8;
+pub const SETTING_COUNT: usize = 10;
 
 pub fn setting_names() -> [&'static str; SETTING_COUNT] {
     [
@@ -327,6 +329,8 @@ pub fn setting_names() -> [&'static str; SETTING_COUNT] {
         "Zebra stripes",
         "Row numbers",
         "Casual editing",
+        "Design",
+        "Compact density",
     ]
 }
 
@@ -340,6 +344,8 @@ fn settings_rows(
     zebra: bool,
     row_numbers: bool,
     casual: bool,
+    design: &str,
+    compact: bool,
 ) -> Vec<(&'static str, String, &'static str)> {
     vec![
         (
@@ -387,6 +393,16 @@ fn settings_rows(
             if casual { "[x] on" } else { "[ ] off" }.into(),
             "type directly in the editor; off = Helix modal keymap",
         ),
+        (
+            "Design",
+            design.to_owned(),
+            "cycle beacon / atrium / velvet presets; :designs previews live",
+        ),
+        (
+            "Compact density",
+            if compact { "[x] on" } else { "[ ] off" }.into(),
+            "hide the hint bar to give the work area one extra row",
+        ),
     ]
 }
 
@@ -401,6 +417,8 @@ pub struct SettingsView<'a> {
     pub zebra: bool,
     pub row_numbers: bool,
     pub casual: bool,
+    pub design: &'a str,
+    pub compact: bool,
     pub selected: usize,
 }
 
@@ -421,6 +439,8 @@ pub fn render_settings(
         view.zebra,
         view.row_numbers,
         view.casual,
+        view.design,
+        view.compact,
     );
     let selected = view.selected;
     let title = "settings · saved to config.toml";
@@ -805,7 +825,7 @@ pub fn render_connections(
                 " live ",
                 Style::new()
                     .bg(theme.success())
-                    .fg(ratatui::style::Color::Black)
+                    .fg(theme.on_success())
                     .add_modifier(Modifier::BOLD),
             ));
         }
@@ -1249,6 +1269,8 @@ mod tests {
                     zebra: false,
                     row_numbers: false,
                     casual: false,
+                    design: "custom",
+                    compact: false,
                     selected: 3,
                 },
                 false,
