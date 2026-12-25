@@ -3371,6 +3371,28 @@ fn visual_theme_tokens_drive_status_focus_and_error_cells() {
 }
 
 #[test]
+fn visual_design_directions_render_distinct_surfaces() {
+    for design in pgx_ui::design::DESIGNS {
+        let mut app = database_app();
+        app.reduce(Action::SetMode(Mode::Command));
+        for ch in format!("design {}", design.name).chars() {
+            app.reduce(Action::CommandInsert(ch));
+        }
+        app.reduce(Action::CommandSubmit);
+        let h = Harness::new(app, 80, 24);
+        let theme = h.app.theme.clone();
+        assert_eq!(h.app.theme_name, design.name);
+        assert_eq!(h.app.layout.tree_width, design.tree_width);
+        assert_eq!(h.app.layout.editor_height, design.editor_height);
+        assert_eq!(h.app.grid.zebra, design.zebra);
+        assert_eq!(h.app.grid.show_rownums, design.row_numbers);
+        assert_eq!(h.app.casual_editing, design.casual);
+        assert!(h.has_colors(theme.on_status(), theme.status()));
+        h.snap(&format!("golden_design_{}_80x24", design.name));
+    }
+}
+
+#[test]
 fn visual_golden_surfaces_at_standard_small_and_tiny_sizes() {
     let h = Harness::default_at(80, 24);
     h.snap("golden_boot_80x24");

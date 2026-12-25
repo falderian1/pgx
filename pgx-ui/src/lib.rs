@@ -3,6 +3,7 @@
 pub mod command;
 pub mod completion;
 pub mod context_menu;
+pub mod design;
 pub mod editor;
 pub mod explain;
 pub mod help;

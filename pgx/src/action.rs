@@ -1818,19 +1818,12 @@ impl AppState {
     fn toggle_settings_row(&mut self) {
         match self.settings_selected {
             0 => {
-                const THEMES: [&str; 6] = [
-                    "vscode",
-                    "petrol",
-                    "terminal",
-                    "nord",
-                    "tokyo",
-                    "catppuccin",
-                ];
-                let index = THEMES
+                let themes = pgx_ui::theme::BUILTIN_THEMES;
+                let index = themes
                     .iter()
                     .position(|name| *name == self.theme_name.as_str())
                     .unwrap_or(0);
-                let name = THEMES[(index + 1) % THEMES.len()];
+                let name = themes[(index + 1) % themes.len()];
                 self.theme = pgx_ui::theme::Theme::builtin(name);
                 self.theme_name = name.into();
                 self.status_message = format!("theme: {name}");
@@ -2072,6 +2065,31 @@ impl AppState {
         } else {
             pgx_ui::theme::Theme::builtin(name)
         }
+    }
+
+    /// Apply one of the three complete design directions and persist all of
+    /// its preset fields. Individual settings stay adjustable afterward.
+    fn apply_design(&mut self, name: &str) {
+        let Some(design) = pgx_ui::design::get(name) else {
+            self.status_message = format!(
+                "unknown design: {name} (available: {})",
+                pgx_ui::design::names()
+            );
+            self.dirty = true;
+            return;
+        };
+        self.theme = design.theme();
+        self.theme_name = design.name.into();
+        design.apply_layout(&mut self.layout);
+        self.grid.zebra = design.zebra;
+        self.grid.show_rownums = design.row_numbers;
+        self.casual_editing = design.casual;
+        if !self.casual_editing {
+            self.editor.set_mode(EditorMode::Normal);
+        }
+        self.status_message = format!("design: {} — {}", design.name, design.summary);
+        self.persist_settings();
+        self.dirty = true;
     }
 
     /// Save the live editor into the active tab.

@@ -4,7 +4,7 @@ expression: rendered
 ---
 ┌settings · saved to config.toml─────────────────────────────────────┐
 │  Theme                   vscode                                    │
-│    built-in themes · :themes gallery · :theme edit|import          │
+│    built-in themes · :themes gallery · :theme edit|import · :desig…│
 │  Sidebar width           20%                                       │
 │    schema panel share of width (h/l adjust, drag border)           │
 │  Editor / results split  editor 50%                                │

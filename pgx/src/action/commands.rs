@@ -309,8 +309,9 @@ impl AppState {
                 match first {
                     "" => {
                         self.status_message = format!(
-                            "theme: {} (built-in: vscode, petrol, terminal, nord, tokyo, catppuccin; :themes for gallery)",
-                            self.theme_name
+                            "theme: {} (built-in: {}; :themes for gallery; :design for directions)",
+                            self.theme_name,
+                            pgx_ui::theme::BUILTIN_THEMES.join(", ")
                         );
                     }
                     "import" => {
@@ -366,6 +367,19 @@ impl AppState {
                         }
                     }
                     name => self.reduce(Action::SetTheme(name.to_owned())),
+                }
+            }
+            "design" => {
+                let name = command["design".len()..].trim();
+                if name.is_empty() {
+                    let names = pgx_ui::design::DESIGNS
+                        .iter()
+                        .map(|design| format!("{} ({})", design.name, design.summary))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    self.status_message = format!("designs: {names}");
+                } else {
+                    self.apply_design(name);
                 }
             }
             "set" => {

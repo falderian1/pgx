@@ -126,14 +126,7 @@ impl AppState {
     }
 
     pub(super) fn open_themes_picker(&mut self) {
-        let mut names = vec![
-            "vscode",
-            "petrol",
-            "terminal",
-            "nord",
-            "tokyo",
-            "catppuccin",
-        ];
+        let mut names: Vec<&str> = pgx_ui::theme::BUILTIN_THEMES.to_vec();
         if self.custom_theme.is_some() {
             names.push("custom");
         }

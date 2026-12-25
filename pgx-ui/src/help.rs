@@ -624,6 +624,10 @@ fn rows_for_tab_impl(keymap: &Keymap, g: &GlobalHelp, tab: HelpTab) -> Vec<HelpR
                 "switch theme or open live gallery",
             ),
             row(
+                ":design <name>",
+                "apply a full design direction (beacon/atrium/velvet)",
+            ),
+            row(
                 ":set <key> <value>",
                 "toggle settings (regex, wrap, ws, casual...)",
             ),

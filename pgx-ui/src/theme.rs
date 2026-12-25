@@ -34,6 +34,19 @@ impl Default for Theme {
     }
 }
 
+/// Built-in palette names in gallery / settings order.
+pub const BUILTIN_THEMES: &[&str] = &[
+    "vscode",
+    "petrol",
+    "terminal",
+    "nord",
+    "tokyo",
+    "catppuccin",
+    "beacon",
+    "atrium",
+    "velvet",
+];
+
 impl Theme {
     /// Built-in themes. Unknown names fall back to the default (`vscode`).
     pub fn builtin(name: &str) -> Self {
@@ -43,6 +56,9 @@ impl Theme {
             "nord" => Self::nord(),
             "tokyo" | "tokyo-night" => Self::tokyo_night(),
             "catppuccin" | "catppuccin-mocha" => Self::catppuccin(),
+            "beacon" => Self::beacon(),
+            "atrium" => Self::atrium(),
+            "velvet" => Self::velvet(),
             _ => Self::vscode(),
         }
     }
@@ -197,6 +213,69 @@ impl Theme {
             highlight: "#F9E2AF".into(),
             error: "#F38BA8".into(),
             success: "#A6E3A1".into(),
+        }
+    }
+
+    fn beacon() -> Self {
+        Self {
+            background: "#0E1418".into(),
+            foreground: "#E5EEF0".into(),
+            muted: "#9BB0B6".into(),
+            accent: "#F2B544".into(),
+            border: "#2A3A42".into(),
+            status: "#1F6B70".into(),
+            sidebar: "#090F12".into(),
+            keyword: "#72C7E8".into(),
+            string: "#A9D18E".into(),
+            number: "#F2B544".into(),
+            comment: "#93A8AE".into(),
+            function: "#E9DF9B".into(),
+            null_value: "#D4A6E8".into(),
+            highlight: "#F2B544".into(),
+            error: "#F58A7A".into(),
+            success: "#84D8A9".into(),
+        }
+    }
+
+    fn atrium() -> Self {
+        Self {
+            background: "#F2F5F1".into(),
+            foreground: "#17211F".into(),
+            muted: "#566762".into(),
+            accent: "#2452C9".into(),
+            border: "#B4C0B4".into(),
+            status: "#1C4D49".into(),
+            sidebar: "#E3EBE6".into(),
+            keyword: "#1D4FBF".into(),
+            string: "#236B45".into(),
+            number: "#9A4A19".into(),
+            comment: "#5A6B67".into(),
+            function: "#673A9E".into(),
+            null_value: "#983D6D".into(),
+            highlight: "#8A5A00".into(),
+            error: "#B1231C".into(),
+            success: "#1B6B43".into(),
+        }
+    }
+
+    fn velvet() -> Self {
+        Self {
+            background: "#171426".into(),
+            foreground: "#ECE8F6".into(),
+            muted: "#A7A2C4".into(),
+            accent: "#FF8E68".into(),
+            border: "#383253".into(),
+            status: "#5B4AB0".into(),
+            sidebar: "#0E0C1C".into(),
+            keyword: "#BBAAFF".into(),
+            string: "#8EDEB8".into(),
+            number: "#FFB86B".into(),
+            comment: "#9792B8".into(),
+            function: "#FF9A78".into(),
+            null_value: "#F29BD8".into(),
+            highlight: "#F4D36A".into(),
+            error: "#FF6B81".into(),
+            success: "#82E0B7".into(),
         }
     }
 
@@ -753,7 +832,10 @@ mod tests {
     fn parses_six_digit_hex() {
         assert_eq!(parse_hex("#112233"), Some(Color::Rgb(0x11, 0x22, 0x33)));
         assert_eq!(parse_hex("112233"), Some(Color::Rgb(0x11, 0x22, 0x33)));
-        for name in ["nord", "tokyo", "catppuccin", "petrol", "vscode"] {
+        for name in super::BUILTIN_THEMES
+            .iter()
+            .filter(|name| **name != "terminal")
+        {
             let theme = Theme::builtin(name);
             assert_ne!(theme.background(), Color::Reset, "{name}");
         }
@@ -819,7 +901,10 @@ mod tests {
 
     #[test]
     fn builtin_hex_themes_meet_text_contrast() {
-        for name in ["vscode", "petrol", "nord", "tokyo", "catppuccin"] {
+        for name in crate::theme::BUILTIN_THEMES
+            .iter()
+            .filter(|name| **name != "terminal")
+        {
             let theme = Theme::builtin(name);
             let bg = theme.background();
             let sidebar = theme.sidebar();

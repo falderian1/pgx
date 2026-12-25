@@ -147,6 +147,12 @@ fn settings_toggle_and_adjust() {
     state.reduce(Action::SettingsToggle);
     assert_eq!(state.theme_name, "catppuccin");
     state.reduce(Action::SettingsToggle);
+    assert_eq!(state.theme_name, "beacon");
+    state.reduce(Action::SettingsToggle);
+    assert_eq!(state.theme_name, "atrium");
+    state.reduce(Action::SettingsToggle);
+    assert_eq!(state.theme_name, "velvet");
+    state.reduce(Action::SettingsToggle);
     assert_eq!(state.theme_name, "vscode");
     // Row 5: zebra stripes flip.
     state.settings_selected = 5;
@@ -155,6 +161,70 @@ fn settings_toggle_and_adjust() {
     assert!(state.grid.zebra);
     state.reduce(Action::SettingsToggle);
     assert!(!state.grid.zebra);
+}
+
+#[test]
+fn design_command_applies_full_preset_and_persists() {
+    let dir = std::env::temp_dir().join(format!(
+        "pgx-design-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let path = dir.join("pgx").join("config.toml");
+    let mut state = AppState {
+        config_path: Some(path.clone()),
+        layout: pgx_ui::layout::LayoutState {
+            maximized: Some(Pane::Tree),
+            ..Default::default()
+        },
+        ..AppState::default()
+    };
+    state.reduce(Action::SetMode(Mode::Command));
+    for ch in "design velvet".chars() {
+        state.reduce(Action::CommandInsert(ch));
+    }
+    state.reduce(Action::CommandSubmit);
+    assert_eq!(state.theme_name, "velvet");
+    assert_eq!(
+        state.theme.background(),
+        ratatui::style::Color::Rgb(0x17, 0x14, 0x26)
+    );
+    assert_eq!(state.layout.tree_width, 0.22);
+    assert_eq!(state.layout.editor_height, 0.58);
+    assert_eq!(state.layout.maximized, None);
+    assert!(!state.grid.zebra);
+    assert!(!state.grid.show_rownums);
+    assert!(!state.casual_editing);
+    assert!(state.status_message.contains("design: velvet"));
+    let saved = crate::config::Config::load_from_path(&path);
+    assert_eq!(saved.theme, "velvet");
+    assert_eq!(saved.tree_width, 0.22);
+    assert_eq!(saved.editor_height, 0.58);
+    assert!(!saved.zebra);
+    assert!(!saved.row_numbers);
+    assert!(!saved.casual);
+
+    state.reduce(Action::SetMode(Mode::Command));
+    for ch in "design atrium".chars() {
+        state.reduce(Action::CommandInsert(ch));
+    }
+    state.reduce(Action::CommandSubmit);
+    assert_eq!(state.theme_name, "atrium");
+    assert_eq!(
+        state.theme.background(),
+        ratatui::style::Color::Rgb(0xF2, 0xF5, 0xF1)
+    );
+    assert!(state.grid.zebra);
+    assert!(state.grid.show_rownums);
+    assert!(state.casual_editing);
+
+    state.reduce(Action::SetMode(Mode::Command));
+    for ch in "design nope".chars() {
+        state.reduce(Action::CommandInsert(ch));
+    }
+    state.reduce(Action::CommandSubmit);
+    assert!(state.status_message.contains("unknown design: nope"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

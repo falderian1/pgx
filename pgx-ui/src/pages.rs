@@ -345,7 +345,7 @@ fn settings_rows(
         (
             "Theme",
             theme_name.to_owned(),
-            "built-in themes · :themes gallery · :theme edit|import",
+            "built-in themes · :themes gallery · :theme edit|import · :design beacon|atrium|velvet",
         ),
         (
             "Sidebar width",
