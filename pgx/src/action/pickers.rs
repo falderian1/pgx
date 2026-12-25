@@ -557,33 +557,64 @@ impl AppState {
             return;
         };
         let mut text = format!(
-            "current: {} rows × {} cols\npinned:  {} rows × {} cols ({})\n\n",
-            current.rows.len(),
-            current.columns.len(),
+            "compare  pinned: {} ({} rows x {} cols)  |  current: {} rows x {} cols\n\n",
+            pinned.name,
             previous.rows.len(),
             previous.columns.len(),
-            pinned.name
+            current.rows.len(),
+            current.columns.len(),
         );
+        const CELL: usize = 34;
+        let short = |value: &str, cap: usize| -> String {
+            let flat: String = value
+                .chars()
+                .map(|ch| if ch == '\n' { ' ' } else { ch })
+                .collect();
+            if flat.chars().count() <= cap {
+                flat
+            } else {
+                format!(
+                    "{}…",
+                    flat.chars().take(cap.saturating_sub(1)).collect::<String>()
+                )
+            }
+        };
+        let format_row = |row: &[Option<String>], cap: usize| -> String {
+            row.iter()
+                .map(|cell| short(cell.as_deref().unwrap_or("NULL"), cap))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
         if current.columns != previous.columns {
-            text.push_str("columns differ:\n");
-            text.push_str(&format!("  current: {}\n", current.columns.join(", ")));
-            text.push_str(&format!("  pinned:  {}\n", previous.columns.join(", ")));
+            text.push_str("~ columns differ\n");
+            text.push_str(&format!("- pinned:  {}\n", previous.columns.join(", ")));
+            text.push_str(&format!("+ current: {}\n", current.columns.join(", ")));
+            text.push('\n');
         }
+        text.push_str(&format!(
+            "{:<6} {:<CELL$} │ current\n",
+            "row",
+            format!("pinned ({})", pinned.name)
+        ));
+        text.push_str(&format!("{:-<6}-{:-<CELL$}-┼{:-<CELL$}\n", "", "", ""));
         let common_rows = current.rows.len().min(previous.rows.len());
         let mut diffs = 0usize;
         for row in 0..common_rows {
             if current.rows[row] != previous.rows[row] {
                 diffs += 1;
-                if diffs <= 20 {
-                    text.push_str(&format!("row {row}:\n"));
-                    text.push_str(&format!("  - {}\n", format_row(&previous.rows[row])));
-                    text.push_str(&format!("  + {}\n", format_row(&current.rows[row])));
+                if diffs <= 200 {
+                    text.push_str(&format!(
+                        "{:<6} -{:<CELL$} │ +{}\n",
+                        row,
+                        format_row(&previous.rows[row], 8),
+                        format_row(&current.rows[row], 8),
+                    ));
                 }
             }
         }
         if current.rows.len() != previous.rows.len() {
             text.push_str(&format!(
-                "row count differs by {}\n",
+                "~ row count differs by {}\n",
                 current.rows.len() as i64 - previous.rows.len() as i64
             ));
         }
@@ -591,9 +622,12 @@ impl AppState {
             && current.columns == previous.columns
             && current.rows.len() == previous.rows.len()
         {
-            text.push_str("results are identical\n");
+            text.push_str("\nresults are identical\n");
         } else {
-            text.push_str(&format!("{diffs} differing rows (first 20 shown)\n"));
+            text.push_str(&format!(
+                "\n{} differing rows (first 200 shown) — green/+ current, red/- pinned\n",
+                diffs
+            ));
         }
         self.pager.open(&text);
         self.status_message = "result comparison".into();

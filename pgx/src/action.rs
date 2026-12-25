@@ -217,6 +217,9 @@ pub enum Action {
     FocusCycle(bool),
     PanePrefix,
     ToggleMaximize,
+    ToggleTree,
+    ResizeTreeStep(i8),
+    ResizeEditorStep(i8),
     SetMode(Mode),
     CommandInsert(char),
     CommandBackspace,
@@ -304,6 +307,7 @@ pub enum Action {
     NotificationsFilterSubmit,
     NotificationsFilterCancel,
     NotificationsClear,
+    NotificationsScroll(i16),
     GridMove {
         drow: i32,
         dcol: i32,
@@ -314,6 +318,7 @@ pub enum Action {
     GridToggleCollapse,
     GridColumn(bool),
     GridSort,
+    GridSortColumn(usize),
     GridSortReset,
     GridPrefix,
     GridSearchStart,
@@ -359,6 +364,9 @@ pub enum Action {
     ShowLineage,
     GridCopyCell,
     GridCopyRow,
+    GridRangeToggle,
+    DataInsertRow,
+    DataDuplicateRow,
     GridCopyFormat(pgx_db::export::Format),
     GridExport(pgx_db::export::Format),
     ResultMove(i32),
@@ -417,6 +425,32 @@ pub enum Action {
     PickerMove(bool),
     PickerAccept,
     PickerCancel,
+    PickerClick {
+        index: usize,
+        accept: bool,
+    },
+    HelpTabIndex(usize),
+    ExportDialogClick {
+        row: usize,
+        submit: bool,
+    },
+    CopyWizardClick {
+        row: usize,
+        submit: bool,
+    },
+    SnippetManagerClick {
+        row: usize,
+        activate: bool,
+    },
+    KeymapEditorClick {
+        row: usize,
+        activate: bool,
+    },
+    MacroManagerClick {
+        row: usize,
+        activate: bool,
+    },
+    SnippetPromptClick(usize),
     SchemaMapOpen,
     SchemaMapClose,
     SchemaMapPan {
@@ -571,6 +605,7 @@ pub struct AppState {
     pub pending_listen: Option<Vec<String>>,
     pub notifications: Vec<NotifyMessage>,
     pub notify_filter: String,
+    pub notifications_scroll: usize,
     pub notifications_filtering: bool,
     pub toasts: pgx_ui::toast::ToastState,
     pub pending_connect: Option<String>,
@@ -768,6 +803,7 @@ impl Default for AppState {
             pending_listen: None,
             notifications: Vec::new(),
             notify_filter: String::new(),
+            notifications_scroll: 0,
             notifications_filtering: false,
             toasts: pgx_ui::toast::ToastState::default(),
             pending_connect: None,
@@ -943,6 +979,49 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            Action::ToggleTree => {
+                self.layout.tree_hidden = !self.layout.tree_hidden;
+                if self.layout.tree_hidden && self.focus == Pane::Tree {
+                    self.focus = Pane::Editor;
+                }
+                self.status_message = format!(
+                    "schema sidebar: {}",
+                    if self.layout.tree_hidden {
+                        "hidden"
+                    } else {
+                        "visible"
+                    }
+                );
+                self.persist_settings();
+                self.dirty = true;
+            }
+            Action::ResizeTreeStep(direction) => {
+                let delta = f32::from(direction) * 0.02;
+                self.layout.tree_width = (self.layout.tree_width + delta).clamp(
+                    pgx_ui::layout::TREE_WIDTH_MIN,
+                    pgx_ui::layout::TREE_WIDTH_MAX,
+                );
+                self.layout.tree_hidden = false;
+                self.status_message = format!(
+                    "sidebar {}%",
+                    (self.layout.tree_width * 100.0).round() as u16
+                );
+                self.persist_settings();
+                self.dirty = true;
+            }
+            Action::ResizeEditorStep(direction) => {
+                let delta = f32::from(direction) * 0.02;
+                self.layout.editor_height = (self.layout.editor_height + delta).clamp(
+                    pgx_ui::layout::EDITOR_HEIGHT_MIN,
+                    pgx_ui::layout::EDITOR_HEIGHT_MAX,
+                );
+                self.status_message = format!(
+                    "editor {}%",
+                    (self.layout.editor_height * 100.0).round() as u16
+                );
+                self.persist_settings();
+                self.dirty = true;
+            }
             Action::SetMode(mode) => {
                 if mode != Mode::Command
                     && (self.snippet_prompt.is_some() || self.data_edit_prompt.is_some())
@@ -993,6 +1072,21 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            Action::SnippetPromptClick(index) => {
+                if self.mode == Mode::Command
+                    && let Some(prompt) = self.snippet_prompt.as_mut()
+                    && !prompt.names.is_empty()
+                {
+                    let value = std::mem::take(&mut self.command);
+                    let current = prompt.index.min(prompt.names.len() - 1);
+                    prompt.values[current] = value;
+                    prompt.index = index.min(prompt.names.len() - 1);
+                    self.command = prompt.values[prompt.index].clone();
+                    let name = prompt.current_name().to_owned();
+                    self.status_message = format!("fill {{{name}}}");
+                    self.dirty = true;
+                }
+            }
             Action::ResizeTree(width) => {
                 self.layout.tree_width = width.clamp(
                     pgx_ui::layout::TREE_WIDTH_MIN,
@@ -1033,19 +1127,29 @@ impl AppState {
             }
             Action::NotificationsFilterSubmit => {
                 self.notifications_filtering = false;
+                self.notifications_scroll = 0;
                 self.dirty = true;
             }
             Action::NotificationsFilterCancel => {
                 self.notifications_filtering = false;
                 self.notify_filter.clear();
+                self.notifications_scroll = 0;
                 self.dirty = true;
             }
             Action::NotificationsClear => {
                 self.notifications.clear();
                 self.notifications_unseen = 0;
                 self.notify_filter.clear();
+                self.notifications_scroll = 0;
                 self.notifications_filtering = false;
                 self.status_message = "notifications cleared".into();
+                self.dirty = true;
+            }
+            Action::NotificationsScroll(delta) => {
+                let total = self.notifications_filtered().len();
+                self.notifications_scroll = (self.notifications_scroll as i32 + i32::from(delta))
+                    .clamp(0, total.saturating_sub(1) as i32)
+                    as usize;
                 self.dirty = true;
             }
             Action::SetTheme(name) => {
@@ -1057,44 +1161,53 @@ impl AppState {
             }
             Action::ContextOpen { x, y } => {
                 self.schema_menu_target = None;
-                self.context.show(
-                    x,
-                    y,
-                    vec![
-                        pgx_ui::context_menu::Item {
-                            id: "copy_cell",
-                            label: "copy cell",
+                let mut items = vec![
+                    pgx_ui::context_menu::Item {
+                        id: "copy_cell",
+                        label: if self.grid.selection_anchor.is_some() {
+                            "copy selection"
+                        } else {
+                            "copy cell"
                         },
-                        pgx_ui::context_menu::Item {
-                            id: "copy_row",
-                            label: "copy row",
-                        },
-                        pgx_ui::context_menu::Item {
-                            id: "inspect",
-                            label: "inspect cell",
-                        },
-                        pgx_ui::context_menu::Item {
-                            id: "copy_tsv",
-                            label: "copy as TSV",
-                        },
-                        pgx_ui::context_menu::Item {
-                            id: "copy_json",
-                            label: "copy as JSON",
-                        },
-                        pgx_ui::context_menu::Item {
-                            id: "copy_md",
-                            label: "copy as Markdown",
-                        },
-                        pgx_ui::context_menu::Item {
-                            id: "copy_sql",
-                            label: "copy as SQL INSERT",
-                        },
-                        pgx_ui::context_menu::Item {
-                            id: "export",
-                            label: "export CSV",
-                        },
-                    ],
-                );
+                    },
+                    pgx_ui::context_menu::Item {
+                        id: "copy_row",
+                        label: "copy row",
+                    },
+                    pgx_ui::context_menu::Item {
+                        id: "inspect",
+                        label: "inspect cell",
+                    },
+                    pgx_ui::context_menu::Item {
+                        id: "copy_tsv",
+                        label: "copy as TSV",
+                    },
+                    pgx_ui::context_menu::Item {
+                        id: "copy_json",
+                        label: "copy as JSON",
+                    },
+                    pgx_ui::context_menu::Item {
+                        id: "copy_md",
+                        label: "copy as Markdown",
+                    },
+                    pgx_ui::context_menu::Item {
+                        id: "copy_sql",
+                        label: "copy as SQL INSERT",
+                    },
+                    pgx_ui::context_menu::Item {
+                        id: "export",
+                        label: "export CSV",
+                    },
+                ];
+                items.push(pgx_ui::context_menu::Item {
+                    id: "duplicate_row",
+                    label: "duplicate row",
+                });
+                items.push(pgx_ui::context_menu::Item {
+                    id: "insert_row",
+                    label: "insert row…",
+                });
+                self.context.show(x, y, items);
                 self.dirty = true;
             }
             Action::ContextMove(down) => {
@@ -1114,6 +1227,8 @@ impl AppState {
                 match id {
                     Some("copy_cell") => self.reduce(Action::GridCopyCell),
                     Some("copy_row") => self.reduce(Action::GridCopyRow),
+                    Some("duplicate_row") => self.reduce(Action::DataDuplicateRow),
+                    Some("insert_row") => self.reduce(Action::DataInsertRow),
                     Some("inspect") => self.reduce(Action::GridInspect(true)),
                     Some("copy_tsv") => {
                         self.reduce(Action::GridCopyFormat(pgx_db::export::Format::Tsv))
@@ -1225,6 +1340,11 @@ impl AppState {
                 self.help_filter.clear();
                 self.help_searching = false;
                 self.dirty = true;
+            }
+            Action::HelpTabIndex(index) => {
+                if let Some(tab) = pgx_ui::help::HelpTab::ALL.get(index).copied() {
+                    self.reduce(Action::HelpTab(tab));
+                }
             }
             Action::HelpNextTab(back) => {
                 self.help_tab = if back {
@@ -1921,6 +2041,7 @@ impl AppState {
             row_numbers: self.grid.show_rownums,
             casual: self.casual_editing,
             compact: self.layout.compact,
+            tree_hidden: self.layout.tree_hidden,
             last_connection: self.last_connection.clone(),
             column_widths: self.column_widths.clone(),
             custom_theme: self.custom_theme.clone(),
@@ -2345,15 +2466,26 @@ impl AppState {
         }
         let mut columns = Vec::new();
         let mut values = Vec::new();
-        for pair in rest.split_whitespace() {
-            let Some((column, value)) = pair.split_once('=') else {
-                continue;
-            };
+        for (column, raw_value) in parse_row_assignments(rest) {
             if column.is_empty() {
                 continue;
             }
-            columns.push(quote_identifier(column));
-            values.push(sql_literal(value));
+            columns.push(quote_identifier(&column));
+            if raw_value.eq_ignore_ascii_case("NULL") && !raw_value.starts_with('"') {
+                values.push("NULL".to_owned());
+            } else {
+                let value = if raw_value.starts_with('"')
+                    && raw_value.ends_with('"')
+                    && raw_value.len() >= 2
+                {
+                    raw_value[1..raw_value.len() - 1]
+                        .replace("\\\"", "\"")
+                        .replace("\\n", "\n")
+                } else {
+                    raw_value
+                };
+                values.push(sql_literal(&value));
+            }
         }
         let sql = if columns.is_empty() {
             format!("INSERT INTO {} DEFAULT VALUES", quote_table_ref(&table))
@@ -2640,7 +2772,7 @@ impl AppState {
                         if self.grid.inspecting {
                             "Esc close inspector"
                         } else {
-                            "hjkl/←→ move · Enter inspect · s sort · x expand · f freeze · F filter · r rows · y/Y copy · / search · z fold · [ ] switch"
+                            "hjkl move · v range · y/Y copy · Enter inspect · s sort · x expand · f freeze · F filter · r rows · / search · e edit · I insert · O dup"
                         }
                     }
                     Pane::Editor => {
@@ -3270,6 +3402,66 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Parse `column=value` assignments from `:insert-row`; values may be double
+/// quoted with backslash escapes, or `NULL` for SQL NULL.
+fn parse_row_assignments(input: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let key_start = i;
+        while i < chars.len() && chars[i] != '=' && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let key: String = chars[key_start..i].iter().collect();
+        if i >= chars.len() || chars[i] != '=' {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let mut value = String::new();
+        if i < chars.len() && chars[i] == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    let next = chars[i + 1];
+                    match next {
+                        'n' => value.push('\n'),
+                        't' => value.push('\t'),
+                        other => value.push(other),
+                    }
+                    i += 2;
+                } else if chars[i] == '"' {
+                    i += 1;
+                    break;
+                } else {
+                    value.push(chars[i]);
+                    i += 1;
+                }
+            }
+            value = format!("\"{}\"", value);
+        } else {
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            value = chars[start..i].iter().collect();
+        }
+        if !key.is_empty() {
+            out.push((key, value));
+        }
+    }
+    out
+}
+
 fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -3284,13 +3476,6 @@ fn quote_table_ref(table: &str) -> String {
 
 fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
-}
-
-fn format_row(row: &[Option<String>]) -> String {
-    row.iter()
-        .map(|cell| cell.clone().unwrap_or_else(|| "NULL".into()))
-        .collect::<Vec<_>>()
-        .join(" | ")
 }
 
 /// Stable FNV-1a hash of normalized SQL for persisted column widths.

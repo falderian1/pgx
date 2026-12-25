@@ -14,20 +14,20 @@ expression: self.screen()
 │                  ││                                    │ R   run buffer                         ││
 │                  ││                                    │ q   query page (editor)                ││
 │                  ││                                    │ t   tables / tree                      ││
+│                  ││                                    │ b   toggle schema sidebar              ││
 │                  ││                                    │ d   schema graph (tab)                 ││
-│                  ││                                    │ h   history page                       ││
-│                  │└────────────────────────────────────│ s   snippets picker                    │┘
-│                  │▌DATA  MESSAGES                      │ n   new tab                            │ 
-│                  │┌results─────────────────────────────│ w   close tab                          │┐
-│                  ││No results                          │ 1-9 switch tab (existing)              ││
-│                  ││                                    │ e   export CSV (results)               ││
-│                  ││connect  :connect <url>             │ p   pager (results)                    ││
-│                  ││run      Alt-Enter / Space r        │ c   connections page                   ││
-│                  ││schema   Alt-5 / :schema            │ ,   settings page                      ││
-│                  ││menu     Space   help ?             │ x   expanded (results)                 ││
+│                  │└────────────────────────────────────│ h   history page                       │┘
+│                  │▌DATA  MESSAGES                      │ s   snippets picker                    │ 
+│                  │┌results─────────────────────────────│ n   new tab                            │┐
+│                  ││No results                          │ w   close tab                          ││
+│                  ││                                    │ 1-9 switch tab (existing)              ││
+│                  ││connect  :connect <url>             │ e   export CSV (results)               ││
+│                  ││run      Alt-Enter / Space r        │ p   pager (results)                    ││
+│                  ││schema   Alt-5 / :schema            │ c   connections page                   ││
+│                  ││menu     Space   help ?             │ ,   settings page                      ││
+│                  ││                                    │ x   expanded (results)                 ││
 │                  ││                                    │ z   maximize / restore pane            ││
 │                  ││                                    │ ?   help                               ││
-│                  ││                                    │                                        ││
 └──────────────────┘└────────────────────────────────────└────────────────────────────────────────┘┘
  r run · R all · q query · t tree · d map · h history · c connections · s snippets · ? help         
  NORMAL editor idle not connected ready                                           Ln 3, Col 1 · SQL 

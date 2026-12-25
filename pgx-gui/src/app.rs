@@ -1,7 +1,7 @@
 //! Fieldnote GUI application state, layout, pages and dialogs.
 
 use crate::{
-    config::GuiConfig,
+    config::{GuiConfig, GuiSession, GuiSessionTab},
     detail::{self, DetailDoc},
     guard,
     results::{self, GridAction, GridUiState},
@@ -135,6 +135,7 @@ enum FileDialogKind {
     SaveAs,
     SchemaSvg,
     SchemaText,
+    ThemeImport,
 }
 
 struct FileDialog {
@@ -268,10 +269,64 @@ struct CellEdit {
     value: String,
 }
 
+struct InsertRowState {
+    table: String,
+    columns: Vec<String>,
+    values: Vec<String>,
+}
+
 struct PagerState {
     title: String,
     text: String,
     query: String,
+}
+
+#[derive(Clone)]
+struct SnippetPrompt {
+    template: String,
+    names: Vec<String>,
+    values: Vec<String>,
+    mode: SnippetPromptMode,
+    snippet_name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnippetPromptMode {
+    Insert,
+    Run,
+}
+
+struct SchemaDiffDialog {
+    left: String,
+    right: String,
+    running: bool,
+}
+
+struct KeymapEditor {
+    selected: usize,
+    capturing: bool,
+    message: String,
+    conflict: Option<String>,
+}
+
+struct MacroRecording {
+    name: String,
+    body: Vec<String>,
+}
+
+#[derive(Clone)]
+struct PlanEntry {
+    label: String,
+    sql: String,
+    text: String,
+    at: u64,
+}
+
+struct FindState {
+    open: bool,
+    query: String,
+    replacement: String,
+    case_sensitive: bool,
 }
 
 #[derive(Default)]
@@ -341,6 +396,7 @@ pub struct PgxApp {
     pager: Option<PagerState>,
     inspect: Option<(usize, usize, String)>,
     cell_edit: Option<CellEdit>,
+    insert_row: Option<InsertRowState>,
     data_edits: Vec<String>,
     pre_edit_results: Option<Vec<ResultSet>>,
     pending_clear_edits: bool,
@@ -359,6 +415,104 @@ pub struct PgxApp {
     completion: CompletionState,
     watch: Option<(u32, Instant)>,
     last_run_sql: Option<String>,
+    grid_config_key: Option<String>,
+    find: FindState,
+    snippet_prompt: Option<SnippetPrompt>,
+    macro_recording: Option<MacroRecording>,
+    macro_record_prompt: Option<String>,
+    theme_gallery: bool,
+    keymap_editor: Option<KeymapEditor>,
+    schema_diff: Option<SchemaDiffDialog>,
+    schema_pan: egui::Vec2,
+    schema_zoom: f32,
+    schema_selected: Option<usize>,
+    schema_graph_filter: String,
+    saved_plans: Vec<PlanEntry>,
+    plan_view: bool,
+    plan_compare: Option<String>,
+    help_tab: usize,
+    help_query: String,
+}
+
+const GUI_ACTIONS: &[(&str, &str, &str)] = &[
+    ("run", "Run statement or selection", "Ctrl+Enter"),
+    ("run_all", "Run whole buffer", "Ctrl+F5"),
+    ("palette", "Command palette", "Ctrl+P"),
+    ("help", "Help", "F1"),
+    ("format", "Format SQL", "Ctrl+Shift+F"),
+    ("find", "Find / replace", "Ctrl+F"),
+    ("save", "Save SQL file", "Ctrl+S"),
+];
+
+fn default_binding(id: &str) -> &'static str {
+    GUI_ACTIONS
+        .iter()
+        .find(|(action, _, _)| *action == id)
+        .map_or("", |(_, _, default)| default)
+}
+
+fn parse_binding(text: &str) -> Option<(egui::Modifiers, egui::Key)> {
+    let parts: Vec<&str> = text
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let (last, modifiers) = parts.split_last()?;
+    let mut mods = egui::Modifiers::NONE;
+    for part in modifiers {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "cmd" | "command" => mods |= egui::Modifiers::COMMAND,
+            "shift" => mods |= egui::Modifiers::SHIFT,
+            "alt" | "option" => mods |= egui::Modifiers::ALT,
+            _ => return None,
+        }
+    }
+    let key = egui::Key::from_name(last)?;
+    Some((mods, key))
+}
+
+fn binding_from_event(event: &egui::Event) -> Option<String> {
+    let egui::Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        repeat: false,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if matches!(
+        key,
+        egui::Key::ControlLeft
+            | egui::Key::ControlRight
+            | egui::Key::ShiftLeft
+            | egui::Key::ShiftRight
+            | egui::Key::AltLeft
+            | egui::Key::AltRight
+            | egui::Key::SuperLeft
+            | egui::Key::SuperRight
+    ) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if modifiers.command || modifiers.ctrl {
+        parts.push("Ctrl".to_owned());
+    }
+    if modifiers.shift {
+        parts.push("Shift".to_owned());
+    }
+    if modifiers.alt {
+        parts.push("Alt".to_owned());
+    }
+    let name = key.name();
+    parts.push(match name {
+        "Enter" => "Enter".to_owned(),
+        "Escape" => "Escape".to_owned(),
+        "Space" => "Space".to_owned(),
+        other => other.to_owned(),
+    });
+    Some(parts.join("+"))
 }
 
 impl PgxApp {
@@ -368,7 +522,14 @@ impl PgxApp {
 
     pub fn new_with_ctx(ctx: &egui::Context) -> Self {
         let config = GuiConfig::load();
-        theme::apply(ctx, &config.theme);
+        theme::clear_custom_palette();
+        if config.theme == "imported"
+            && let Some(text) = config.custom_theme.as_deref()
+        {
+            let _ = theme::import_scheme(ctx, text);
+        } else {
+            theme::apply(ctx, &config.theme);
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -489,6 +650,7 @@ impl PgxApp {
             pager: None,
             inspect: None,
             cell_edit: None,
+            insert_row: None,
             data_edits: Vec::new(),
             pre_edit_results: None,
             pending_clear_edits: false,
@@ -507,6 +669,28 @@ impl PgxApp {
             completion: CompletionState::default(),
             watch: None,
             last_run_sql: None,
+            grid_config_key: None,
+            find: FindState {
+                open: false,
+                query: String::new(),
+                replacement: String::new(),
+                case_sensitive: false,
+            },
+            snippet_prompt: None,
+            macro_recording: None,
+            macro_record_prompt: None,
+            theme_gallery: false,
+            keymap_editor: None,
+            schema_diff: None,
+            schema_pan: egui::Vec2::ZERO,
+            schema_zoom: 1.0,
+            schema_selected: None,
+            schema_graph_filter: String::new(),
+            saved_plans: Vec::new(),
+            plan_view: false,
+            plan_compare: None,
+            help_tab: 0,
+            help_query: String::new(),
         };
         if let Some(config) = startup {
             app.connect_config(ctx, config);
@@ -514,7 +698,174 @@ impl PgxApp {
         app
     }
 
+    fn apply_design(&mut self, name: &str) {
+        self.sync_tab();
+        match name {
+            "beacon" => {
+                self.config.theme = "beacon".into();
+                self.config.compact = true;
+                self.config.zebra = false;
+                self.grid.zebra = false;
+                self.config.row_numbers = true;
+                self.grid.row_numbers = true;
+                self.config.wrap = false;
+            }
+            "atrium" => {
+                self.config.theme = "atrium".into();
+                self.config.compact = false;
+                self.config.zebra = true;
+                self.grid.zebra = true;
+                self.config.row_numbers = true;
+                self.grid.row_numbers = true;
+                self.config.wrap = true;
+            }
+            "velvet" => {
+                self.config.theme = "velvet".into();
+                self.config.compact = false;
+                self.config.zebra = false;
+                self.grid.zebra = false;
+                self.config.row_numbers = true;
+                self.grid.row_numbers = true;
+                self.config.wrap = false;
+            }
+            _ => {
+                self.config.design = "custom".into();
+                return;
+            }
+        }
+        self.config.design = name.to_owned();
+        self.status = format!("design {name} applied");
+    }
+
+    fn active_plan_text(&self) -> Option<String> {
+        let set = self.results.get(self.active_result)?;
+        if !set
+            .columns
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("QUERY PLAN"))
+        {
+            return None;
+        }
+        let raw: String = set
+            .rows
+            .iter()
+            .filter_map(|row| row.first().and_then(|cell| cell.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!raw.trim().is_empty()).then(|| crate::explain::format_plan(&raw))
+    }
+
+    fn record_explain_plan(&mut self, sql: &str) {
+        let Some(text) = self.active_plan_text() else {
+            return;
+        };
+        let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let label: String = one_line.chars().take(64).collect();
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        self.saved_plans.push(PlanEntry {
+            label,
+            sql: sql.to_owned(),
+            text,
+            at,
+        });
+        if self.saved_plans.len() > 50 {
+            self.saved_plans.remove(0);
+        }
+    }
+
+    fn stop_macro_recording(&mut self) {
+        let Some(recording) = self.macro_recording.take() else {
+            return;
+        };
+        if recording.body.is_empty() {
+            self.status = "recording stopped — no statements captured".into();
+            return;
+        }
+        let body = recording.body.join(";\n");
+        match self
+            .macros
+            .upsert(&recording.name, &body, "recorded in pgx-gui")
+        {
+            Ok(()) => {
+                if let Some(path) = self.macros_path.as_ref() {
+                    let _ = self.macros.save_to_path(path);
+                }
+                self.macro_form = MacroForm {
+                    editing: Some(recording.name.clone()),
+                    name: recording.name.clone(),
+                    body,
+                    description: "recorded in pgx-gui".into(),
+                };
+                self.status = format!(
+                    "recorded macro {} ({} statements)",
+                    recording.name,
+                    recording.body.len()
+                );
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn persist_session(&mut self) {
+        if self.connection_identity == "not connected" {
+            return;
+        }
+        self.sync_tab();
+        let session = GuiSession {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| GuiSessionTab {
+                    name: tab.name.clone(),
+                    sql: tab.sql.clone(),
+                    saved_sql: tab.saved_sql.clone(),
+                    cursor: tab.cursor,
+                    path: tab.path.clone(),
+                })
+                .collect(),
+            active_tab: self.active_tab,
+            last_sql: self.sql.clone(),
+            history_selected: 0,
+        };
+        self.config
+            .sessions
+            .insert(self.connection_identity.clone(), session);
+        let _ = self.config.save();
+    }
+
+    fn restore_session(&mut self, identity: &str) -> bool {
+        let Some(session) = self.config.sessions.get(identity).cloned() else {
+            return false;
+        };
+        if session.tabs.is_empty() {
+            return false;
+        }
+        self.tabs = session
+            .tabs
+            .into_iter()
+            .map(|tab| SqlTab {
+                id: fresh_tab_id(),
+                name: tab.name,
+                sql: tab.sql.clone(),
+                saved_sql: tab.saved_sql,
+                cursor: tab.cursor,
+                selection: None,
+                path: tab.path,
+            })
+            .collect();
+        self.active_tab = session.active_tab.min(self.tabs.len() - 1);
+        self.load_tab(self.active_tab);
+        if !session.last_sql.is_empty() {
+            self.last_run_sql = Some(session.last_sql);
+        }
+        true
+    }
+
     fn connect_config(&mut self, ctx: &egui::Context, config: ConnectionConfig) {
+        self.persist_session();
         if self.connecting {
             return;
         }
@@ -584,6 +935,12 @@ impl PgxApp {
                         Ok(connection) => {
                             self.connection_label = config.masked();
                             self.connection_identity = config.identity();
+                            self.restore_session(&self.connection_identity.clone());
+                            if self.config.theme == "imported" {
+                                theme::apply(ctx, "imported");
+                            } else {
+                                theme::apply(ctx, &self.config.theme);
+                            }
                             self.connection_config = Some(config.clone());
                             self.connection = Some(connection.clone());
                             self.connection_lost = false;
@@ -735,6 +1092,22 @@ impl PgxApp {
                     };
                     self.error = (!ok).then_some(message);
                 }
+                GuiEvent::SchemaDiff { result } => {
+                    if let Some(dialog) = self.schema_diff.as_mut() {
+                        dialog.running = false;
+                    }
+                    match result {
+                        Ok(text) => {
+                            self.schema_diff = None;
+                            self.open_pager("schema diff", text);
+                            self.status = "schema diff".into();
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("schema diff failed: {error}"));
+                            self.status = "schema diff failed".into();
+                        }
+                    }
+                }
                 GuiEvent::Query {
                     result,
                     elapsed_ms,
@@ -773,6 +1146,7 @@ impl PgxApp {
                                 self.results = sets;
                                 self.active_result = 0;
                                 self.grid.clear_for_new_results();
+                                self.grid_config_key = None;
                             }
                             match expanded {
                                 worker::ExpandedChange::Toggle => {
@@ -798,6 +1172,7 @@ impl PgxApp {
                                 let rows: usize =
                                     self.results.iter().map(|set| set.rows.len()).sum();
                                 self.record_history(&sql, elapsed_ms, true, None, Some(rows));
+                                self.record_explain_plan(&sql);
                                 self.status = format!("query complete · {rows} rows");
                                 if self.pending_clear_edits {
                                     self.data_edits.clear();
@@ -856,9 +1231,16 @@ impl PgxApp {
     }
 
     fn has_open_modal(&self) -> bool {
-        self.pending_confirm.is_some()
+        self.snippet_prompt.is_some()
+            || self.theme_gallery
+            || self.keymap_editor.is_some()
+            || self.schema_diff.is_some()
+            || self.plan_view
+            || self.plan_compare.is_some()
+            || self.pending_confirm.is_some()
             || self.inspect.is_some()
             || self.cell_edit.is_some()
+            || self.insert_row.is_some()
             || self.export_dialog.is_some()
             || self.dialog.is_some()
             || self.pager.is_some()
@@ -870,6 +1252,33 @@ impl PgxApp {
     }
 
     fn cancel_top_modal(&mut self) {
+        if self.snippet_prompt.take().is_some() {
+            return;
+        }
+        if self.theme_gallery {
+            self.theme_gallery = false;
+            return;
+        }
+        if self.keymap_editor.take().is_some() {
+            return;
+        }
+        if self.schema_diff.take().is_some() {
+            return;
+        }
+        if self.insert_row.take().is_some() {
+            return;
+        }
+        if self.plan_compare.take().is_some() {
+            return;
+        }
+        if self.plan_view {
+            self.plan_view = false;
+            return;
+        }
+        if self.find.open {
+            self.find.open = false;
+            return;
+        }
         if self.edit_modal.is_some() {
             let unchanged = self.edit_modal.as_deref() == Some(self.sql.as_str());
             if unchanged {
@@ -924,6 +1333,548 @@ impl PgxApp {
     }
 
     fn modal_windows(&mut self, ctx: &egui::Context) {
+        if self.theme_gallery {
+            let mut close = false;
+            let mut chosen: Option<String> = None;
+            let mut chosen_design: Option<String> = None;
+            let mut import = false;
+            egui::Modal::new(egui::Id::new("theme_gallery")).show(ctx, |ui| {
+                ui.set_width(620.0);
+                ui.heading("Theme gallery");
+                ui.label(
+                    RichText::new("Click a preset to preview it live. Saved to gui.toml.")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (id, label, dark) in theme::theme_presets() {
+                        let selected = self.config.theme == *id;
+                        let text = format!("{label}\n{}", if *dark { "dark" } else { "light" });
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(text).size(11.5))
+                                    .selected(selected),
+                            )
+                            .clicked()
+                        {
+                            chosen = Some((*id).to_owned());
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+                ui.label(RichText::new("Design directions").strong().size(12.0));
+                ui.horizontal(|ui| {
+                    for (name, label) in [
+                        ("beacon", "Beacon · dense console"),
+                        ("atrium", "Atrium · daylight"),
+                        ("velvet", "Velvet · editor-first"),
+                    ] {
+                        if ui
+                            .selectable_label(self.config.design == name, label)
+                            .clicked()
+                        {
+                            chosen_design = Some(name.to_owned());
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Import terminal scheme…").clicked() {
+                        import = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if let Some(name) = chosen {
+                self.config.theme = name.clone();
+                theme::apply(ctx, &name);
+                let _ = self.config.save();
+                self.status = format!("theme set to {name}");
+            }
+            if let Some(name) = chosen_design {
+                self.apply_design(&name);
+                theme::apply(ctx, &self.config.theme);
+                let _ = self.config.save();
+            }
+            if import {
+                self.theme_gallery = false;
+                self.dialog = Some(FileDialog {
+                    kind: FileDialogKind::ThemeImport,
+                    path: String::new(),
+                });
+            }
+            if close {
+                self.theme_gallery = false;
+            }
+        }
+
+        if let Some(name) = self.macro_record_prompt.as_mut() {
+            let mut start = false;
+            let mut cancel = false;
+            egui::Modal::new(egui::Id::new("macro_record_prompt")).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.heading("Record macro");
+                ui.label(
+                    RichText::new("Every statement you execute until Stop is captured.")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(name)
+                        .hint_text("macro name")
+                        .desired_width(340.0)
+                        .margin(Margin::symmetric(8, 4)),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "Start", !name.trim().is_empty()).clicked() {
+                        start = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if start {
+                let name = self
+                    .macro_record_prompt
+                    .take()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if !name.is_empty() {
+                    self.macro_recording = Some(MacroRecording {
+                        name: name.clone(),
+                        body: Vec::new(),
+                    });
+                    self.status =
+                        format!("recording macro {name} — stop from Macros or status bar");
+                }
+            } else if cancel {
+                self.macro_record_prompt = None;
+            }
+        }
+
+        if let Some(mut editor) = self.keymap_editor.take() {
+            let mut close = false;
+            let mut capture = false;
+            let mut reset_one = false;
+            let mut chosen_binding: Option<(String, String)> = None;
+            if editor.capturing {
+                let events = ctx.input(|input| input.events.clone());
+                for event in &events {
+                    if let egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    } = event
+                    {
+                        editor.capturing = false;
+                        editor.message = "cancelled".into();
+                        break;
+                    }
+                    if let Some(token) = binding_from_event(event) {
+                        let current_id = GUI_ACTIONS
+                            .get(editor.selected)
+                            .map(|(id, _, _)| *id)
+                            .unwrap_or("");
+                        let conflict_id = GUI_ACTIONS.iter().find_map(|(id, _, _)| {
+                            if *id == current_id {
+                                return None;
+                            }
+                            let existing = self
+                                .config
+                                .keymap_overrides
+                                .get(*id)
+                                .filter(|keys| !keys.is_empty())
+                                .map(|keys| keys.join("+"))
+                                .unwrap_or_else(|| default_binding(id).to_owned());
+                            (existing == token).then_some(*id)
+                        });
+                        if let Some(other) = conflict_id {
+                            editor.conflict = Some(format!("conflict with {other}"));
+                            editor.message = "press another key combo".into();
+                        } else {
+                            editor.capturing = false;
+                            editor.conflict = None;
+                            editor.message = format!("bound {current_id} to {token}");
+                            chosen_binding = Some((current_id.to_owned(), token));
+                        }
+                        break;
+                    }
+                }
+            }
+            let current_id = GUI_ACTIONS
+                .get(editor.selected)
+                .map(|(id, _, _)| *id)
+                .unwrap_or("");
+            let bindings: Vec<String> = GUI_ACTIONS
+                .iter()
+                .map(|(id, _, _)| self.binding(id))
+                .collect();
+            let message = editor.message.clone();
+            let conflict_text = editor.conflict.clone();
+            let capturing = editor.capturing;
+            let mut select_row: Option<usize> = None;
+            let mut reset_all = false;
+            egui::Window::new("Keymap editor")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(520.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(&message).size(11.0).color(theme::muted()));
+                    if let Some(conflict) = &conflict_text {
+                        ui.label(
+                            RichText::new(format!("Conflict: {conflict}"))
+                                .size(11.0)
+                                .color(theme::red()),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    for (index, (_, label, _)) in GUI_ACTIONS.iter().enumerate() {
+                        let binding = bindings.get(index).cloned().unwrap_or_default();
+                        if ui
+                            .selectable_label(
+                                index == editor.selected,
+                                format!("{label:<32} {binding}"),
+                            )
+                            .clicked()
+                        {
+                            select_row = Some(index);
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(
+                            ui,
+                            if capturing {
+                                "Press keys…"
+                            } else {
+                                "Capture"
+                            },
+                            !capturing,
+                        )
+                        .clicked()
+                        {
+                            capture = true;
+                        }
+                        if ui.button("Default").clicked() {
+                            reset_one = true;
+                        }
+                        if ui.button("Reset all").clicked() {
+                            reset_all = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if let Some(row) = select_row {
+                editor.selected = row;
+                editor.conflict = None;
+            }
+            if let Some((id, token)) = chosen_binding {
+                self.config
+                    .keymap_overrides
+                    .insert(id, token.split('+').map(str::to_owned).collect());
+                let _ = self.config.save();
+            }
+            if capture {
+                editor.capturing = true;
+                editor.conflict = None;
+                editor.message = "press key combination (Esc cancels)".into();
+            }
+            if reset_one {
+                self.config.keymap_overrides.remove(current_id);
+                let _ = self.config.save();
+                editor.message = format!("restored default for {current_id}");
+            }
+            if reset_all {
+                self.config.keymap_overrides.clear();
+                let _ = self.config.save();
+                editor.message = "all GUI keymaps reset".into();
+            }
+            if close {
+                self.keymap_editor = None;
+            } else {
+                self.keymap_editor = Some(editor);
+            }
+        }
+
+        if let Some(prompt) = self.snippet_prompt.as_mut() {
+            let mut apply = false;
+            let mut cancel = false;
+            let count = prompt.names.len();
+            egui::Modal::new(egui::Id::new("snippet_prompt")).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.heading("Snippet placeholders");
+                ui.label(
+                    RichText::new(&prompt.snippet_name)
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                ui.add_space(6.0);
+                for index in 0..count {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{{{}}}", prompt.names[index]))
+                                .monospace()
+                                .size(11.5)
+                                .color(theme::blue()),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut prompt.values[index])
+                                .desired_width(300.0)
+                                .margin(Margin::symmetric(8, 4)),
+                        );
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "Apply", true).clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if apply {
+                let prompt = self.snippet_prompt.take().expect("prompt");
+                let mut body = prompt.template.clone();
+                for (name, value) in prompt.names.iter().zip(prompt.values.iter()) {
+                    body = body.replace(&format!("{{{name}}}"), value);
+                }
+                if prompt.mode == SnippetPromptMode::Run {
+                    self.page = Page::Query;
+                    self.submit_sql(ctx, body);
+                } else {
+                    insert_text_at_cursor(&mut self.sql, &mut self.editor_cursor, &body);
+                    self.sync_tab();
+                    self.page = Page::Query;
+                    self.status = format!("inserted snippet {}", prompt.snippet_name);
+                }
+            } else if cancel {
+                self.snippet_prompt = None;
+            }
+        }
+
+        if self.schema_diff.is_some() {
+            let mut close = false;
+            let mut start: Option<(String, String)> = None;
+            if let Some(dialog) = self.schema_diff.as_mut() {
+                let running = dialog.running;
+                egui::Modal::new(egui::Id::new("schema_diff")).show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    ui.heading("Schema diff");
+                    ui.label(
+                        RichText::new("Compare schemas between two saved connections or URLs.")
+                            .size(11.0)
+                            .color(theme::muted()),
+                    );
+                    ui.add_space(8.0);
+                    ui.label("Connection A (saved name or URL)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.left)
+                            .hint_text("dev or postgres://…")
+                            .desired_width(460.0)
+                            .margin(Margin::symmetric(8, 4)),
+                    );
+                    ui.label("Connection B (saved name or URL)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.right)
+                            .hint_text("prod or postgres://…")
+                            .desired_width(460.0)
+                            .margin(Margin::symmetric(8, 4)),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(
+                            ui,
+                            if running { "Comparing…" } else { "Compare" },
+                            !running,
+                        )
+                        .clicked()
+                        {
+                            start = Some((
+                                dialog.left.trim().to_owned(),
+                                dialog.right.trim().to_owned(),
+                            ));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            if let Some((left, right)) = start {
+                let resolve = |raw: &str| -> Result<ConnectionConfig, String> {
+                    if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+                        ConnectionConfig::from_url(raw).map_err(|e| e.message())
+                    } else if let Some(entry) = self.saved.get(raw) {
+                        Ok(entry.to_config())
+                    } else {
+                        ConnectionConfig::from_url(raw).map_err(|error| {
+                            format!(
+                                "{raw}: not a saved connection and not a URL ({})",
+                                error.message()
+                            )
+                        })
+                    }
+                };
+                match (resolve(&left), resolve(&right)) {
+                    (Ok(a), Ok(b)) => {
+                        if let Some(dialog) = self.schema_diff.as_mut() {
+                            dialog.running = true;
+                        }
+                        worker::spawn_schema_diff(
+                            &self.runtime,
+                            ctx,
+                            self.tx.clone(),
+                            a,
+                            b,
+                            left,
+                            right,
+                        );
+                    }
+                    (Err(error), _) | (_, Err(error)) => {
+                        self.error = Some(format!("schema diff: {error}"));
+                        if let Some(dialog) = self.schema_diff.as_mut() {
+                            dialog.running = false;
+                        }
+                    }
+                }
+            }
+            if close {
+                self.schema_diff = None;
+            }
+        }
+
+        if self.plan_view {
+            let mut close = false;
+            let mut open_plan: Option<String> = None;
+            let mut compare = false;
+            egui::Modal::new(egui::Id::new("plan_view")).show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.heading("EXPLAIN plan history");
+                if self.saved_plans.is_empty() {
+                    ui.label(
+                        RichText::new("Run EXPLAIN or EXPLAIN ANALYZE to save a plan here.")
+                            .size(11.5)
+                            .color(theme::muted()),
+                    );
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("plan_list")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for (index, plan) in self.saved_plans.iter().enumerate().rev() {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        format!("{}. {}", index + 1, plan.label),
+                                    )
+                                    .clicked()
+                                {
+                                    open_plan = Some(plan.text.clone());
+                                }
+                                let age = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|now| now.as_secs().saturating_sub(plan.at))
+                                    .unwrap_or(0);
+                                ui.label(
+                                    RichText::new(format!("{age}s ago · {} chars", plan.sql.len()))
+                                        .size(10.0)
+                                        .color(theme::faint()),
+                                );
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.saved_plans.len() >= 2,
+                            egui::Button::new("Compare last two"),
+                        )
+                        .clicked()
+                    {
+                        compare = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if let Some(text) = open_plan {
+                self.open_pager("EXPLAIN plan", text);
+                self.plan_view = false;
+            }
+            if compare {
+                self.plan_view = false;
+                let n = self.saved_plans.len();
+                let before = self.saved_plans[n - 2].clone();
+                let after = self.saved_plans[n - 1].clone();
+                let mut text = format!(
+                    "plan compare\n- before: {}\n+ after:  {}\n\n",
+                    before.label, after.label
+                );
+                let old: Vec<&str> = before.text.lines().collect();
+                let new: Vec<&str> = after.text.lines().collect();
+                for row in 0..old.len().max(new.len()) {
+                    match (old.get(row), new.get(row)) {
+                        (Some(a), Some(b)) if a == b => text.push_str(&format!("  {a}\n")),
+                        (Some(a), Some(b)) => {
+                            text.push_str(&format!("- {a}\n+ {b}\n"));
+                        }
+                        (Some(a), None) => text.push_str(&format!("- {a}\n")),
+                        (None, Some(b)) => text.push_str(&format!("+ {b}\n")),
+                        (None, None) => {}
+                    }
+                }
+                self.plan_compare = Some(text);
+            }
+            if close {
+                self.plan_view = false;
+            }
+        }
+
+        if let Some(text) = self.plan_compare.clone() {
+            let mut close = false;
+            egui::Window::new("Plan compare")
+                .collapsible(false)
+                .resizable(true)
+                .default_width(680.0)
+                .default_height(460.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        for line in text.lines() {
+                            let color = if line.starts_with('+') {
+                                theme::teal()
+                            } else if line.starts_with('-') {
+                                theme::red()
+                            } else {
+                                theme::ink()
+                            };
+                            ui.label(RichText::new(line).monospace().size(11.0).color(color));
+                        }
+                    });
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            if close {
+                self.plan_compare = None;
+            }
+        }
+
         if let Some((sql, label)) = self.pending_confirm.clone() {
             let mut confirm = false;
             let mut cancel = false;
@@ -1040,6 +1991,92 @@ impl PgxApp {
             }
         }
 
+        if let Some(insert) = self.insert_row.as_mut() {
+            let mut stage = false;
+            let mut cancel = false;
+            egui::Window::new(format!("Insert row · {}", insert.table))
+                .collapsible(false)
+                .resizable(true)
+                .default_width(460.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Empty value stages NULL; other values are quoted literals.")
+                            .size(10.5)
+                            .color(theme::muted()),
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for (index, column) in insert.columns.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [150.0, 18.0],
+                                        egui::Label::new(
+                                            RichText::new(column)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::ink()),
+                                        ),
+                                    );
+                                    if let Some(value) = insert.values.get_mut(index) {
+                                        ui.add(
+                                            egui::TextEdit::singleline(value)
+                                                .hint_text("NULL")
+                                                .desired_width(250.0)
+                                                .margin(Margin::symmetric(7, 3)),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(ui, "Stage insert", true).clicked() {
+                            stage = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if stage {
+                let insert = self.insert_row.take().expect("insert row");
+                let columns = insert
+                    .columns
+                    .iter()
+                    .map(|column| quote_ident(column))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let values = insert
+                    .values
+                    .iter()
+                    .map(|value| {
+                        if value.trim().is_empty() {
+                            "NULL".to_owned()
+                        } else {
+                            sql_literal(value)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "INSERT INTO {} ({columns}) VALUES ({values})",
+                    quote_table_ref(&insert.table)
+                );
+                if self.pre_edit_results.is_none() {
+                    self.pre_edit_results = Some(self.results.clone());
+                }
+                self.data_edits.push(sql);
+                self.status = format!(
+                    "staged insert {} — commit with toolbar",
+                    self.data_edits.len()
+                );
+            } else if cancel {
+                self.insert_row = None;
+            }
+        }
+
         let mut export_request: Option<(Format, String)> = None;
         let mut copy_request: Option<Format> = None;
         let mut export_cancel = false;
@@ -1132,6 +2169,7 @@ impl PgxApp {
                 FileDialogKind::SaveAs => "Save SQL file as",
                 FileDialogKind::SchemaSvg => "Export schema SVG",
                 FileDialogKind::SchemaText => "Export schema text",
+                FileDialogKind::ThemeImport => "Import terminal colour scheme",
             };
             let recent = self.config.recent_files.clone();
             egui::Modal::new(egui::Id::new("file_dialog")).show(ctx, |ui| {
@@ -1203,6 +2241,20 @@ impl PgxApp {
                             Err(error) => self.error = Some(format!("export failed: {error}")),
                         }
                     }
+                    FileDialogKind::ThemeImport => match std::fs::read_to_string(&path) {
+                        Ok(text) => match theme::import_scheme(ctx, &text) {
+                            Ok(label) => {
+                                self.config.theme = "imported".into();
+                                self.config.custom_theme = Some(text);
+                                let _ = self.config.save();
+                                self.status = format!("theme {label} imported from {path}");
+                            }
+                            Err(error) => {
+                                self.error = Some(format!("theme import failed: {error}"))
+                            }
+                        },
+                        Err(error) => self.error = Some(format!("read failed: {error}")),
+                    },
                 }
             } else if cancel {
                 self.dialog = None;
@@ -1244,7 +2296,20 @@ impl PgxApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for line in &lines {
+                                let trimmed = line.trim_start();
                                 let color = if !pager.query.trim().is_empty() {
+                                    theme::blue()
+                                } else if trimmed.starts_with('+') || trimmed.starts_with("+ ") {
+                                    theme::teal()
+                                } else if trimmed.starts_with('-') || trimmed.starts_with("- ") {
+                                    theme::red()
+                                } else if trimmed.starts_with('~') || line.contains("slowest") {
+                                    theme::amber()
+                                } else if trimmed.starts_with("EXPLAIN plan")
+                                    || trimmed.starts_with("schema diff")
+                                    || trimmed.starts_with("plan compare")
+                                    || trimmed.starts_with("compare ")
+                                {
                                     theme::blue()
                                 } else {
                                     theme::ink()
@@ -1260,31 +2325,141 @@ impl PgxApp {
 
         if self.help_open {
             let mut close = false;
+            let tabs = ["Keys", "Commands", "Schema", "Cheat"];
+            let key_rows: Vec<(String, String)> = vec![
+                (
+                    self.binding("run"),
+                    "Run selection or current statement".into(),
+                ),
+                (self.binding("run_all"), "Run whole buffer".into()),
+                (self.binding("palette"), "Command palette".into()),
+                (self.binding("format"), "Format SQL".into()),
+                (self.binding("find"), "Find / replace in editor".into()),
+                (self.binding("save"), "Save SQL file".into()),
+                (self.binding("help"), "Open this help".into()),
+                ("Esc".into(), "Close overlay / cancel prompt".into()),
+            ];
+            let command_rows: Vec<(&str, &str)> = vec![
+                (
+                    "Ctrl+Enter / F5",
+                    "run statement or selection / whole buffer",
+                ),
+                (":format", "format active SQL buffer"),
+                (
+                    ":\\d family, \\l, \\c, \\i, \\o, \\pset, \\watch, \\copy",
+                    "native psql meta commands",
+                ),
+                (
+                    "Schema diff…",
+                    "compare two connections from palette or Schema page",
+                ),
+                ("EXPLAIN plans…", "plan history and comparison from palette"),
+                (
+                    "Theme gallery…",
+                    "switch theme, design presets, import scheme",
+                ),
+                ("Edit keymap…", "rebind GUI actions with conflict detection"),
+            ];
+            let schema_rows: Vec<(&str, &str)> = vec![
+                (
+                    "Schema page",
+                    "interactive graph with FK edges, pan, zoom and filter",
+                ),
+                (
+                    "Schema tree",
+                    "lazy catalog tree with filter and detail inspector",
+                ),
+                ("Export SVG / text", "shareable schema diagram snapshots"),
+                (
+                    "Schema diff…",
+                    "compare tables, columns, indexes and constraints",
+                ),
+            ];
+            let cheat_rows: Vec<(&str, &str)> = vec![
+                (
+                    "Results",
+                    "click cell · drag range · header click sorts · drag edge resizes",
+                ),
+                (
+                    "Columns",
+                    "Columns menu hides / freezes / unfreezes columns",
+                ),
+                (
+                    "Context menu",
+                    "copy cell/row/selection, inspect, edit, delete, duplicate",
+                ),
+                (
+                    "Pager",
+                    "filter lines with green + / red - diff highlighting",
+                ),
+            ];
             egui::Window::new("pgx help")
                 .collapsible(false)
                 .resizable(true)
-                .default_width(620.0)
+                .default_width(680.0)
                 .default_height(520.0)
                 .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        for (index, tab) in tabs.iter().enumerate() {
+                            if ui.selectable_label(self.help_tab == index, *tab).clicked() {
+                                self.help_tab = index;
+                            }
+                        }
+                        ui.separator();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.help_query)
+                                .hint_text("Search help…")
+                                .desired_width(200.0),
+                        );
+                    });
+                    ui.separator();
+                    let needle = self.help_query.trim().to_ascii_lowercase();
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.heading("pgx-gui · Fieldnote");
-                        ui.label("Ctrl+Enter  Run selection/statement");
-                        ui.label("Ctrl+F5      Run whole buffer");
-                        ui.label("Ctrl+P       Command palette");
-                        ui.label("Ctrl+Shift+F Format SQL");
-                        ui.label("F1           Help");
-                        ui.label("Esc          Close overlay / cancel prompt");
-                        ui.separator();
-                        ui.label("Results: click cell · double-click inspect · right-click menu (copy/inspect/edit/delete)");
-                        ui.label("Pager / Export / Pin / Compare / Lineage buttons live in the results header/footer and palette");
-                        ui.label("Pages: Query, History, Snippets, Pinned, Connections, Schema, Settings, Macros");
-                        ui.label("File tabs: open/save SQL files, recent files, tabs with + and middle-click close");
-                        ui.label("psql: \\d family, \\l, \\c, \\i, \\o, \\pset, \\watch, \\copy, \\e, \\g, \\gx");
-                        ui.separator();
-                        ui.label("Schema inspector: click a table/view to load column cards, indexes and constraints");
-                        ui.label("Schema graph: export SVG or text from the Schema page");
-                        ui.label("Notifications: bell in the top bar; enter comma-separated channels and Listen");
-                        ui.label("Guard: dangerous SQL prompts; read-only rejects writes client-side");
+                        let mut render_rows = |rows: Vec<(String, String)>| {
+                            for (keys, description) in rows {
+                                if !needle.is_empty()
+                                    && !keys.to_ascii_lowercase().contains(&needle)
+                                    && !description.to_ascii_lowercase().contains(&needle)
+                                {
+                                    continue;
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [160.0, 18.0],
+                                        egui::Label::new(
+                                            RichText::new(keys)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::blue()),
+                                        ),
+                                    );
+                                    ui.label(
+                                        RichText::new(description).size(11.5).color(theme::ink()),
+                                    );
+                                });
+                            }
+                        };
+                        match self.help_tab {
+                            0 => render_rows(key_rows),
+                            1 => render_rows(
+                                command_rows
+                                    .iter()
+                                    .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                                    .collect(),
+                            ),
+                            2 => render_rows(
+                                schema_rows
+                                    .iter()
+                                    .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                                    .collect(),
+                            ),
+                            _ => render_rows(
+                                cheat_rows
+                                    .iter()
+                                    .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                                    .collect(),
+                            ),
+                        }
                     });
                     ui.separator();
                     if ui.button("Close").clicked() {
@@ -1322,6 +2497,11 @@ impl PgxApp {
                 ("Go to Pinned", "pinned", "page"),
                 ("Go to Connections", "connections", "page"),
                 ("Go to Settings", "settings", "page"),
+                ("Find / replace in editor", "find", "Ctrl+F"),
+                ("Theme gallery…", "theme_gallery", ""),
+                ("Edit keymap…", "keymap_editor", ""),
+                ("Schema diff…", "schema_diff", ""),
+                ("EXPLAIN plans…", "plans", ""),
                 ("Help", "help", "F1"),
             ];
             let needle = self.palette_query.trim().to_ascii_lowercase();
@@ -1919,6 +3099,24 @@ impl PgxApp {
             "settings" => self.page = Page::Settings,
             "macros" => self.page = Page::Macros,
             "help" => self.help_open = true,
+            "find" => self.find.open = true,
+            "theme_gallery" => self.theme_gallery = true,
+            "keymap_editor" => {
+                self.keymap_editor = Some(KeymapEditor {
+                    selected: 0,
+                    capturing: false,
+                    message: "select an action, press Capture, then press keys".into(),
+                    conflict: None,
+                });
+            }
+            "schema_diff" => {
+                self.schema_diff = Some(SchemaDiffDialog {
+                    left: String::new(),
+                    right: String::new(),
+                    running: false,
+                });
+            }
+            "plans" => self.plan_view = true,
             command if command.starts_with("table:") => {
                 let id = command.trim_start_matches("table:");
                 if let Some((schema, table)) = id.rsplit_once('.') {
@@ -1939,35 +3137,41 @@ impl PgxApp {
         }
     }
 
+    fn binding(&self, id: &str) -> String {
+        if let Some(override_keys) = self.config.keymap_overrides.get(id)
+            && !override_keys.is_empty()
+        {
+            return override_keys.join("+");
+        }
+        default_binding(id).to_owned()
+    }
+
     fn handle_shortcuts(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let run_shortcut =
-            ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-        if run_shortcut {
-            self.run_query(ctx, false);
+        let mut triggered: Vec<&str> = Vec::new();
+        for (id, _, _) in GUI_ACTIONS {
+            let binding = self.binding(id);
+            let Some((mods, key)) = parse_binding(&binding) else {
+                continue;
+            };
+            if ui.input_mut(|input| input.consume_key(mods, key)) {
+                triggered.push(id);
+            }
         }
-        let run_all =
-            ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F5));
-        if run_all {
-            self.run_query(ctx, true);
-        }
-        let palette =
-            ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P));
-        if palette {
-            self.palette_open = true;
-            self.palette_query.clear();
-        }
-        let help = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1));
-        if help {
-            self.help_open = true;
-        }
-        let format = ui.input_mut(|input| {
-            input.consume_key(
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                egui::Key::F,
-            )
-        });
-        if format {
-            self.format_editor();
+        for id in triggered {
+            match id {
+                "run" => self.run_query(ctx, false),
+                "run_all" => self.run_query(ctx, true),
+                "palette" => {
+                    self.palette_open = true;
+                    self.palette_query.clear();
+                    self.palette_selected = 0;
+                }
+                "help" => self.help_open = true,
+                "format" => self.format_editor(),
+                "find" => self.find.open = true,
+                "save" => self.write_file(None),
+                _ => {}
+            }
         }
         let text_focused = ctx.memory(|memory| memory.focused().is_some());
         let esc = !text_focused
@@ -1975,6 +3179,106 @@ impl PgxApp {
         if esc {
             self.completion.open = false;
             self.cancel_top_modal();
+        }
+    }
+
+    fn find_next_match(&mut self) {
+        let query = self.find.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let haystack = if self.find.case_sensitive {
+            self.sql.clone()
+        } else {
+            self.sql.to_lowercase()
+        };
+        let needle = if self.find.case_sensitive {
+            query
+        } else {
+            query.to_lowercase()
+        };
+        let chars: Vec<char> = self.sql.chars().collect();
+        let start_char = self.editor_cursor.min(chars.len());
+        let start_byte: usize = chars[..start_char].iter().map(|c| c.len_utf8()).sum();
+        let found = haystack
+            .get(start_byte..)
+            .and_then(|rest| rest.find(&needle))
+            .map(|offset| start_byte + offset)
+            .or_else(|| haystack.find(&needle));
+        if let Some(byte) = found {
+            let start_char = self.sql[..byte].chars().count();
+            let end_char = start_char + needle.chars().count();
+            self.editor_selection = Some((start_char, end_char));
+            self.editor_cursor = end_char;
+            self.status = format!("match at char {}", start_char + 1);
+        } else {
+            self.status = format!("no match for {:?}", self.find.query);
+        }
+    }
+
+    fn replace_next_match(&mut self) {
+        let query = self.find.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        self.find_next_match();
+        let Some((start, end)) = self.editor_selection else {
+            return;
+        };
+        let chars: Vec<char> = self.sql.chars().collect();
+        if start >= chars.len() || end > chars.len() {
+            return;
+        }
+        let selected: String = chars[start..end].iter().collect();
+        let matches = if self.find.case_sensitive {
+            selected == query
+        } else {
+            selected.eq_ignore_ascii_case(&query)
+        };
+        if !matches {
+            return;
+        }
+        let mut next: Vec<char> = Vec::with_capacity(chars.len());
+        next.extend_from_slice(&chars[..start]);
+        next.extend(self.find.replacement.chars());
+        next.extend_from_slice(&chars[end..]);
+        self.sql = next.into_iter().collect();
+        self.editor_cursor = start + self.find.replacement.chars().count();
+        self.editor_selection = None;
+        self.sync_tab();
+        self.status = "replaced match".into();
+    }
+
+    fn replace_all_matches(&mut self) {
+        let query = self.find.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let replacement = self.find.replacement.clone();
+        let before = self.sql.clone();
+        if self.find.case_sensitive {
+            self.sql = self.sql.replace(&query, &replacement);
+        } else {
+            let lower = self.sql.to_lowercase();
+            let needle = query.to_lowercase();
+            let mut out = String::new();
+            let mut cursor = 0usize;
+            while let Some(offset) = lower[cursor..].find(&needle) {
+                let start = cursor + offset;
+                let end = start + needle.len();
+                out.push_str(&before[cursor..start]);
+                out.push_str(&replacement);
+                cursor = end;
+            }
+            out.push_str(&before[cursor..]);
+            self.sql = out;
+        }
+        let count = before.matches(&query).count();
+        if self.sql != before {
+            self.sync_tab();
+            self.status = format!("replaced {count} occurrence(s)");
+        } else {
+            self.status = format!("no match for {:?}", self.find.query);
         }
     }
 
@@ -2194,6 +3498,10 @@ impl PgxApp {
             self.watch = None;
         }
         self.last_run_sql = Some(sql.clone());
+        if let Some(recording) = self.macro_recording.as_mut() {
+            recording.body.push(sql.clone());
+        }
+        self.persist_session();
         worker::spawn_query(
             &self.runtime,
             ctx,
@@ -2505,24 +3813,46 @@ impl PgxApp {
     fn compare_with_pinned(&mut self, pinned: &PinnedResult) {
         let current = self.results_text();
         let previous = format_sets_text(&pinned.sets);
-        let mut text = format!("compare {} with current\n\n", pinned.name);
+        let old_lines: Vec<&str> = previous.lines().collect();
+        let new_lines: Vec<&str> = current.lines().collect();
+        let mut text = format!("compare  pinned: {}  |  current\n\n", pinned.name);
+        let short = |line: &str| -> String {
+            if line.chars().count() <= 54 {
+                line.to_owned()
+            } else {
+                format!("{}…", line.chars().take(53).collect::<String>())
+            }
+        };
         let mut different = false;
-        for (index, (a, b)) in previous.lines().zip(current.lines()).enumerate() {
-            if a != b {
-                different = true;
-                text.push_str(&format!("line {}:\n  - {a}\n  + {b}\n", index + 1));
+        text.push_str(&format!(
+            "{:<56} │ current\n",
+            format!("pinned ({})", pinned.name)
+        ));
+        text.push_str(&format!("{:-<56}-┼{:-<54}\n", "", ""));
+        for index in 0..old_lines.len().max(new_lines.len()) {
+            match (old_lines.get(index), new_lines.get(index)) {
+                (Some(a), Some(b)) if a == b => {
+                    text.push_str(&format!("  {:<56} │\n", short(a)));
+                }
+                (Some(a), Some(b)) => {
+                    different = true;
+                    text.push_str(&format!("- {:<56} │ + {}\n", short(a), short(b)));
+                }
+                (Some(a), None) => {
+                    different = true;
+                    text.push_str(&format!("- {:<56} │\n", short(a)));
+                }
+                (None, Some(b)) => {
+                    different = true;
+                    text.push_str(&format!("  {:<56} │ + {}\n", "", short(b)));
+                }
+                (None, None) => {}
             }
         }
-        if previous.lines().count() != current.lines().count() {
-            different = true;
-            text.push_str(&format!(
-                "line count: pinned {} · current {}\n",
-                previous.lines().count(),
-                current.lines().count()
-            ));
-        }
         if !different {
-            text.push_str("results are identical\n");
+            text.push_str("\nresults are identical\n");
+        } else {
+            text.push_str("\n- pinned only   + current only   (green/+ current, red/- pinned)\n");
         }
         self.open_pager("compare results", text);
     }
@@ -2838,6 +4168,13 @@ impl PgxApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    if let Some(recording) = self.macro_recording.as_ref() {
+                        let label = format!("● rec {}", recording.name);
+                        ui.label(RichText::new(label).size(11.0).color(theme::red()));
+                        if card_button(ui, "Stop", false).clicked() {
+                            self.stop_macro_recording();
+                        }
+                    }
                     if self.running {
                         ui.spinner();
                     }
@@ -3204,6 +4541,7 @@ impl PgxApp {
     }
 
     fn query_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.load_grid_config();
         let result_elapsed = self.result_elapsed_ms;
         let mut grid_action: Option<GridAction> = None;
         let can_run = self.connection.is_some() && !self.running;
@@ -3332,6 +4670,19 @@ impl PgxApp {
                 }
             }
             GridAction::Lineage => self.show_lineage(),
+            GridAction::ExplainPlan => {
+                if let Some(text) = self.active_plan_text() {
+                    let sql = if self.result_sql.trim().is_empty() {
+                        self.sql.clone()
+                    } else {
+                        self.result_sql.clone()
+                    };
+                    self.record_explain_plan(&sql);
+                    self.open_pager("EXPLAIN plan", text);
+                } else {
+                    self.error = Some("no EXPLAIN plan in the active result".into());
+                }
+            }
             GridAction::ToggleExpanded => {
                 self.status = if self.grid.expanded {
                     "expanded rows".into()
@@ -3340,6 +4691,145 @@ impl PgxApp {
                 };
             }
             GridAction::Run => self.run_query(ctx, false),
+            GridAction::SettingsChanged => {
+                self.save_grid_config();
+            }
+            GridAction::Copied { message } => {
+                self.status = message;
+            }
+            GridAction::DuplicateRow { row } => {
+                if self.config.read_only {
+                    self.error = Some("read-only: write rejected".into());
+                    return;
+                }
+                let Some(table) = infer_table(&self.result_sql) else {
+                    self.error = Some("cannot infer table — run SELECT ... FROM table".into());
+                    return;
+                };
+                let Some(set) = self.results.get(self.active_result) else {
+                    return;
+                };
+                let Some(row_data) = set.rows.get(row).cloned() else {
+                    return;
+                };
+                let columns = set.columns.clone();
+                let sql = format!(
+                    "INSERT INTO {} ({}) VALUES ({})",
+                    quote_table_ref(&table),
+                    columns
+                        .iter()
+                        .map(|c| quote_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    row_data
+                        .iter()
+                        .map(|cell| match cell {
+                            Some(value) => sql_literal(value),
+                            None => "NULL".into(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                if self.pre_edit_results.is_none() {
+                    self.pre_edit_results = Some(self.results.clone());
+                }
+                self.data_edits.push(sql);
+                self.status = format!(
+                    "staged duplicate insert {} — commit with toolbar",
+                    self.data_edits.len()
+                );
+            }
+            GridAction::InsertRow => {
+                if self.config.read_only {
+                    self.error = Some("read-only: write rejected".into());
+                    return;
+                }
+                let Some(table) = infer_table(&self.result_sql) else {
+                    self.error = Some("cannot infer table — run SELECT ... FROM table".into());
+                    return;
+                };
+                let Some(set) = self.results.get(self.active_result) else {
+                    return;
+                };
+                self.insert_row = Some(InsertRowState {
+                    table,
+                    columns: set.columns.clone(),
+                    values: vec![String::new(); set.columns.len()],
+                });
+            }
+        }
+    }
+
+    fn grid_columns_key(&self) -> Option<String> {
+        let set = self.results.get(self.active_result)?;
+        (!set.columns.is_empty()).then(|| set.columns.join("|"))
+    }
+
+    fn load_grid_config(&mut self) {
+        let key = self.grid_columns_key();
+        if key == self.grid_config_key {
+            return;
+        }
+        self.grid_config_key = key.clone();
+        let Some(key) = key else {
+            return;
+        };
+        let column_count = self
+            .results
+            .get(self.active_result)
+            .map_or(0, |set| set.columns.len());
+        self.grid.set_persisted_widths(
+            self.config
+                .column_widths
+                .get(&key)
+                .map_or(&[][..], Vec::as_slice),
+        );
+        self.grid.hidden_columns.clear();
+        if let Some(hidden) = self.config.hidden_columns.get(&key) {
+            let hidden: std::collections::HashSet<usize> = hidden
+                .iter()
+                .copied()
+                .filter(|index| *index < column_count)
+                .collect();
+            if hidden.len() < column_count {
+                self.grid.hidden_columns = hidden;
+            }
+        }
+        self.grid.frozen_cols = self
+            .config
+            .frozen_columns
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .min(4);
+    }
+
+    fn save_grid_config(&mut self) {
+        let Some(key) = self.grid_columns_key() else {
+            return;
+        };
+        let widths = self.grid.explicit_width_values();
+        if widths.iter().any(|width| *width > 0.0) {
+            self.config.column_widths.insert(key.clone(), widths);
+        } else {
+            self.config.column_widths.remove(&key);
+        }
+        let mut hidden: Vec<usize> = self.grid.hidden_columns.iter().copied().collect();
+        hidden.sort_unstable();
+        if hidden.is_empty() {
+            self.config.hidden_columns.remove(&key);
+        } else {
+            self.config.hidden_columns.insert(key.clone(), hidden);
+        }
+        if self.grid.frozen_cols == 0 {
+            self.config.frozen_columns.remove(&key);
+        } else {
+            self.config
+                .frozen_columns
+                .insert(key, self.grid.frozen_cols);
+        }
+        if let Err(error) = self.config.save() {
+            self.error = Some(format!("config save failed: {error}"));
         }
     }
 
@@ -3515,6 +5005,69 @@ impl PgxApp {
                             .color(theme::faint()),
                         );
                     });
+                }
+
+                if self.find.open {
+                    let mut find_next = false;
+                    let mut replace_next = false;
+                    let mut replace_all = false;
+                    let mut close_find = false;
+                    egui::Frame::new()
+                        .fill(theme::panel_hi())
+                        .stroke(Stroke::new(1.0, theme::line()))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new("Find")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(theme::muted()),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.find.query)
+                                        .hint_text("search text")
+                                        .desired_width(170.0),
+                                );
+                                ui.checkbox(&mut self.find.case_sensitive, "Aa");
+                                ui.label(
+                                    RichText::new("Replace")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(theme::muted()),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.find.replacement)
+                                        .hint_text("replacement")
+                                        .desired_width(170.0),
+                                );
+                                if card_button(ui, "Next", false).clicked() {
+                                    find_next = true;
+                                }
+                                if card_button(ui, "Replace", false).clicked() {
+                                    replace_next = true;
+                                }
+                                if card_button(ui, "All", false).clicked() {
+                                    replace_all = true;
+                                }
+                                if card_button(ui, "×", false).clicked() {
+                                    close_find = true;
+                                }
+                            });
+                        });
+                    if find_next {
+                        self.find_next_match();
+                    }
+                    if replace_next {
+                        self.replace_next_match();
+                    }
+                    if replace_all {
+                        self.replace_all_matches();
+                    }
+                    if close_find {
+                        self.find.open = false;
+                    }
                 }
 
                 if self.completion.open && !self.completion.candidates.is_empty() {
@@ -3948,19 +5501,36 @@ impl PgxApp {
                     }
                 }
                 if card_button(ui, "Insert", false).clicked() {
-                    insert_text_at_cursor(
-                        &mut self.sql,
-                        &mut self.editor_cursor,
-                        &self.snippet_form.body,
-                    );
-                    self.sync_tab();
-                    self.page = Page::Query;
+                    let body = self.snippet_form.body.clone();
+                    let names = snippet_placeholders(&body);
+                    if names.is_empty() {
+                        insert_text_at_cursor(&mut self.sql, &mut self.editor_cursor, &body);
+                        self.sync_tab();
+                        self.page = Page::Query;
+                    } else {
+                        self.snippet_prompt = Some(SnippetPrompt {
+                            template: body,
+                            values: vec![String::new(); names.len()],
+                            names,
+                            mode: SnippetPromptMode::Insert,
+                            snippet_name: self.snippet_form.name.clone(),
+                        });
+                    }
                 }
                 if card_button(ui, "Run", false).clicked() {
                     let body = self.snippet_form.body.clone();
-                    if !body.trim().is_empty() {
+                    let names = snippet_placeholders(&body);
+                    if names.is_empty() && !body.trim().is_empty() {
                         self.page = Page::Query;
                         self.submit_sql(ctx, body);
+                    } else if !names.is_empty() {
+                        self.snippet_prompt = Some(SnippetPrompt {
+                            template: body,
+                            values: vec![String::new(); names.len()],
+                            names,
+                            mode: SnippetPromptMode::Run,
+                            snippet_name: self.snippet_form.name.clone(),
+                        });
                     }
                 }
                 if let Some(name) = self.snippet_form.editing.clone()
@@ -3985,7 +5555,15 @@ impl PgxApp {
             "macros",
             "Macros",
             "Local SQL and meta command batches in macros.toml",
-            |_ui| {},
+            |ui| {
+                if self.macro_recording.is_some() {
+                    if theme::primary_button(ui, "Stop recording", true).clicked() {
+                        self.stop_macro_recording();
+                    }
+                } else if card_button(ui, "Record", false).clicked() {
+                    self.macro_record_prompt = Some(String::new());
+                }
+            },
         );
         let names = self.macros.names();
         let mut load: Option<String> = None;
@@ -4399,6 +5977,8 @@ impl PgxApp {
         let mut refresh = false;
         let mut export_svg = false;
         let mut export_text = false;
+        let mut open_diff = false;
+        let mut detail: Option<CatalogNode> = None;
         page_header(
             ui,
             "schema",
@@ -4407,6 +5987,9 @@ impl PgxApp {
             |ui| {
                 if card_button(ui, "Refresh", false).clicked() {
                     refresh = true;
+                }
+                if card_button(ui, "Diff…", false).clicked() {
+                    open_diff = true;
                 }
                 if card_button(ui, "Export SVG", false).clicked() {
                     export_svg = true;
@@ -4421,6 +6004,13 @@ impl PgxApp {
         );
         if refresh {
             self.refresh_graph(ctx);
+        }
+        if open_diff {
+            self.schema_diff = Some(SchemaDiffDialog {
+                left: self.connection_label.clone(),
+                right: String::new(),
+                running: false,
+            });
         }
         if export_svg {
             self.dialog = Some(FileDialog {
@@ -4438,86 +6028,258 @@ impl PgxApp {
             self.refresh_graph(ctx);
         }
         let graph = self.schema_graph.clone();
-        let mut detail: Option<CatalogNode> = None;
-        egui::ScrollArea::both()
-            .id_salt("schema_page")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if graph.tables.is_empty() {
-                    empty_state(
-                        ui,
-                        "◫",
-                        "No schema graph yet",
-                        "Connect and refresh to map tables, columns and relations.",
-                    );
-                    return;
+        let needle = self.schema_graph_filter.trim().to_ascii_lowercase();
+        let visible: Vec<(usize, &pgx_db::schema_graph::GraphTable)> = graph
+            .tables
+            .iter()
+            .enumerate()
+            .filter(|(_, table)| {
+                needle.is_empty()
+                    || format!("{}.{}", table.schema, table.name)
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || table
+                        .columns
+                        .iter()
+                        .any(|column| column.name.to_ascii_lowercase().contains(&needle))
+            })
+            .collect();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("⌕").size(12.0).color(theme::faint()));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.schema_graph_filter)
+                    .hint_text("Filter tables or columns…")
+                    .desired_width(220.0)
+                    .margin(Margin::symmetric(7, 3)),
+            );
+            if !self.schema_graph_filter.is_empty() && ui.button("×").clicked() {
+                self.schema_graph_filter.clear();
+            }
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "{} tables · {} edges",
+                    graph.tables.len(),
+                    graph.edges.len()
+                ))
+                .monospace()
+                .size(10.5)
+                .color(theme::muted()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Reset view").clicked() {
+                    self.schema_pan = egui::Vec2::ZERO;
+                    self.schema_zoom = 1.0;
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                    for table in &graph.tables {
-                        let width = 250.0 + table.columns.len().min(12) as f32 * 4.0;
-                        let edges = graph.edges_for(&table.schema, &table.name);
-                        let height = 86.0
-                            + table.columns.len() as f32 * 18.0
-                            + if edges.is_empty() { 0.0 } else { 18.0 };
-                        pane_card(ui, width, height, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{}.{}", table.schema, table.name))
-                                        .monospace()
-                                        .size(11.5)
-                                        .strong()
-                                        .color(theme::ink()),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if card_button(ui, "Inspect", false).clicked() {
-                                        detail = Some(CatalogNode {
-                                            id: format!("{}.{}", table.schema, table.name),
-                                            parent: Some(table.schema.clone()),
-                                            kind: NodeKind::Table,
-                                            label: table.name.clone(),
-                                            has_children: true,
-                                        });
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            for column in &table.columns {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&column.name).monospace().size(10.5).color(
-                                            if column.pk {
-                                                theme::blue()
-                                            } else {
-                                                theme::ink()
-                                            },
-                                        ),
-                                    );
-                                    if column.pk {
-                                        ember_chip(ui, "PK", theme::amber(), theme::panel_hi());
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(&column.data_type)
-                                                .monospace()
-                                                .size(10.0)
-                                                .color(theme::muted()),
-                                        );
-                                    });
-                                });
-                            }
-                            if !edges.is_empty() {
-                                ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new(format!("{} relation(s)", edges.len()))
-                                        .size(10.0)
-                                        .color(theme::faint()),
-                                );
-                            }
-                        });
-                    }
-                });
+                ui.label(
+                    RichText::new(format!("{:.0}%", self.schema_zoom * 100.0))
+                        .monospace()
+                        .size(10.5)
+                        .color(theme::muted()),
+                );
+                ui.label(
+                    RichText::new("drag pan · wheel zoom · click select · double-click inspect")
+                        .size(10.0)
+                        .color(theme::faint()),
+                );
             });
+        });
+        ui.add_space(6.0);
+        if graph.tables.is_empty() {
+            ui.add_space(38.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("◫").size(26.0).color(theme::faint()));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("No schema graph yet")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::ink()),
+                );
+                ui.label(
+                    RichText::new("Connect and refresh to map tables, columns and relations.")
+                        .size(11.5)
+                        .color(theme::muted()),
+                );
+            });
+            return;
+        }
+        let available = ui.available_size();
+        let canvas_size = egui::vec2(available.x.max(320.0), available.y.max(260.0));
+        let (rect, canvas_response) =
+            ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
+        // Pan by dragging and zoom with the wheel over the canvas.
+        if canvas_response.dragged() {
+            self.schema_pan += canvas_response.drag_delta();
+        }
+        if canvas_response.hovered() {
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                let factor = (1.0 + scroll * 0.0012).clamp(0.85, 1.18);
+                self.schema_zoom = (self.schema_zoom * factor).clamp(0.35, 2.2);
+            }
+        }
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(8), theme::canvas());
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, theme::line()),
+            egui::StrokeKind::Inside,
+        );
+        let zoom = self.schema_zoom;
+        let card_w = 236.0_f32 * zoom;
+        let header_h = 28.0_f32 * zoom;
+        let row_h = 17.0_f32 * zoom;
+        let gap_x = 44.0_f32 * zoom;
+        let gap_y = 28.0_f32 * zoom;
+        let columns = ((visible.len() as f32).sqrt().ceil() as usize).clamp(1, 4);
+        let mut positions: Vec<(usize, egui::Rect)> = Vec::with_capacity(visible.len());
+        let mut cursor_y = 24.0_f32 * zoom;
+        for row in 0..visible.len().div_ceil(columns) {
+            let mut max_h = 0.0_f32;
+            for col in 0..columns {
+                let index = row * columns + col;
+                if let Some((table_index, table)) = visible.get(index) {
+                    let card_h =
+                        header_h + table.columns.len().min(14) as f32 * row_h + 10.0 * zoom;
+                    max_h = max_h.max(card_h);
+                    let pos = egui::pos2(24.0 * zoom + col as f32 * (card_w + gap_x), cursor_y);
+                    let card_rect = egui::Rect::from_min_size(
+                        rect.min + egui::vec2(pos.x, pos.y) + self.schema_pan,
+                        egui::vec2(card_w, card_h),
+                    );
+                    positions.push((*table_index, card_rect));
+                }
+            }
+            cursor_y += max_h + gap_y;
+        }
+        let position_of = |schema: &str, name: &str| -> Option<egui::Rect> {
+            positions.iter().find_map(|(index, card_rect)| {
+                let table = graph.tables.get(*index)?;
+                (table.schema == schema && table.name == name).then_some(*card_rect)
+            })
+        };
+        // Foreign-key edges first, beneath cards.
+        for edge in &graph.edges {
+            let (Some(from), Some(to)) = (
+                position_of(&edge.from_schema, &edge.from_table),
+                position_of(&edge.to_schema, &edge.to_table),
+            ) else {
+                continue;
+            };
+            if !rect.intersects(from) && !rect.intersects(to) {
+                continue;
+            }
+            let start = egui::pos2(from.right(), from.center().y);
+            let end = egui::pos2(to.left(), to.center().y);
+            let mid_x = (start.x + end.x) * 0.5;
+            let color = theme::blue().gamma_multiply(0.65);
+            let stroke = Stroke::new(1.4, color);
+            painter.line_segment([start, egui::pos2(mid_x, start.y)], stroke);
+            painter.line_segment(
+                [egui::pos2(mid_x, start.y), egui::pos2(mid_x, end.y)],
+                stroke,
+            );
+            painter.line_segment([egui::pos2(mid_x, end.y), end], stroke);
+            painter.circle_filled(end, 3.0, color);
+            if zoom > 0.7 {
+                painter.text(
+                    egui::pos2(mid_x, (start.y + end.y) * 0.5 - 6.0),
+                    Align2::CENTER_CENTER,
+                    format!("{}.{}", edge.from_table, edge.from_column),
+                    FontId::new(9.0, egui::FontFamily::Monospace),
+                    theme::faint(),
+                );
+            }
+        }
+        // Cards and hit testing.
+        for (table_index, card_rect) in &positions {
+            let Some(table) = graph.tables.get(*table_index) else {
+                continue;
+            };
+            let selected = self.schema_selected == Some(*table_index);
+            let hovered = rect.intersects(*card_rect) && ui.rect_contains_pointer(*card_rect);
+            painter.rect_filled(
+                *card_rect,
+                CornerRadius::same(6),
+                if selected {
+                    theme::blue_soft()
+                } else if hovered {
+                    theme::panel_hi()
+                } else {
+                    theme::surface()
+                },
+            );
+            painter.rect_stroke(
+                *card_rect,
+                CornerRadius::same(6),
+                Stroke::new(
+                    if selected { 1.8 } else { 1.0 },
+                    if selected {
+                        theme::blue()
+                    } else {
+                        theme::line_strong()
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                egui::pos2(
+                    card_rect.left() + 10.0 * zoom,
+                    card_rect.top() + 15.0 * zoom,
+                ),
+                Align2::LEFT_CENTER,
+                format!("{}.{}", table.schema, table.name),
+                FontId::new((12.0 * zoom).clamp(8.0, 18.0), egui::FontFamily::Monospace),
+                if selected {
+                    theme::blue()
+                } else {
+                    theme::ink()
+                },
+            );
+            let max_rows =
+                ((card_rect.height() - header_h - 10.0 * zoom) / row_h).max(0.0) as usize;
+            for (row, column) in table.columns.iter().take(max_rows).enumerate() {
+                let y = card_rect.top() + header_h + 4.0 * zoom + row as f32 * row_h;
+                let name_color = if column.pk {
+                    theme::blue()
+                } else {
+                    theme::ink()
+                };
+                painter.text(
+                    egui::pos2(card_rect.left() + 10.0 * zoom, y),
+                    Align2::LEFT_CENTER,
+                    format!("{}{}", column.name, if column.pk { " PK" } else { "" }),
+                    FontId::new((10.2 * zoom).clamp(7.0, 15.0), egui::FontFamily::Monospace),
+                    name_color,
+                );
+                painter.text(
+                    egui::pos2(card_rect.right() - 9.0 * zoom, y),
+                    Align2::RIGHT_CENTER,
+                    &column.data_type,
+                    FontId::new((9.6 * zoom).clamp(6.0, 14.0), egui::FontFamily::Monospace),
+                    theme::muted(),
+                );
+            }
+            let response = ui.interact(
+                *card_rect,
+                ui.make_persistent_id(("schema_graph_card", *table_index)),
+                egui::Sense::click(),
+            );
+            if response.clicked() {
+                self.schema_selected = Some(*table_index);
+            }
+            if response.double_clicked() {
+                detail = Some(CatalogNode {
+                    id: format!("{}.{}", table.schema, table.name),
+                    parent: Some(table.schema.clone()),
+                    kind: NodeKind::Table,
+                    label: table.name.clone(),
+                    has_children: true,
+                });
+            }
+        }
         if let Some(node) = detail {
             self.request_detail(ctx, node);
         }
@@ -4556,23 +6318,52 @@ impl PgxApp {
                             .color(theme::ink()),
                     );
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let dark = theme::is_dark_theme(&self.config.theme);
-                        if ui
-                            .selectable_label(dark, "Night Dock (dark)")
-                            .clicked()
-                            && !dark
-                        {
-                            self.config.theme = "nightdock".into();
-                            theme_changed = true;
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, label, dark) in theme::theme_presets() {
+                            let selected = self.config.theme == *id;
+                            let text = format!("{label} ({})", if *dark { "dark" } else { "light" });
+                            if ui.selectable_label(selected, text).clicked()
+                                && self.config.theme != *id
+                            {
+                                self.config.theme = (*id).into();
+                                theme_changed = true;
+                            }
                         }
-                        if ui
-                            .selectable_label(!dark, "Fieldnote (light)")
-                            .clicked()
-                            && dark
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Design")
+                                .size(11.5)
+                                .strong()
+                                .color(theme::muted()),
+                        );
+                        for (name, label) in [
+                            ("beacon", "Beacon"),
+                            ("atrium", "Atrium"),
+                            ("velvet", "Velvet"),
+                        ] {
+                            let selected = self.config.design == name;
+                            if ui.selectable_label(selected, label).clicked() {
+                                self.apply_design(name);
+                                theme_changed = true;
+                                changed = true;
+                            }
+                        }
+                        if ui.button("Import scheme…").clicked() {
+                            self.dialog = Some(FileDialog {
+                                kind: FileDialogKind::ThemeImport,
+                                path: String::new(),
+                            });
+                        }
+                        if self.config.theme == "imported"
+                            && ui.button("Clear imported").clicked()
                         {
-                            self.config.theme = "fieldnote".into();
+                            self.config.custom_theme = None;
+                            self.config.theme = "nightdock".into();
+                            theme::clear_custom_palette();
                             theme_changed = true;
+                            changed = true;
                         }
                     });
                     if theme::using_bundled_fonts() {
@@ -4585,6 +6376,12 @@ impl PgxApp {
                             .color(theme::amber()),
                         );
                     }
+                    changed |= toggle_row(
+                        ui,
+                        "Compact density",
+                        "Tighter spacing and hidden contextual hints",
+                        &mut self.config.compact,
+                    );
                     ui.add_space(10.0);
                     section_label(ui, "EDITOR");
                     changed |= toggle_row(
@@ -4627,6 +6424,31 @@ impl PgxApp {
                         "Reject writes client-side; read-only session flag applies on connect",
                         &mut self.config.read_only,
                     );
+                    ui.add_space(10.0);
+                    section_label(ui, "KEYMAP");
+                    ui.horizontal(|ui| {
+                        if card_button(ui, "Edit keymap…", false).clicked() {
+                            self.keymap_editor = Some(KeymapEditor {
+                                selected: 0,
+                                capturing: false,
+                                message: "select an action, press Capture, then press keys".into(),
+                                conflict: None,
+                            });
+                        }
+                        if card_button(ui, "Reset keymap", false).clicked() {
+                            self.config.keymap_overrides.clear();
+                            changed = true;
+                            self.status = "keymap reset to defaults".into();
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} custom binding(s)",
+                                self.config.keymap_overrides.len()
+                            ))
+                            .size(10.5)
+                            .color(theme::muted()),
+                        );
+                    });
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!(
@@ -4738,6 +6560,12 @@ impl PgxApp {
 impl eframe::App for PgxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
+    }
+}
+
+impl Drop for PgxApp {
+    fn drop(&mut self) {
+        self.persist_session();
     }
 }
 
@@ -5042,22 +6870,6 @@ fn page_header(
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter().rect_filled(line, 0.0, theme::line());
     ui.add_space(12.0);
-}
-
-fn pane_card(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(theme::panel())
-        .stroke(Stroke::new(1.0, theme::line()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_width((width - 28.0).max(80.0));
-            ui.set_min_height((height - 28.0).max(80.0));
-            ui.set_max_height((height - 28.0).max(80.0));
-            ui.vertical(|ui| {
-                add(ui);
-            });
-        });
 }
 
 fn surface_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
@@ -5622,6 +7434,28 @@ fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+fn snippet_placeholders(template: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let name = &after[..end];
+        if !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+            && !names.iter().any(|existing| existing == name)
+        {
+            names.push(name.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    names
+}
+
 fn lineage_of(sql: &str) -> (Vec<String>, Vec<String>) {
     const KEYWORDS: &[&str] = &[
         "select",
@@ -5758,7 +7592,10 @@ fn pick_sql_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{Page, PgxApp, infer_table, lineage_of, pick_sql_text};
+    use super::{
+        Page, PgxApp, infer_table, lineage_of, parse_binding, pick_sql_text, snippet_placeholders,
+    };
+    use eframe::egui;
 
     #[test]
     fn renders_every_page_headless() {
@@ -5806,6 +7643,24 @@ mod tests {
         app.cancel_top_modal();
         assert!(app.pending_confirm.is_none());
         assert!(!app.has_open_modal());
+    }
+
+    #[test]
+    fn snippet_placeholders_find_unique_names() {
+        assert_eq!(
+            snippet_placeholders("select * from {table} where id = {id} and x = '{table}'"),
+            vec!["table".to_owned(), "id".to_owned()]
+        );
+        assert!(snippet_placeholders("select 1").is_empty());
+    }
+
+    #[test]
+    fn gui_binding_parser_handles_modifiers_and_keys() {
+        let parsed = parse_binding("Ctrl+Shift+F").expect("binding");
+        assert!(parsed.0.command || parsed.0.ctrl);
+        assert!(parsed.0.shift);
+        assert_eq!(parsed.1, egui::Key::F);
+        assert!(parse_binding("Bogus+Nope").is_none());
     }
 
     #[test]

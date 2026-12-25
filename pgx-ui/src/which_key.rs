@@ -57,6 +57,7 @@ pub fn render_space(frame: &mut Frame<'_>, area: Rect, keymap: &GlobalKeymap, th
         ("run-buffer", "run buffer"),
         ("sql-editor", "query page (editor)"),
         ("sql-tree", "tables / tree"),
+        ("toggle-tree", "toggle schema sidebar"),
         ("schema-map", "schema graph (tab)"),
         ("history", "history page"),
         ("snippets", "snippets picker"),

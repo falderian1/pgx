@@ -310,6 +310,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TreeState, theme: &Them
         content_w,
         theme,
     );
+    crate::scroll::render_vertical(
+        frame,
+        area,
+        state.top,
+        usize::from(inner.height),
+        rows.len(),
+        theme,
+    );
 }
 
 fn disclosure(node: &TreeNode) -> &'static str {

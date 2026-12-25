@@ -14,9 +14,9 @@ expression: self.screen()
 │    │└──────────────────────┘
 │    │▌DATA  MESSAGES         
 │    │┌results · cols 1-1/2──┐
-│    ││kind                  │
-│    ││combining             │
-│    ││emoji                 │
+│    ││kind                  ┃
+│    ││combining             ┃
+│    ││emoji                 ┃
 │    ││tab                   │
 └────┘└◀━━━━━━━─────────────▶┘
  i insert · Alt-Enter run …   

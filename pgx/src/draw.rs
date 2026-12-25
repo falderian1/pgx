@@ -32,14 +32,14 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &AppState) {
         let visible = area.height.saturating_sub(2) as usize;
         let max_scroll = rows.len().saturating_sub(visible);
         let scroll = state.help_scroll.min(max_scroll);
-        let window = rows.get(scroll..).unwrap_or(&[]);
-        pgx_ui::help::render_tab(
+        pgx_ui::help::render_tab_scrolled(
             frame,
             frame.area(),
-            window,
+            rows.as_slice(),
             state.help_tab,
             &state.help_filter,
             state.help_searching,
+            scroll,
             theme,
         );
         return;
@@ -193,7 +193,11 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &AppState) {
                     } else {
                         inner.height as usize
                     };
-                    for message in messages.into_iter().take(limit.saturating_sub(1)) {
+                    let total_messages = messages.len();
+                    let visible_messages = limit.saturating_sub(1).max(1);
+                    let max_scroll = total_messages.saturating_sub(visible_messages);
+                    let scroll = state.notifications_scroll.min(max_scroll);
+                    for message in messages.into_iter().skip(scroll).take(visible_messages) {
                         lines.push(Line::from(vec![
                             Span::styled(
                                 format!(" {} ", message.channel),
@@ -206,6 +210,16 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &AppState) {
                                 Style::new().fg(theme.foreground()),
                             ),
                         ]));
+                    }
+                    if inner.height > 0 {
+                        pgx_ui::scroll::render_vertical(
+                            frame,
+                            rects.results,
+                            scroll,
+                            visible_messages,
+                            total_messages,
+                            theme,
+                        );
                     }
                 }
                 if !state.toasts.history().is_empty() && inner.height as usize > 5 {

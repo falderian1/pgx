@@ -68,6 +68,8 @@ pub struct GridState {
     pub row: usize,
     pub col: usize,
     pub top: usize,
+    /// Anchor for a rectangular multi-cell selection; cursor is the other corner.
+    pub selection_anchor: Option<(usize, usize)>,
     pub widths: Vec<usize>,
     pub sort: Option<(usize, bool)>,
     /// Snapshot of rows before client-side sort, for restoring original order.
@@ -104,6 +106,7 @@ impl Default for GridState {
             row: 0,
             col: 0,
             top: 0,
+            selection_anchor: None,
             widths: Vec::new(),
             sort: None,
             original_rows: None,
@@ -130,6 +133,22 @@ impl Default for GridState {
 }
 
 impl GridState {
+    /// Normalized `(min_row, max_row, min_col, max_col)` for the active range.
+    pub fn selection_range(&self) -> Option<(usize, usize, usize, usize)> {
+        let (anchor_row, anchor_col) = self.selection_anchor?;
+        Some((
+            anchor_row.min(self.row),
+            anchor_row.max(self.row),
+            anchor_col.min(self.col),
+            anchor_col.max(self.col),
+        ))
+    }
+
+    pub fn selection_contains(&self, row: usize, col: usize) -> bool {
+        self.selection_range()
+            .is_some_and(|(r0, r1, c0, c1)| row >= r0 && row <= r1 && col >= c0 && col <= c1)
+    }
+
     fn numeric_columns(&self, set: &ResultSet) -> Vec<bool> {
         let signature = content_signature(set);
         let mut cache = self.numeric_cache.borrow_mut();
@@ -308,6 +327,23 @@ impl GridState {
             offset += span;
         }
         fallback
+    }
+
+    /// Column under a click on the header row (for click-to-sort).
+    pub fn header_at_point(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
+        let inner = grid_inner(area, self.border);
+        if y != inner.y || x < inner.x || x >= inner.x + inner.width {
+            return None;
+        }
+        let gutter = if self.show_rownums {
+            self.row_digits + 3
+        } else {
+            0
+        };
+        if usize::from(x - inner.x) < gutter {
+            return None;
+        }
+        self.column_at_point(inner, x)
     }
 
     pub fn border_at_point(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
@@ -756,6 +792,15 @@ pub fn render(
 
     if sets.len() > 1 && !state.detail_mode && !state.expanded {
         render_combined_content(frame, area, inner, sets, active, state, theme);
+        let total = combined_line_count(sets, state);
+        crate::scroll::render_vertical(
+            frame,
+            area,
+            state.combined_scroll,
+            usize::from(inner.height),
+            total,
+            theme,
+        );
         return;
     }
 
@@ -849,6 +894,7 @@ pub fn render(
             .collect();
         let paragraph = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
         frame.render_widget(paragraph, inner);
+        crate::scroll::render_vertical(frame, area, state.top, visible, set.rows.len(), theme);
         return;
     }
     if state.expanded {
@@ -961,6 +1007,7 @@ pub fn render(
     if state.border != 0 && !columns.is_empty() {
         render_horizontal_scrollbar(frame, area, set, state, &widths, &columns, available, theme);
     }
+    crate::scroll::render_vertical(frame, area, start_pos, visible, row_indices.len(), theme);
 }
 
 const MAX_DISPLAY_BYTES: usize = 1_048_576;
@@ -1357,6 +1404,9 @@ fn build_visible_line(
         };
         if let Some(color) = highlight {
             style = style.fg(color);
+        }
+        if !header && row_index.is_some_and(|row| state.selection_contains(row, index)) {
+            style = style.bg(theme.highlight()).fg(theme.foreground());
         }
         if !header && index == active_col {
             style = style

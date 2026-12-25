@@ -650,6 +650,11 @@ fn dispatch_scope(state: &AppState, scope: &str, id: &str, key: KeyEvent) -> Opt
     let actions = match scope {
         "pane" => match id {
             "toggle-maximize" => vec![Action::PanePrefix, Action::ToggleMaximize],
+            "toggle-tree" => vec![Action::PanePrefix, Action::ToggleTree],
+            "shrink-sidebar" => vec![Action::PanePrefix, Action::ResizeTreeStep(-1)],
+            "grow-sidebar" => vec![Action::PanePrefix, Action::ResizeTreeStep(1)],
+            "shrink-editor" => vec![Action::PanePrefix, Action::ResizeEditorStep(-1)],
+            "grow-editor" => vec![Action::PanePrefix, Action::ResizeEditorStep(1)],
             "tree" => vec![Action::Focus(Pane::Tree)],
             "results" => vec![Action::Focus(Pane::Results)],
             "editor" => vec![Action::Focus(Pane::Editor)],
@@ -673,6 +678,7 @@ fn dispatch_scope(state: &AppState, scope: &str, id: &str, key: KeyEvent) -> Opt
                         Action::Focus(Pane::Tree),
                     ]);
                 }
+                "toggle-tree" => Action::ToggleTree,
                 "history" => Action::PageSwitch(Page::History),
                 "schema-map" => Action::SchemaMapOpen,
                 "snippets" => Action::PickerOpenSnippets,
@@ -714,6 +720,9 @@ fn dispatch_scope(state: &AppState, scope: &str, id: &str, key: KeyEvent) -> Opt
             "row-numbers" => vec![Action::GridToggleRowNumbers],
             "copy-cell" => vec![Action::GridCopyCell],
             "copy-row" => vec![Action::GridCopyRow],
+            "range-select" => vec![Action::GridRangeToggle],
+            "insert-row" => vec![Action::DataInsertRow],
+            "duplicate-row" => vec![Action::DataDuplicateRow],
             "edit-cell" => vec![Action::DataEditCell],
             "delete-row" => vec![Action::DataDeleteRow],
             "columns-picker" => vec![Action::PickerOpenColumns],
@@ -1013,6 +1022,218 @@ fn mouse_actions(
     actions
 }
 
+fn is_double_click(state: &AppState, mouse: MouseEvent) -> bool {
+    state.last_click.is_some_and(|(at, x, y)| {
+        at.elapsed() < std::time::Duration::from_millis(400) && x == mouse.column && y == mouse.row
+    })
+}
+
+fn overlay_click_actions(
+    mouse: MouseEvent,
+    state: &AppState,
+    rects: &LayoutRects,
+    size: (u16, u16),
+) -> Vec<Action> {
+    let area = ratatui::layout::Rect::new(0, 0, size.0, size.1);
+    let double = is_double_click(state, mouse);
+    let col = mouse.column;
+    let row = mouse.row;
+
+    if state.help_open {
+        // Tabs live in the top border title: " pgx help [Keys] Commands ...".
+        if row == area.y {
+            let mut x = area.x + " pgx help ".len() as u16;
+            for (index, tab) in pgx_ui::help::HelpTab::ALL.iter().enumerate() {
+                let label = tab.label();
+                let width = label.len() + usize::from(*tab == state.help_tab) * 2;
+                if col >= x && col < x + width as u16 {
+                    return vec![Action::HelpTabIndex(index)];
+                }
+                x = x.saturating_add(width as u16 + 1);
+            }
+        }
+        return vec![];
+    }
+
+    if state.picker.open {
+        let height = 12.min(rects.editor.height);
+        let width = 60.min(rects.editor.width.saturating_sub(2));
+        let x = rects
+            .editor
+            .x
+            .saturating_add(rects.editor.width.saturating_sub(width));
+        let y = rects
+            .editor
+            .y
+            .saturating_add(rects.editor.height.saturating_sub(height.saturating_add(1)));
+        let rect = ratatui::layout::Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        if !in_rect(rect, col, row) {
+            return vec![];
+        }
+        let visible = height.saturating_sub(4) as usize;
+        let start = state
+            .picker
+            .selected
+            .saturating_sub(visible.saturating_sub(1));
+        let line = row.saturating_sub(rect.y + 1) as usize;
+        if line < visible {
+            let index = start + line;
+            if index < state.picker.matches.len() {
+                let accept = double
+                    || !matches!(
+                        state.picker_mode,
+                        crate::action::PickerMode::Themes | crate::action::PickerMode::Designs
+                    );
+                return vec![Action::PickerClick { index, accept }];
+            }
+        }
+        return vec![];
+    }
+
+    if state.snippet_prompt.is_some() {
+        if let Some(prompt) = &state.snippet_prompt {
+            let rect = pgx_ui::modal::rect_for(area, prompt.names.len(), 64, 14, true);
+            if in_rect(rect, col, row) {
+                let line = row.saturating_sub(rect.y + 1) as usize;
+                if line < prompt.names.len() {
+                    return vec![Action::SnippetPromptClick(line)];
+                }
+            }
+        }
+        return vec![];
+    }
+
+    if let Some(confirm) = &state.pending_confirm {
+        let _ = confirm;
+        let rect = pgx_ui::modal::rect_for(area, 5, 76, 12, true);
+        if in_rect(rect, col, row) && row == rect.bottom().saturating_sub(1) {
+            let mid = rect.x + rect.width / 2;
+            return vec![if col < mid {
+                Action::ConfirmDangerous
+            } else {
+                Action::CancelDangerous
+            }];
+        }
+        return vec![];
+    }
+
+    if let Some(dialog) = &state.export_dialog {
+        let recent = if state.recent_export_dirs.is_empty() {
+            1
+        } else {
+            state.recent_export_dirs.len().min(5)
+        };
+        let lines = 3 + recent;
+        let rect = pgx_ui::modal::rect_for(area, lines, 72, 12, true);
+        if !in_rect(rect, col, row) {
+            return vec![];
+        }
+        let line = row.saturating_sub(rect.y + 1) as usize;
+        let click_row = match line {
+            0 => Some(0),
+            1 => Some(1),
+            n if n >= 3 => Some(2 + (n - 3)),
+            _ => None,
+        };
+        if let Some(click_row) = click_row {
+            let _ = dialog;
+            let submit = double && line != 0;
+            return vec![Action::ExportDialogClick {
+                row: click_row,
+                submit,
+            }];
+        }
+        return vec![];
+    }
+
+    if let Some(wizard) = &state.copy_wizard {
+        let lines = 6 + wizard.preview.len().min(8);
+        let rect = pgx_ui::modal::rect_for(area, lines, 78, 16, true);
+        if in_rect(rect, col, row) {
+            let line = row.saturating_sub(rect.y + 1) as usize;
+            if line < 5 {
+                return vec![Action::CopyWizardClick {
+                    row: line,
+                    submit: double,
+                }];
+            }
+        }
+        return vec![];
+    }
+
+    if let Some(manager) = &state.snippet_manager {
+        if manager.editing.is_some() {
+            let rect = pgx_ui::modal::rect_for(area, 3, 74, 14, true);
+            if in_rect(rect, col, row) {
+                let line = row.saturating_sub(rect.y + 1) as usize;
+                if line < 3 {
+                    return vec![Action::SnippetManagerClick {
+                        row: line,
+                        activate: false,
+                    }];
+                }
+            }
+        } else {
+            let names = state.snippet_names();
+            let lines = names.len().max(1);
+            let rect = pgx_ui::modal::rect_for(area, lines, 74, 14, true);
+            if in_rect(rect, col, row) && !names.is_empty() {
+                let line = row.saturating_sub(rect.y + 1) as usize;
+                if line < names.len() {
+                    return vec![Action::SnippetManagerClick {
+                        row: line,
+                        activate: double,
+                    }];
+                }
+            }
+        }
+        return vec![];
+    }
+
+    if let Some(editor) = &state.keymap_editor {
+        let entries = state.keymap_entries();
+        let start = editor.selected.saturating_sub(6);
+        let visible = entries.len().saturating_sub(start).min(12);
+        let lines = 1 + usize::from(editor.conflict.is_some()) + visible;
+        let rect = pgx_ui::modal::rect_for(area, lines, 78, 18, true);
+        if in_rect(rect, col, row) {
+            let line = row.saturating_sub(rect.y + 1) as usize;
+            let offset = 1 + usize::from(editor.conflict.is_some());
+            if line >= offset && line < offset + visible {
+                let index = start + (line - offset);
+                return vec![Action::KeymapEditorClick {
+                    row: index,
+                    activate: double,
+                }];
+            }
+        }
+        return vec![];
+    }
+
+    if state.macro_manager.is_some() {
+        let names = state.macro_names();
+        let lines = 1 + names.len().max(1);
+        let rect = pgx_ui::modal::rect_for(area, lines, 74, 16, true);
+        if in_rect(rect, col, row) && !names.is_empty() {
+            let line = row.saturating_sub(rect.y + 1) as usize;
+            if line >= 1 && line <= names.len() {
+                return vec![Action::MacroManagerClick {
+                    row: line - 1,
+                    activate: double,
+                }];
+            }
+        }
+        return vec![];
+    }
+
+    vec![]
+}
+
 fn layout_ratio(divider: Divider, mouse: MouseEvent, rects: &LayoutRects) -> f32 {
     match divider {
         Divider::Tree => {
@@ -1114,10 +1335,29 @@ fn mouse_actions_inner(
         if state.picker.open {
             return vec![Action::PickerMove(down)];
         }
+        if state.snippet_manager.is_some() {
+            return vec![Action::SnippetManagerMove(down)];
+        }
+        if state.keymap_editor.is_some() {
+            return vec![Action::KeymapEditorMove(down)];
+        }
+        if state.macro_manager.is_some() {
+            return vec![Action::MacroManagerMove(down)];
+        }
+        if state.export_dialog.is_some() {
+            return vec![Action::ExportDialogRecent(down)];
+        }
+    }
+    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        let actions = overlay_click_actions(mouse, state, rects, size);
+        if !actions.is_empty() {
+            return actions;
+        }
     }
     if state.help_open
         || state.pager.open
         || state.picker.open
+        || state.snippet_prompt.is_some()
         || state.pending_confirm.is_some()
         || state.export_dialog.is_some()
         || state.copy_wizard.is_some()
@@ -1424,6 +1664,13 @@ fn mouse_actions_inner(
                     }
                     actions.push(Action::GridDragAnchor(mouse.column));
                     actions
+                } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && let Some(col) =
+                        state
+                            .grid
+                            .header_at_point(rects.results, mouse.column, mouse.row)
+                {
+                    vec![Action::Focus(Pane::Results), Action::GridSortColumn(col)]
                 } else if let Some((set, row, col)) =
                     grid_pointer_at(state, rects, mouse.column, mouse.row)
                 {
@@ -1480,6 +1727,20 @@ fn mouse_actions_inner(
             } else {
                 vec![Action::GridViewportScroll(-1)]
             }
+        }
+        MouseEventKind::ScrollUp
+            if state.page == Page::Sql
+                && state.panel_tab == pgx_ui::pages::PanelTab::Output
+                && in_rect(rects.results, mouse.column, mouse.row) =>
+        {
+            vec![Action::NotificationsScroll(-3)]
+        }
+        MouseEventKind::ScrollDown
+            if state.page == Page::Sql
+                && state.panel_tab == pgx_ui::pages::PanelTab::Output
+                && in_rect(rects.results, mouse.column, mouse.row) =>
+        {
+            vec![Action::NotificationsScroll(3)]
         }
         MouseEventKind::ScrollDown
             if state.page == Page::Sql && in_rect(rects.results, mouse.column, mouse.row) =>

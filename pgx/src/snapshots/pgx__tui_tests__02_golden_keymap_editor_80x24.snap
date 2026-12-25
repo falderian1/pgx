@@ -16,9 +16,9 @@ expression: self.screen()
 ││  command.cancel  [Ctrl-c]                                                  │┘
 ││  command.cancel  [Esc]                                                     │s
 ││  command.next-field  [Tab]                                                 │┐
-││  command.next-field  [Down]                                                ││
-││  command.prev-field  [Up]                                                  ││
-││  command.prev-field  [BackTab]                                             ││
+││  command.next-field  [Down]                                                │┃
+││  command.prev-field  [Up]                                                  │┃
+││  command.prev-field  [BackTab]                                             │┃
 ││                                                                            ││
 ││                                                                            ││
 ││                                                                            ││

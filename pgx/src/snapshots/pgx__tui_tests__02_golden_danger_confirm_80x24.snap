@@ -16,9 +16,9 @@ expression: self.screen()
 │ │                                                                          │─┘
 │ │This statement may affect many rows or remove schema objects.             │ms
 │ │                                                                          │─┐
-│ │                                                                          │ │
-│ │                                                                          │ │
-│ └ y / Enter run · n / Esc cancel ──────────────────────────────────────────┘ │
+│ │                                                                          │ ┃
+│ │                                                                          │ ┃
+│ └ y / Enter run · n / Esc cancel ──────────────────────────────────────────┘ ┃
 │              ││   2 Grace  null                                              │
 │              ││   3 Linus  日本語                                            │
 │              ││                                                              │

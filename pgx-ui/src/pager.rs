@@ -274,11 +274,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PagerState, theme: &The
         let mut first = true;
         'lines: for (index, text) in state.text.lines().enumerate().skip(state.top) {
             let matched = state.matches.binary_search(&index).is_ok();
-            let style = if matched {
-                Style::new().bg(theme.accent()).fg(theme.on_accent())
-            } else {
-                Style::new().fg(theme.foreground())
-            };
+            let style = line_style(text, matched, theme);
             let pieces = wrap_line(text, width);
             let skip = if first {
                 first = false;
@@ -297,11 +293,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PagerState, theme: &The
         for (index, text) in state.text.lines().skip(state.top).take(visible).enumerate() {
             let index = state.top + index;
             let matched = state.matches.binary_search(&index).is_ok();
-            let style = if matched {
-                Style::new().bg(theme.accent()).fg(theme.on_accent())
-            } else {
-                Style::new().fg(theme.foreground())
-            };
+            let style = line_style(text, matched, theme);
             lines.push(Line::from(Span::styled(truncate(text, width), style)));
         }
     }
@@ -322,6 +314,44 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PagerState, theme: &The
             .border_style(Style::new().fg(theme.accent())),
     );
     frame.render_widget(widget, area);
+    let total = if state.wrap {
+        state.visual_line_count(width)
+    } else {
+        state.line_count()
+    };
+    let offset = if state.wrap {
+        state.visual_position(width)
+    } else {
+        state.top
+    };
+    crate::scroll::render_vertical(frame, area, offset, visible, total, theme);
+}
+
+/// Diff-aware line style: `+` added (green), `-` removed (red),
+/// `~` changed (amber/accent), headings bold; search matches win.
+fn line_style(text: &str, matched: bool, theme: &Theme) -> Style {
+    if matched {
+        return Style::new().bg(theme.accent()).fg(theme.on_accent());
+    }
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("+ ") || trimmed == "+" || trimmed.starts_with("+ ") {
+        Style::new().fg(theme.success())
+    } else if trimmed.starts_with("- ") || trimmed.starts_with("- ") {
+        Style::new().fg(theme.error())
+    } else if trimmed.starts_with("~ ") || trimmed.starts_with("~ ") {
+        Style::new().fg(theme.accent_text())
+    } else if trimmed.starts_with("schema diff")
+        || trimmed.starts_with("compare ")
+        || trimmed.starts_with("current:")
+        || trimmed.starts_with("pinned:")
+        || trimmed.starts_with("row ")
+    {
+        Style::new()
+            .fg(theme.foreground())
+            .add_modifier(ratatui::style::Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.foreground())
+    }
 }
 
 fn truncate(text: &str, width: usize) -> String {

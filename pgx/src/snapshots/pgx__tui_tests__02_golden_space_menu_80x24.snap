@@ -8,20 +8,20 @@ expression: self.screen()
 │              │┌editor──────────────│ R   run buffer                         │┐
 │              ││  1 -- pgx          │ q   query page (editor)                ││
 │              ││  2 select 1;       │ t   tables / tree                      ││
-│              ││  3                 │ d   schema graph (tab)                 ││
+│              ││  3                 │ b   toggle schema sidebar              ││
+│              ││                    │ d   schema graph (tab)                 ││
 │              ││                    │ h   history page                       ││
 │              ││                    │ s   snippets picker                    ││
 │              ││                    │ n   new tab                            ││
-│              ││                    │ w   close tab                          ││
-│              │└────────────────────│ 1-9 switch tab (existing)              │┘
-│              │▌DATA  MESSAGES      │ e   export CSV (results)               │ 
-│              │┌results─────────────│ p   pager (results)                    │┐
-│              ││No results          │ c   connections page                   ││
-│              ││                    │ ,   settings page                      ││
-│              ││connect  :connect <u│ x   expanded (results)                 ││
-│              ││run      Alt-Enter /│ z   maximize / restore pane            ││
-│              ││schema   Alt-5 / :sc│ ?   help                               ││
-│              ││menu     Space   hel│                                        ││
+│              │└────────────────────│ w   close tab                          │┘
+│              │▌DATA  MESSAGES      │ 1-9 switch tab (existing)              │ 
+│              │┌results─────────────│ e   export CSV (results)               │┐
+│              ││No results          │ p   pager (results)                    ││
+│              ││                    │ c   connections page                   ││
+│              ││connect  :connect <u│ ,   settings page                      ││
+│              ││run      Alt-Enter /│ x   expanded (results)                 ││
+│              ││schema   Alt-5 / :sc│ z   maximize / restore pane            ││
+│              ││menu     Space   hel│ ?   help                               ││
 └──────────────┘└────────────────────└────────────────────────────────────────┘┘
  r run · R all · q query · t tree · d map · h history · c connections …         
  NORMAL editor idle not connected ready                       Ln 3, Col 1 · SQL 

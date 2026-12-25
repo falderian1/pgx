@@ -299,6 +299,7 @@ async fn real_main() -> Result<()> {
             tree_width: config.tree_width,
             editor_height: config.editor_height,
             compact: config.compact,
+            tree_hidden: config.tree_hidden,
             ..Default::default()
         },
         confirm_dangerous: config.confirm_dangerous,

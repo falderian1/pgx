@@ -87,6 +87,9 @@ pub enum GuiEvent {
         sql: String,
         vars: Vars,
     },
+    SchemaDiff {
+        result: Result<String, String>,
+    },
 }
 
 pub fn spawn_connect(
@@ -174,6 +177,47 @@ pub fn spawn_graph(
             .await
             .map_err(|error| error.message());
         let _ = tx.send(GuiEvent::Graph { result });
+        ctx.request_repaint();
+    });
+}
+
+pub fn spawn_schema_diff(
+    runtime: &Runtime,
+    ctx: &egui::Context,
+    tx: UnboundedSender<GuiEvent>,
+    left: ConnectionConfig,
+    right: ConnectionConfig,
+    left_label: String,
+    right_label: String,
+) {
+    let ctx = ctx.clone();
+    runtime.spawn(async move {
+        let result = async {
+            let left_conn = tokio::time::timeout(CONNECT_TIMEOUT, DbConnection::connect(&left))
+                .await
+                .map_err(|_| format!("{left_label}: connect timed out"))?
+                .map_err(|error| format!("{left_label}: {}", error.message()))?;
+            let right_conn = tokio::time::timeout(CONNECT_TIMEOUT, DbConnection::connect(&right))
+                .await
+                .map_err(|_| format!("{right_label}: connect timed out"))?
+                .map_err(|error| format!("{right_label}: {}", error.message()))?;
+            let left_snapshot = left_conn
+                .load_schema_snapshot()
+                .await
+                .map_err(|error| format!("{left_label}: {}", error.message()))?;
+            let right_snapshot = right_conn
+                .load_schema_snapshot()
+                .await
+                .map_err(|error| format!("{right_label}: {}", error.message()))?;
+            Ok(pgx_db::schema_diff::diff(
+                &left_snapshot,
+                &right_snapshot,
+                &left_label,
+                &right_label,
+            ))
+        }
+        .await;
+        let _ = tx.send(GuiEvent::SchemaDiff { result });
         ctx.request_repaint();
     });
 }

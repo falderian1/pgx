@@ -16,13 +16,13 @@ expression: self.screen()
 │              │└──────────────────────────────────────────────────────────────┘
 │              │▌DATA  MESSAGES                                    3 rows · 7 ms
 │              │┌results───────────────────────────────────────────────────────┐
-│              ││── result 1 · 3 rows ──                                       │
-│              ││  id name   note                                              │
-│              ││   1 Ada    {"role":"admin","active":true}                    │
+│              ││── result 1 · 3 rows ──                                       ┃
+│              ││  id name   note                                              ┃
+│              ││   1 Ada    {"role":"admin","active":true}                    ┃
 │              ││   2 Grace  null                                              │
 │              ││   3 Linus  日本語                                            │
 │              ││                                                              │
 └──────────────┘└──────────────────────────────────────────────────────────────┘
- hjkl/←→ move · Enter inspect · s sort · x expand · f freeze · F filter …       
+ hjkl move · v range · y/Y copy · Enter inspect · s sort · x expand · f freeze …
  NORMAL results idle pgx@localhost:55432/pgx_test 3 rows      row 1/3 · col 1/3 
 :

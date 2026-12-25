@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod detail;
+mod explain;
 mod guard;
 mod results;
 mod schema_tree;

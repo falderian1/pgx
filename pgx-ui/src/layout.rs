@@ -39,6 +39,8 @@ pub struct LayoutState {
     pub maximized: Option<Pane>,
     /// Hide the contextual hint bar to give the work area an extra row.
     pub compact: bool,
+    /// Hide the schema sidebar to give the work area full width.
+    pub tree_hidden: bool,
 }
 
 impl Default for LayoutState {
@@ -48,6 +50,7 @@ impl Default for LayoutState {
             editor_height: 0.50,
             maximized: None,
             compact: false,
+            tree_hidden: false,
         }
     }
 }
@@ -119,14 +122,31 @@ pub fn compute(area: Rect, state: &LayoutState) -> LayoutRects {
         };
     }
 
-    let tree_w = ((f32::from(outer[1].width)
-        * state.tree_width.clamp(TREE_WIDTH_MIN, TREE_WIDTH_MAX))
-    .round() as u16)
-        .min(outer[1].width.saturating_sub(1));
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(tree_w), Constraint::Min(1)])
-        .split(outer[1]);
+    let tree_w = if state.tree_hidden {
+        0
+    } else {
+        ((f32::from(outer[1].width) * state.tree_width.clamp(TREE_WIDTH_MIN, TREE_WIDTH_MAX))
+            .round() as u16)
+            .min(outer[1].width.saturating_sub(1))
+    };
+    let columns = if state.tree_hidden {
+        vec![
+            Rect {
+                x: outer[1].x,
+                y: outer[1].y,
+                width: 0,
+                height: outer[1].height,
+            },
+            outer[1],
+        ]
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(tree_w), Constraint::Min(1)])
+            .split(outer[1])
+            .to_vec()
+    };
+    let columns = [columns[0], columns[1]];
 
     let work_h = columns[1].height;
     let editor_h = ((f32::from(work_h)
@@ -336,5 +356,17 @@ mod tests {
             }
         });
         insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn hidden_sidebar_gives_full_width_to_main() {
+        let layout = LayoutState {
+            tree_hidden: true,
+            ..Default::default()
+        };
+        let rects = compute(Rect::new(0, 0, 120, 40), &layout);
+        assert_eq!(rects.tree.width, 0);
+        assert!(rects.main.width >= 118);
+        assert_eq!(rects.editor_tabs.x, rects.main.x);
     }
 }

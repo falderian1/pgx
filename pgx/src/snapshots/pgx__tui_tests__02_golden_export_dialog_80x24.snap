@@ -16,9 +16,9 @@ expression: self.screen()
 │   │  (none yet)                                                          │───┘
 │   │                                                                      │7 ms
 │   │                                                                      │───┐
-│   │                                                                      │   │
-│   └ Tab field · ←/→ value · Enter export · Esc cancel ───────────────────┘   │
-│              ││   1 Ada    {"role":"admin","active":true}                    │
+│   │                                                                      │   ┃
+│   └ Tab field · ←/→ value · Enter export · Esc cancel ───────────────────┘   ┃
+│              ││   1 Ada    {"role":"admin","active":true}                    ┃
 │              ││   2 Grace  null                                              │
 │              ││   3 Linus  日本語                                            │
 │              ││                                                              │

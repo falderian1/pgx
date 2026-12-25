@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 #[derive(Clone, Copy)]
@@ -101,14 +101,237 @@ const DARK: Palette = Palette {
 };
 
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
+static THEME_INDEX: AtomicUsize = AtomicUsize::new(0);
 static BUNDLED_FONTS: AtomicBool = AtomicBool::new(false);
+static CUSTOM_PALETTE: std::sync::Mutex<Option<Palette>> = std::sync::Mutex::new(None);
+
+/// Built-in GUI theme presets, aligned with the TUI theme/design directions.
+pub const THEME_PRESETS: &[(&str, &str, bool)] = &[
+    ("fieldnote", "Fieldnote", false),
+    ("nightdock", "Night Dock", true),
+    ("beacon", "Beacon", true),
+    ("atrium", "Atrium", false),
+    ("velvet", "Velvet", true),
+    ("nord", "Nord", true),
+    ("tokyo", "Tokyo Night", true),
+    ("catppuccin", "Catppuccin", true),
+    ("petrol", "Petrol", true),
+    ("terminal", "Terminal", true),
+];
+
+pub fn theme_presets() -> &'static [(&'static str, &'static str, bool)] {
+    THEME_PRESETS
+}
 
 fn palette() -> Palette {
-    if DARK_MODE.load(Ordering::Relaxed) {
+    if let Ok(custom) = CUSTOM_PALETTE.lock()
+        && let Some(palette) = *custom
+    {
+        return palette;
+    }
+    let mut p = if DARK_MODE.load(Ordering::Relaxed) {
         DARK
     } else {
         LIGHT
+    };
+    match THEME_INDEX.load(Ordering::Relaxed) {
+        2 => {
+            // Beacon: amber signal + teal machine state.
+            p.blue = Color32::from_rgb(242, 181, 68);
+            p.blue_soft = Color32::from_rgb(48, 38, 22);
+            p.blue_cell = Color32::from_rgb(43, 42, 30);
+            p.teal = Color32::from_rgb(95, 190, 185);
+            p.on_accent = Color32::from_rgb(14, 20, 24);
+        }
+        3 => {
+            // Atrium daylight: cobalt navigation + deep green state.
+            p.blue = Color32::from_rgb(36, 82, 201);
+            p.blue_soft = Color32::from_rgb(224, 232, 250);
+            p.blue_cell = Color32::from_rgb(234, 241, 255);
+            p.teal = Color32::from_rgb(28, 77, 73);
+        }
+        4 => {
+            // Velvet night studio: coral focus + lilac keywords.
+            p.blue = Color32::from_rgb(255, 142, 104);
+            p.blue_soft = Color32::from_rgb(52, 35, 47);
+            p.blue_cell = Color32::from_rgb(50, 38, 56);
+            p.purple = Color32::from_rgb(199, 184, 255);
+            p.teal = Color32::from_rgb(142, 222, 184);
+            p.on_accent = Color32::from_rgb(23, 20, 38);
+        }
+        5 => {
+            // Nord: frost blue.
+            p.blue = Color32::from_rgb(136, 192, 208);
+            p.blue_soft = Color32::from_rgb(37, 51, 64);
+            p.blue_cell = Color32::from_rgb(32, 48, 61);
+            p.teal = Color32::from_rgb(163, 190, 140);
+            p.on_accent = Color32::from_rgb(24, 33, 43);
+        }
+        6 => {
+            // Tokyo Night: violet/blue night glow.
+            p.blue = Color32::from_rgb(122, 162, 247);
+            p.blue_soft = Color32::from_rgb(36, 40, 59);
+            p.blue_cell = Color32::from_rgb(41, 46, 66);
+            p.teal = Color32::from_rgb(125, 207, 255);
+            p.purple = Color32::from_rgb(187, 154, 247);
+        }
+        7 => {
+            // Catppuccin Mocha: pink/blue pastel accents.
+            p.blue = Color32::from_rgb(137, 180, 250);
+            p.blue_soft = Color32::from_rgb(49, 50, 68);
+            p.blue_cell = Color32::from_rgb(49, 52, 76);
+            p.teal = Color32::from_rgb(148, 226, 213);
+            p.purple = Color32::from_rgb(203, 166, 247);
+            p.amber = Color32::from_rgb(249, 226, 175);
+        }
+        8 => {
+            // Petrol: blue steel with warm amber.
+            p.blue = Color32::from_rgb(91, 155, 213);
+            p.blue_soft = Color32::from_rgb(28, 50, 67);
+            p.blue_cell = Color32::from_rgb(28, 57, 74);
+            p.teal = Color32::from_rgb(86, 196, 182);
+            p.on_accent = Color32::from_rgb(10, 29, 40);
+        }
+        9 => {
+            // Terminal palette: neutral accent, ANSI-like accent text.
+            p.blue = Color32::from_rgb(180, 190, 200);
+            p.blue_soft = Color32::from_rgb(40, 46, 52);
+            p.blue_cell = Color32::from_rgb(38, 45, 52);
+            p.teal = Color32::from_rgb(130, 210, 160);
+            p.on_accent = Color32::from_rgb(12, 16, 20);
+        }
+        _ => {}
     }
+    p
+}
+
+fn preset_index(name: &str) -> usize {
+    let lower = name.trim().to_ascii_lowercase();
+    THEME_PRESETS
+        .iter()
+        .position(|(id, _, _)| *id == lower)
+        .unwrap_or(1)
+}
+
+/// Parse terminal scheme text (Xresources/kitty/alacritty) and install a
+/// custom palette. Returns the parsed theme label.
+pub fn import_scheme(ctx: &egui::Context, text: &str) -> Result<String, String> {
+    let mut fg = None;
+    let mut bg = None;
+    let mut accent = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('!') || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = if let Some(rest) = line.strip_prefix(".URxvt.") {
+            rest.split_once(':')
+        } else if let Some(rest) = line.strip_prefix("URxvt.") {
+            rest.split_once(':')
+        } else if let Some(rest) = line.strip_prefix('*') {
+            rest.split_once(':')
+        } else {
+            line.split_once([' ', '=', ':'])
+        }
+        .ok_or_else(|| format!("unrecognized theme line: {line}"))?;
+        let key = key.trim().trim_start_matches('.').to_ascii_lowercase();
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        let color = parse_color(value);
+        match key.as_str() {
+            "foreground" | "fg" => fg = color,
+            "background" | "bg" => bg = color,
+            "color4" | "blue" | "accent" | "cursor" => accent = color,
+            _ => {}
+        }
+    }
+    let fg = fg.ok_or_else(|| "missing foreground color".to_owned())?;
+    let bg = bg.ok_or_else(|| "missing background color".to_owned())?;
+    let dark = luminance(bg) < luminance(fg);
+    let mut p = if dark { DARK } else { LIGHT };
+    p.ink = fg;
+    p.surface = bg;
+    p.canvas = mix(bg, fg, 0.05);
+    p.panel = mix(bg, fg, 0.03);
+    p.panel_hi = mix(bg, fg, 0.08);
+    p.line = mix(bg, fg, 0.20);
+    p.line_strong = mix(bg, fg, 0.30);
+    p.line_soft = mix(bg, fg, 0.10);
+    p.row_alt = mix(bg, fg, 0.025);
+    if let Some(accent) = accent.or_else(|| parse_color("#3b82f6")) {
+        p.blue = accent;
+        p.blue_soft = mix(bg, accent, if dark { 0.25 } else { 0.15 });
+        p.blue_cell = mix(bg, accent, if dark { 0.22 } else { 0.12 });
+        p.on_accent = if luminance(accent) > 0.55 {
+            Color32::from_rgb(12, 18, 22)
+        } else {
+            Color32::WHITE
+        };
+    }
+    p.teal = mix(
+        accent.unwrap_or(p.blue),
+        Color32::from_rgb(60, 190, 150),
+        0.5,
+    );
+    p.muted = mix(fg, bg, 0.35);
+    p.faint = mix(fg, bg, 0.55);
+    if let Ok(mut custom) = CUSTOM_PALETTE.lock() {
+        *custom = Some(p);
+    }
+    DARK_MODE.store(dark, Ordering::Relaxed);
+    apply_visuals(ctx, dark);
+    Ok(if dark {
+        "imported (dark)"
+    } else {
+        "imported (light)"
+    }
+    .into())
+}
+
+pub fn clear_custom_palette() {
+    if let Ok(mut custom) = CUSTOM_PALETTE.lock() {
+        *custom = None;
+    }
+}
+
+fn parse_color(value: &str) -> Option<Color32> {
+    let value = value
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches('#');
+    if value.len() == 6
+        && let Ok(hex) = u32::from_str_radix(value, 16)
+    {
+        return Some(Color32::from_rgb(
+            ((hex >> 16) & 0xff) as u8,
+            ((hex >> 8) & 0xff) as u8,
+            (hex & 0xff) as u8,
+        ));
+    }
+    if value.len() == 3 {
+        let bytes: Vec<u8> = value
+            .chars()
+            .filter_map(|ch| ch.to_digit(16).map(|digit| (digit * 17) as u8))
+            .collect();
+        if bytes.len() == 3 {
+            return Some(Color32::from_rgb(bytes[0], bytes[1], bytes[2]));
+        }
+    }
+    None
+}
+
+fn luminance(color: Color32) -> f32 {
+    (0.2126 * f32::from(color.r()) + 0.7152 * f32::from(color.g()) + 0.0722 * f32::from(color.b()))
+        / 255.0
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix_ch = |x: u8, y: u8| (f32::from(x) * (1.0 - t) + f32::from(y) * t).round() as u8;
+    Color32::from_rgb(
+        mix_ch(a.r(), b.r()),
+        mix_ch(a.g(), b.g()),
+        mix_ch(a.b(), b.b()),
+    )
 }
 
 macro_rules! token {
@@ -152,8 +375,15 @@ token!(
 );
 
 pub fn is_dark_theme(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower == "imported" {
+        return DARK_MODE.load(Ordering::Relaxed);
+    }
+    if let Some((_, _, dark)) = THEME_PRESETS.iter().find(|(id, _, _)| *id == lower) {
+        return *dark;
+    }
     matches!(
-        name.trim().to_ascii_lowercase().as_str(),
+        lower.as_str(),
         "dark" | "night" | "nightdock" | "midnight" | "black"
     )
 }
@@ -165,6 +395,17 @@ pub fn using_bundled_fonts() -> bool {
 pub fn apply(ctx: &egui::Context, theme_name: &str) {
     let dark = is_dark_theme(theme_name);
     DARK_MODE.store(dark, Ordering::Relaxed);
+    let lower = theme_name.trim().to_ascii_lowercase();
+    if lower != "imported" {
+        if let Ok(mut custom) = CUSTOM_PALETTE.lock() {
+            *custom = None;
+        }
+        THEME_INDEX.store(preset_index(theme_name), Ordering::Relaxed);
+    }
+    apply_visuals(ctx, dark);
+}
+
+fn apply_visuals(ctx: &egui::Context, dark: bool) {
     install_fonts(ctx);
     let p = palette();
     let mut visuals = if dark {
@@ -349,4 +590,22 @@ pub fn secondary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::R
             .stroke(Stroke::new(1.0, line()))
             .corner_radius(CornerRadius::same(6)),
     )
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn imports_terminal_scheme_and_lists_presets() {
+        assert!(theme_presets().len() >= 5);
+        let ctx = egui::Context::default();
+        let label = import_scheme(
+            &ctx,
+            "*.background: #101010\n*.foreground: #f0f0f0\n*.color4: #4488ff\n",
+        )
+        .expect("scheme");
+        assert!(label.contains("dark"), "{label}");
+        clear_custom_palette();
+    }
 }

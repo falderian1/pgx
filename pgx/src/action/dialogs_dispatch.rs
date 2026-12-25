@@ -408,6 +408,46 @@ impl AppState {
                 self.dirty = true;
                 None
             }
+            Action::ExportDialogClick { row, submit } => {
+                let mut activate = submit;
+                if let Some(dialog) = self.export_dialog.as_mut() {
+                    match row {
+                        0 => dialog.field = 0,
+                        1 => dialog.field = 1,
+                        n => {
+                            let len = self.recent_export_dirs.len();
+                            let offset = n - 2;
+                            if len > 0 && offset < len.min(5) {
+                                let actual = len - 1 - offset;
+                                dialog.field = 2;
+                                dialog.recent_selected = actual;
+                                if let Some(dir) = self.recent_export_dirs.get(actual) {
+                                    let filename = std::path::Path::new(&dialog.path)
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| {
+                                            format!("export.{}", dialog.format.extension())
+                                        });
+                                    dialog.path =
+                                        format!("{}/{filename}", dir.trim_end_matches('/'));
+                                }
+                            } else {
+                                activate = false;
+                            }
+                        }
+                    }
+                }
+                if activate {
+                    if row == 0 {
+                        self.reduce(Action::ExportDialogValue(true));
+                    } else {
+                        self.reduce(Action::ExportDialogSubmit);
+                    }
+                }
+                self.dirty = true;
+                None
+            }
             Action::ExportDialogSubmit => {
                 if let Some(dialog) = &self.export_dialog {
                     if dialog.path.trim().is_empty() {
@@ -439,6 +479,20 @@ impl AppState {
                         (wizard.field + 1) % 5
                     } else {
                         (wizard.field + 4) % 5
+                    };
+                }
+                self.dirty = true;
+                None
+            }
+            Action::CopyWizardClick { row, submit } => {
+                if let Some(wizard) = self.copy_wizard.as_mut() {
+                    wizard.field = row.min(4);
+                }
+                if submit {
+                    match row {
+                        0 => self.reduce(Action::CopyWizardCycleDirection),
+                        1 => self.reduce(Action::CopyWizardCycleFormat),
+                        _ => self.reduce(Action::CopyWizardSubmit),
                     };
                 }
                 self.dirty = true;
@@ -666,6 +720,33 @@ impl AppState {
                 self.dirty = true;
                 None
             }
+            Action::SnippetManagerClick { row, activate } => {
+                let editing = self
+                    .snippet_manager
+                    .as_ref()
+                    .is_some_and(|manager| manager.editing.is_some());
+                if editing {
+                    if let Some(edit) = self
+                        .snippet_manager
+                        .as_mut()
+                        .and_then(|manager| manager.editing.as_mut())
+                    {
+                        edit.field = row.min(2);
+                    }
+                } else {
+                    let count = self.snippet_names().len();
+                    if let Some(manager) = self.snippet_manager.as_mut()
+                        && count > 0
+                    {
+                        manager.selected = row.min(count - 1);
+                        if activate {
+                            self.reduce(Action::SnippetManagerEdit);
+                        }
+                    }
+                }
+                self.dirty = true;
+                None
+            }
             Action::SnippetManagerChar(ch) => {
                 if let Some(edit) = self
                     .snippet_manager
@@ -782,6 +863,19 @@ impl AppState {
                     } else {
                         editor.selected.saturating_sub(1)
                     };
+                }
+                self.dirty = true;
+                None
+            }
+            Action::KeymapEditorClick { row, activate } => {
+                let count = self.keymap_entries().len();
+                if let Some(editor) = self.keymap_editor.as_mut()
+                    && count > 0
+                {
+                    editor.selected = row.min(count - 1);
+                }
+                if activate {
+                    self.reduce(Action::KeymapEditorCaptureStart);
                 }
                 self.dirty = true;
                 None
@@ -921,6 +1015,19 @@ impl AppState {
                             manager.selected.saturating_sub(1)
                         };
                     }
+                }
+                self.dirty = true;
+                None
+            }
+            Action::MacroManagerClick { row, activate } => {
+                let count = self.macros.macros.len();
+                if let Some(manager) = self.macro_manager.as_mut()
+                    && count > 0
+                {
+                    manager.selected = row.min(count - 1);
+                }
+                if activate {
+                    self.reduce(Action::MacroManagerPlay);
                 }
                 self.dirty = true;
                 None

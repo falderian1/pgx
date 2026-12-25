@@ -3,6 +3,7 @@
 use crate::theme;
 use eframe::egui::{self, Align, Align2, CornerRadius, FontId, Layout, Margin, RichText, Stroke};
 use pgx_db::{grid, result::ResultSet};
+use std::collections::HashSet;
 
 const ROW_HEIGHT: f32 = 32.0;
 const MAX_SAMPLE_ROWS: usize = 100;
@@ -17,6 +18,10 @@ pub struct GridUiState {
     pub row_numbers: bool,
     pub zebra: bool,
     widths_cache: Option<(usize, usize, usize, Vec<f32>)>,
+    pub hidden_columns: HashSet<usize>,
+    pub frozen_cols: usize,
+    pub explicit_widths: Vec<Option<f32>>,
+    pub selection_anchor: Option<(usize, usize)>,
 }
 
 impl Default for GridUiState {
@@ -30,6 +35,10 @@ impl Default for GridUiState {
             row_numbers: false,
             zebra: true,
             widths_cache: None,
+            hidden_columns: HashSet::new(),
+            frozen_cols: 0,
+            explicit_widths: Vec::new(),
+            selection_anchor: None,
         }
     }
 }
@@ -42,10 +51,42 @@ impl GridUiState {
         self.filter_only = true;
         self.expanded = false;
         self.widths_cache = None;
+        self.selection_anchor = None;
+        self.hidden_columns.clear();
+        self.frozen_cols = 0;
+        self.explicit_widths.clear();
     }
 
     pub fn invalidate_widths(&mut self) {
         self.widths_cache = None;
+    }
+
+    pub fn selection_range(&self) -> Option<(usize, usize, usize, usize)> {
+        let (row, col) = self.selected_cell?;
+        let (anchor_row, anchor_col) = self.selection_anchor?;
+        Some((
+            anchor_row.min(row),
+            anchor_row.max(row),
+            anchor_col.min(col),
+            anchor_col.max(col),
+        ))
+    }
+
+    pub fn selection_contains(&self, row: usize, col: usize) -> bool {
+        self.selection_range()
+            .is_some_and(|(r0, r1, c0, c1)| row >= r0 && row <= r1 && col >= c0 && col <= c1)
+    }
+
+    pub fn set_persisted_widths(&mut self, widths: &[f32]) {
+        self.explicit_widths = widths.iter().map(|width| Some(*width)).collect();
+        self.widths_cache = None;
+    }
+
+    pub fn explicit_width_values(&self) -> Vec<f32> {
+        self.explicit_widths
+            .iter()
+            .map(|width| width.unwrap_or(0.0))
+            .collect()
     }
 }
 
@@ -71,9 +112,18 @@ pub enum GridAction {
     },
     Compare,
     Lineage,
+    ExplainPlan,
     ToggleExpanded,
     CopyWizard,
     Run,
+    SettingsChanged,
+    Copied {
+        message: String,
+    },
+    DuplicateRow {
+        row: usize,
+    },
+    InsertRow,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,6 +239,58 @@ pub fn render(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some(set) = results.get(*active_result) {
+                            let columns = set.columns.clone();
+                            ui.menu_button(
+                                RichText::new("Columns ⌄").size(11.5).color(theme::muted()),
+                                |ui| {
+                                    ui.set_min_width(200.0);
+                                    ui.label(
+                                        RichText::new("Visibility")
+                                            .size(10.0)
+                                            .color(theme::faint()),
+                                    );
+                                    let mut changed = false;
+                                    for (index, name) in columns.iter().enumerate() {
+                                        let mut shown = !state.hidden_columns.contains(&index);
+                                        if ui.checkbox(&mut shown, name).changed() {
+                                            if shown {
+                                                state.hidden_columns.remove(&index);
+                                            } else if state.hidden_columns.len() + 1 < columns.len()
+                                            {
+                                                state.hidden_columns.insert(index);
+                                            }
+                                            changed = true;
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Freeze first columns")
+                                            .size(10.0)
+                                            .color(theme::faint()),
+                                    );
+                                    let mut freeze = state.frozen_cols;
+                                    if ui
+                                        .add(egui::Slider::new(
+                                            &mut freeze,
+                                            0..=columns.len().min(4),
+                                        ))
+                                        .changed()
+                                    {
+                                        state.frozen_cols = freeze;
+                                        changed = true;
+                                    }
+                                    if ui.button("Reset widths").clicked() {
+                                        state.explicit_widths.clear();
+                                        state.widths_cache = None;
+                                        changed = true;
+                                    }
+                                    if changed {
+                                        action = Some(GridAction::SettingsChanged);
+                                    }
+                                },
+                            );
+                        }
                         ui.menu_button(
                             RichText::new("More ⌄").size(11.5).color(theme::muted()),
                             |ui| {
@@ -214,6 +316,16 @@ pub fn render(
                             .clicked()
                         {
                             action = Some(GridAction::Lineage);
+                        }
+                        if results.get(*active_result).is_some_and(|set| {
+                            set.columns
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case("QUERY PLAN"))
+                        }) && grid_button(ui, "Plan", false)
+                            .on_hover_text("Render interactive EXPLAIN plan")
+                            .clicked()
+                        {
+                            action = Some(GridAction::ExplainPlan);
                         }
                         if grid_button(ui, "Compare", false)
                             .on_hover_text("Compare with the most recent pinned result")
@@ -293,6 +405,35 @@ pub fn render(
                         if footer_button(ui, "Clear", theme::muted()).clicked() {
                             clear_selection = true;
                         }
+                        if state.selection_anchor.is_some()
+                            && footer_button(ui, "Copy selection", theme::blue()).clicked()
+                            && let Some(set) = results.get(*active_result)
+                            && let Some((r0, r1, c0, c1)) = state.selection_range()
+                        {
+                            let mut lines = Vec::new();
+                            for r in r0..=r1.min(set.rows.len().saturating_sub(1)) {
+                                let Some(row_data) = set.rows.get(r) else {
+                                    continue;
+                                };
+                                let cells: Vec<String> = (c0..=c1
+                                    .min(set.columns.len().saturating_sub(1)))
+                                    .map(|color| {
+                                        row_data
+                                            .get(color)
+                                            .cloned()
+                                            .flatten()
+                                            .unwrap_or_else(|| "null".into())
+                                    })
+                                    .collect();
+                                lines.push(cells.join("\t"));
+                            }
+                            let rows = lines.len();
+                            let cols = c1.saturating_sub(c0) + 1;
+                            ctx.copy_text(lines.join("\n"));
+                            action = Some(GridAction::Copied {
+                                message: format!("{rows}×{cols} selection copied"),
+                            });
+                        }
                         if footer_button(ui, "Edit cell", theme::amber()).clicked() {
                             action = Some(GridAction::Edit { row, col });
                         }
@@ -327,6 +468,7 @@ pub fn render(
         });
     if clear_selection {
         state.selected_cell = None;
+        state.selection_anchor = None;
     }
     if copy_cell && let Some(set) = results.get(*active_result) {
         copy_selected(ctx, set, state.selected_cell);
@@ -519,8 +661,22 @@ pub fn render(
     }
 
     let widths = visible_widths(set, state);
-    let total_width: f32 = widths.iter().map(|(_, width)| *width).sum();
+    let row_gutter = if state.row_numbers {
+        set.rows.len().to_string().len() as f32 * 7.4 + 18.0
+    } else {
+        0.0
+    };
+    let total_columns_width: f32 = widths.iter().map(|(_, width)| *width).sum();
+    let total_width = row_gutter + total_columns_width;
     let total_rows = order.len() + 1;
+    let frozen_count = state.frozen_cols.min(widths.len());
+    let frozen_width: f32 = widths.iter().take(frozen_count).map(|(_, w)| *w).sum();
+    let mut col_offsets = Vec::with_capacity(widths.len());
+    let mut cursor = 0.0_f32;
+    for (_, width) in &widths {
+        col_offsets.push(cursor);
+        cursor += *width;
+    }
     let current_selection = state.selected_cell;
     let numeric: Vec<bool> = widths
         .iter()
@@ -534,96 +690,151 @@ pub fn render(
     let mut context_delete: Option<usize> = None;
     let mut context_edit: Option<(usize, usize)> = None;
     let mut context_copy_row: Option<usize> = None;
+    let mut context_duplicate: Option<usize> = None;
+    let mut context_insert = false;
+    let mut context_copy_selection = false;
+    let mut settings_changed = false;
+    let shift = ui.input(|input| input.modifiers.shift);
     egui::ScrollArea::both()
         .id_salt("results_grid")
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_HEIGHT, total_rows, |ui, range| {
-            ui.set_min_width(total_width.max(ui.available_width()));
-            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-            for display_row in range {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    if display_row == 0 {
-                        for (index, (col, width)) in widths.iter().enumerate() {
-                            let name = set.columns.get(*col).map(String::as_str).unwrap_or("");
-                            let arrow = match state.sort {
-                                Some((sorted, desc)) if sorted == *col => {
-                                    if desc {
-                                        " ▼"
-                                    } else {
-                                        " ▲"
-                                    }
+        .show_viewport(ui, |ui, viewport| {
+            let view = ui.max_rect();
+            let origin = view.min;
+            let scroll = viewport.min.to_vec2();
+            ui.set_min_size(egui::vec2(
+                total_width.max(view.width()),
+                total_rows as f32 * ROW_HEIGHT,
+            ));
+            let scroll_left = origin.x + row_gutter + frozen_width;
+            let left_clip = scroll_left.max(view.left());
+            let scroll_clip = egui::Rect::from_min_max(
+                egui::pos2(left_clip, view.top()),
+                egui::pos2(view.right(), view.bottom()),
+            );
+            let frozen_clip = egui::Rect::from_min_max(
+                egui::pos2(origin.x + row_gutter, view.top()),
+                egui::pos2(
+                    (origin.x + row_gutter + frozen_width).min(view.right()),
+                    view.bottom(),
+                ),
+            );
+            let start_row = (scroll.y / ROW_HEIGHT).floor().max(0.0) as usize;
+            let end_row =
+                (((scroll.y + view.height()) / ROW_HEIGHT).ceil() as usize + 2).min(total_rows);
+            for display_row in start_row..end_row {
+                let row_y = origin.y + display_row as f32 * ROW_HEIGHT - scroll.y;
+                if row_y + ROW_HEIGHT < view.top() || row_y > view.bottom() {
+                    continue;
+                }
+                if display_row == 0 {
+                    // Header row: click to sort, drag right edge to resize.
+                    let header_clip = view;
+                    for (pos, (col, width)) in widths.iter().enumerate() {
+                        let frozen = pos < frozen_count;
+                        let x = if frozen {
+                            origin.x + row_gutter + col_offsets[pos]
+                        } else {
+                            origin.x + row_gutter + col_offsets[pos] - scroll.x
+                        };
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(x, row_y),
+                            egui::vec2(*width, ROW_HEIGHT),
+                        );
+                        let clip = if frozen { frozen_clip } else { scroll_clip };
+                        if !rect.intersects(clip) {
+                            continue;
+                        }
+                        let response = ui.interact(
+                            rect,
+                            ui.make_persistent_id(("hdr", *col)),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if response.dragged() {
+                            let delta = response.drag_delta().x;
+                            if delta.abs() > 0.0 {
+                                if state.explicit_widths.len() <= *col {
+                                    state.explicit_widths.resize(*col + 1, None);
                                 }
-                                _ => "",
-                            };
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(*width, ROW_HEIGHT),
-                                egui::Sense::click(),
-                            );
-                            let hovered = response.hovered();
-                            let painter = ui.painter();
-                            painter.rect_filled(
-                                rect,
-                                CornerRadius::ZERO,
-                                if hovered {
-                                    theme::blue_soft()
-                                } else {
-                                    theme::panel_hi()
-                                },
-                            );
-                            painter.line_segment(
-                                [
-                                    egui::pos2(rect.left(), rect.bottom() - 0.5),
-                                    egui::pos2(rect.right(), rect.bottom() - 0.5),
-                                ],
-                                Stroke::new(1.0, theme::line_strong()),
-                            );
-                            let color = if state.sort.is_some_and(|(c, _)| c == *col) {
-                                theme::blue()
-                            } else {
-                                theme::muted()
-                            };
-                            painter
-                                .with_clip_rect(rect.shrink2(egui::vec2(6.0, 0.0)))
-                                .text(
-                                    egui::pos2(rect.left() + 10.0, rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    format!("{name}{arrow}"),
-                                    FontId::new(11.5, egui::FontFamily::Monospace),
-                                    color,
-                                );
-                            if hovered {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            let _ = index;
-                            if response.clicked() {
-                                let descending =
-                                    state.sort.is_some_and(|(c, desc)| c == *col && desc);
-                                state.sort = Some((*col, !descending));
+                                let base = state
+                                    .explicit_widths
+                                    .get(*col)
+                                    .and_then(|value| *value)
+                                    .unwrap_or(*width);
+                                state.explicit_widths[*col] =
+                                    Some((base + delta).clamp(64.0, 420.0));
+                                state.widths_cache = None;
+                                settings_changed = true;
                             }
                         }
-                        return;
-                    }
-                    let Some(&row_index) = order.get(display_row - 1) else {
-                        return;
-                    };
-                    let row = &set.rows[row_index];
-                    let row_fill = if state.zebra && display_row % 2 == 1 {
-                        theme::row_alt()
-                    } else {
-                        theme::surface()
-                    };
-                    let gutter = if state.row_numbers {
-                        set.rows.len().to_string().len() as f32 * 7.4 + 18.0
-                    } else {
-                        0.0
-                    };
-                    if state.row_numbers {
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(gutter, ROW_HEIGHT),
-                            egui::Sense::hover(),
+                        let hovered = response.hovered();
+                        let painter = ui.painter().with_clip_rect(rect.intersect(clip));
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::ZERO,
+                            if hovered {
+                                theme::blue_soft()
+                            } else {
+                                theme::panel_hi()
+                            },
                         );
-                        let painter = ui.painter();
+                        painter.line_segment(
+                            [
+                                egui::pos2(rect.left(), rect.bottom() - 0.5),
+                                egui::pos2(rect.right(), rect.bottom() - 0.5),
+                            ],
+                            Stroke::new(1.0, theme::line_strong()),
+                        );
+                        let color = if state.sort.is_some_and(|(c, _)| c == *col) {
+                            theme::blue()
+                        } else {
+                            theme::muted()
+                        };
+                        let name = set.columns.get(*col).map(String::as_str).unwrap_or("");
+                        let arrow = match state.sort {
+                            Some((sorted, desc)) if sorted == *col => {
+                                if desc {
+                                    " ▼"
+                                } else {
+                                    " ▲"
+                                }
+                            }
+                            _ => "",
+                        };
+                        painter.text(
+                            egui::pos2(rect.left() + 10.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("{name}{arrow}"),
+                            FontId::new(11.5, egui::FontFamily::Monospace),
+                            color,
+                        );
+                        if hovered || response.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        if response.clicked() && !response.dragged() {
+                            let descending = state.sort.is_some_and(|(c, desc)| c == *col && desc);
+                            state.sort = Some((*col, !descending));
+                        }
+                    }
+                    let _ = header_clip;
+                    continue;
+                }
+                let Some(&row_index) = order.get(display_row - 1) else {
+                    continue;
+                };
+                let row = &set.rows[row_index];
+                let row_fill = if state.zebra && display_row % 2 == 1 {
+                    theme::row_alt()
+                } else {
+                    theme::surface()
+                };
+                if state.row_numbers && row_gutter > 0.0 {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(origin.x, row_y),
+                        egui::vec2(row_gutter, ROW_HEIGHT),
+                    );
+                    if rect.intersects(view) {
+                        let painter = ui.painter().with_clip_rect(rect.intersect(view));
                         painter.rect_filled(rect, CornerRadius::ZERO, row_fill);
                         painter.line_segment(
                             [
@@ -640,19 +851,44 @@ pub fn render(
                             theme::faint(),
                         );
                     }
-                    for (index, (col, width)) in widths.iter().enumerate() {
+                }
+                // Non-frozen columns first, then frozen columns so they sit on top.
+                for pass in 0..2 {
+                    for (pos, (col, width)) in widths.iter().enumerate() {
+                        let frozen = pos < frozen_count;
+                        if (pass == 0) == frozen {
+                            continue;
+                        }
+                        let x = if frozen {
+                            origin.x + row_gutter + col_offsets[pos]
+                        } else {
+                            origin.x + row_gutter + col_offsets[pos] - scroll.x
+                        };
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(x, row_y),
+                            egui::vec2(*width, ROW_HEIGHT),
+                        );
+                        let clip = if frozen { frozen_clip } else { scroll_clip };
+                        if !rect.intersects(clip) {
+                            continue;
+                        }
+                        let cell_clip = rect.intersect(clip);
                         let value = row.get(*col).and_then(|cell| cell.as_deref());
                         let is_selected = current_selection == Some((row_index, *col));
+                        let in_range = state.selection_contains(row_index, *col);
                         let is_match = !query_needle.is_empty()
                             && value
                                 .is_some_and(|v| v.to_ascii_lowercase().contains(&query_needle));
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(*width, ROW_HEIGHT),
-                            egui::Sense::click(),
+                        let response = ui.interact(
+                            rect,
+                            ui.make_persistent_id(("cell", row_index, *col)),
+                            egui::Sense::click_and_drag(),
                         );
                         let hovered = response.hovered();
                         let fill = if is_selected {
                             theme::blue_cell()
+                        } else if in_range {
+                            theme::blue_soft()
                         } else if hovered {
                             theme::panel_hi()
                         } else {
@@ -661,7 +897,7 @@ pub fn render(
                         if hovered {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        let painter = ui.painter();
+                        let painter = ui.painter().with_clip_rect(cell_clip);
                         painter.rect_filled(rect, CornerRadius::ZERO, fill);
                         painter.line_segment(
                             [
@@ -670,14 +906,23 @@ pub fn render(
                             ],
                             Stroke::new(0.5, theme::line_soft()),
                         );
+                        if frozen && pos + 1 == frozen_count {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.right() - 0.5, rect.top()),
+                                    egui::pos2(rect.right() - 0.5, rect.bottom()),
+                                ],
+                                Stroke::new(1.2, theme::blue()),
+                            );
+                        }
                         let (text, color) = match value {
                             Some(value) if is_match => (value.to_owned(), theme::blue()),
                             Some(value) => (value.to_owned(), theme::ink()),
                             None => ("null".to_owned(), theme::faint()),
                         };
                         let is_numeric =
-                            value.is_some() && numeric.get(index).copied().unwrap_or(false);
-                        let (align, pos) = if is_numeric {
+                            value.is_some() && numeric.get(pos).copied().unwrap_or(false);
+                        let (align, text_pos) = if is_numeric {
                             (
                                 Align2::RIGHT_CENTER,
                                 egui::pos2(rect.right() - 10.0, rect.center().y),
@@ -688,15 +933,13 @@ pub fn render(
                                 egui::pos2(rect.left() + 10.0, rect.center().y),
                             )
                         };
-                        painter
-                            .with_clip_rect(rect.shrink2(egui::vec2(5.0, 0.0)))
-                            .text(
-                                pos,
-                                align,
-                                text,
-                                FontId::new(12.0, egui::FontFamily::Monospace),
-                                color,
-                            );
+                        painter.text(
+                            text_pos,
+                            align,
+                            text,
+                            FontId::new(12.0, egui::FontFamily::Monospace),
+                            color,
+                        );
                         if is_selected {
                             painter.rect_stroke(
                                 rect,
@@ -705,7 +948,7 @@ pub fn render(
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        if response.clicked() {
+                        if response.clicked() || response.dragged() {
                             clicked_cell = Some((row_index, *col));
                         }
                         if response.double_clicked() {
@@ -729,6 +972,18 @@ pub fn render(
                                 context_copy_row = Some(row_index);
                                 ui.close();
                             }
+                            if ui.button("Copy selection (TSV)").clicked() {
+                                context_copy_selection = true;
+                                ui.close();
+                            }
+                            if ui.button("Duplicate row...").clicked() {
+                                context_duplicate = Some(row_index);
+                                ui.close();
+                            }
+                            if ui.button("Insert row...").clicked() {
+                                context_insert = true;
+                                ui.close();
+                            }
                             if ui.button("Edit cell...").clicked() {
                                 context_edit = Some((row_index, *col));
                                 ui.close();
@@ -739,11 +994,54 @@ pub fn render(
                             }
                         });
                     }
-                });
+                }
             }
         });
     if let Some(cell) = clicked_cell {
+        if shift {
+            if state.selection_anchor.is_none() {
+                state.selection_anchor = state.selected_cell.or(Some(cell));
+            }
+        } else {
+            state.selection_anchor = None;
+        }
         state.selected_cell = Some(cell);
+    }
+    if settings_changed {
+        action = Some(GridAction::SettingsChanged);
+    }
+    if context_copy_selection && let Some(set) = results.get(*active_result) {
+        let range = state
+            .selection_range()
+            .or_else(|| state.selected_cell.map(|(r, c)| (r, r, c, c)));
+        if let Some((r0, r1, c0, c1)) = range {
+            let mut lines = Vec::new();
+            for row in r0..=r1.min(set.rows.len().saturating_sub(1)) {
+                let Some(row_data) = set.rows.get(row) else {
+                    continue;
+                };
+                let cells: Vec<String> = (c0..=c1.min(set.columns.len().saturating_sub(1)))
+                    .map(|col| {
+                        row_data
+                            .get(col)
+                            .cloned()
+                            .flatten()
+                            .unwrap_or_else(|| "null".into())
+                    })
+                    .collect();
+                lines.push(cells.join("\t"));
+            }
+            ctx.copy_text(lines.join("\n"));
+            action = Some(GridAction::Copied {
+                message: "selection copied".into(),
+            });
+        }
+    }
+    if let Some(row) = context_duplicate {
+        action = Some(GridAction::DuplicateRow { row });
+    }
+    if context_insert {
+        action = Some(GridAction::InsertRow);
     }
     if let Some((row, col)) = context_edit {
         state.selected_cell = Some((row, col));
@@ -938,7 +1236,19 @@ fn visible_widths(set: &ResultSet, state: &mut GridUiState) -> Vec<(usize, f32)>
             widths
         }
     };
-    widths.into_iter().enumerate().collect()
+    widths
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !state.hidden_columns.contains(index))
+        .map(|(index, width)| {
+            let width = state
+                .explicit_widths
+                .get(index)
+                .and_then(|value| *value)
+                .unwrap_or(width);
+            (index, width.clamp(64.0, 420.0))
+        })
+        .collect()
 }
 
 fn copy_selected(ctx: &egui::Context, set: &ResultSet, selected: Option<(usize, usize)>) {
@@ -994,6 +1304,21 @@ mod tests {
     use super::column_widths;
     use pgx_db::result::ResultSet;
     use std::time::Duration;
+
+    #[test]
+    fn range_and_hidden_column_helpers_work() {
+        let mut state = super::GridUiState {
+            selected_cell: Some((1, 2)),
+            selection_anchor: Some((0, 1)),
+            ..Default::default()
+        };
+        assert_eq!(state.selection_range(), Some((0, 1, 1, 2)));
+        assert!(state.selection_contains(1, 2));
+        assert!(!state.selection_contains(2, 2));
+        state.hidden_columns.insert(1);
+        state.explicit_widths = vec![Some(120.0), None, Some(90.0)];
+        assert_eq!(state.explicit_width_values(), vec![120.0, 0.0, 90.0]);
+    }
 
     #[test]
     fn widths_are_clamped_and_nonzero() {

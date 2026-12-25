@@ -206,6 +206,14 @@ impl AppState {
                 }
                 None
             }
+            Action::GridSortColumn(col) => {
+                let columns = self.first_set().map_or(0, |set| set.columns.len());
+                if col < columns {
+                    self.grid.col = col;
+                    self.reduce(Action::GridSort);
+                }
+                None
+            }
             Action::GridSortReset => {
                 if let Some(rows) = self.grid.original_rows.take() {
                     if let Some(set) = self.results.get_mut(self.result_index) {
@@ -294,7 +302,65 @@ impl AppState {
                 self.dirty = true;
                 None
             }
+            Action::GridRangeToggle => {
+                if self.grid.selection_anchor.is_some() {
+                    self.grid.selection_anchor = None;
+                    self.status_message = "range cleared".into();
+                } else {
+                    self.grid.selection_anchor = Some((self.grid.row, self.grid.col));
+                    self.status_message =
+                        "range started — move cursor, y copies TSV, v/Esc clears".into();
+                }
+                self.dirty = true;
+                None
+            }
+            Action::DataInsertRow => {
+                if self.read_only {
+                    self.status_message = "read-only: inline editing disabled".into();
+                } else {
+                    self.mode = Mode::Command;
+                    self.command = "insert-row ".into();
+                    self.status_message =
+                        "insert row: column=value pairs · Enter stage · Esc cancel".into();
+                }
+                self.dirty = true;
+                None
+            }
+            Action::DataDuplicateRow => {
+                if self.read_only {
+                    self.status_message = "read-only: inline editing disabled".into();
+                } else if let Some(set) = self.first_set()
+                    && let Some(row) = set.rows.get(self.grid.row)
+                {
+                    let pairs: Vec<String> = set
+                        .columns
+                        .iter()
+                        .zip(row.iter())
+                        .map(|(column, value)| match value {
+                            Some(value) => format!(
+                                "{column}=\"{}\"",
+                                value
+                                    .replace('\\', "\\\\")
+                                    .replace('"', "\\\"")
+                                    .replace('\n', "\\n")
+                            ),
+                            None => format!("{column}=NULL"),
+                        })
+                        .collect();
+                    self.mode = Mode::Command;
+                    self.command = format!("insert-row {}", pairs.join(" "));
+                    self.status_message =
+                        "duplicate row staged in command line · edit values · Enter".into();
+                }
+                self.dirty = true;
+                None
+            }
             Action::GridCancel => {
+                if self.grid.selection_anchor.take().is_some() {
+                    self.status_message = "range cleared".into();
+                    self.dirty = true;
+                    return None;
+                }
                 self.grid_searching = false;
                 self.grid_prefix = false;
                 self.grid.inspecting = false;
@@ -473,6 +539,40 @@ impl AppState {
                 None
             }
             Action::GridCopyCell => {
+                if let Some((r0, r1, c0, c1)) = self.grid.selection_range() {
+                    let copied = self.first_set().map(|set| {
+                        let last_row = r1.min(set.rows.len().saturating_sub(1));
+                        let last_col = c1.min(set.columns.len().saturating_sub(1));
+                        let mut lines = Vec::new();
+                        for row in r0..=last_row {
+                            let Some(values) = set.rows.get(row) else {
+                                continue;
+                            };
+                            let cells: Vec<String> = (c0..=last_col)
+                                .map(|col| {
+                                    values
+                                        .get(col)
+                                        .cloned()
+                                        .flatten()
+                                        .unwrap_or_else(|| self.grid.null_text.clone())
+                                })
+                                .collect();
+                            lines.push(cells.join("\t"));
+                        }
+                        let rows = lines.len();
+                        let cols = if rows == 0 {
+                            0
+                        } else {
+                            last_col.saturating_sub(c0) + 1
+                        };
+                        (lines.join("\n"), rows, cols)
+                    });
+                    if let Some((text, rows, cols)) = copied {
+                        self.copy_out(text, &format!("{rows}×{cols} selection copied"));
+                    }
+                    self.dirty = true;
+                    return None;
+                }
                 let copied = self.first_set().and_then(|set| {
                     let row = set.rows.get(self.grid.row)?;
                     let cell = row.get(self.grid.col)?;

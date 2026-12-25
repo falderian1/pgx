@@ -727,6 +727,31 @@ impl AppState {
                 }
                 None
             }
+            Action::PickerClick { index, accept } => {
+                if self.picker.open && index < self.picker.matches.len() {
+                    self.picker.selected = index;
+                    if self.picker_mode == PickerMode::Themes
+                        && let Some(name) =
+                            self.picker.selected_item().map(|item| item.value.clone())
+                    {
+                        self.theme = self.theme_by_name(&name);
+                        self.theme_name = name;
+                    }
+                    if self.picker_mode == PickerMode::Designs
+                        && let Some(name) =
+                            self.picker.selected_item().map(|item| item.value.clone())
+                        && let Some(design) = pgx_ui::design::get(&name)
+                    {
+                        self.preview_design(design);
+                    }
+                    if accept {
+                        self.reduce(Action::PickerAccept);
+                        return None;
+                    }
+                    self.dirty = true;
+                }
+                None
+            }
             Action::PickerAccept => {
                 let mode = self.picker_mode;
                 let picked = self.picker.selected_item().cloned();

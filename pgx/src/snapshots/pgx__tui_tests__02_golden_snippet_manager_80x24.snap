@@ -16,9 +16,9 @@ expression: self.screen()
 │  │                                                                        │──┘
 │  │                                                                        │ ms
 │  │                                                                        │──┐
-│  └ j/k select · Enter/e edit · n new · d delete · Esc close ──────────────┘  │
-│              ││  id name   note                                              │
-│              ││   1 Ada    {"role":"admin","active":true}                    │
+│  └ j/k select · Enter/e edit · n new · d delete · Esc close ──────────────┘  ┃
+│              ││  id name   note                                              ┃
+│              ││   1 Ada    {"role":"admin","active":true}                    ┃
 │              ││   2 Grace  null                                              │
 │              ││   3 Linus  日本語                                            │
 │              ││                                                              │

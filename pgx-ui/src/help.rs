@@ -758,10 +758,26 @@ pub fn render_tab(
     searching: bool,
     theme: &Theme,
 ) {
+    render_tab_scrolled(frame, area, rows, tab, filter, searching, 0, theme);
+}
+
+/// Render help with an explicit total-scroll offset for the scrollbar.
+#[allow(clippy::too_many_arguments)]
+pub fn render_tab_scrolled(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    rows: &[HelpRow],
+    tab: HelpTab,
+    filter: &str,
+    searching: bool,
+    offset: usize,
+    theme: &Theme,
+) {
     let visible = area.height.saturating_sub(2) as usize;
     let key_width = key_column_width(rows, area);
     let lines: Vec<Line> = rows
         .iter()
+        .skip(offset)
         .take(visible)
         .map(|row| {
             Line::from(vec![
@@ -801,6 +817,7 @@ pub fn render_tab(
             .border_style(Style::new().fg(theme.accent())),
     );
     frame.render_widget(widget, area);
+    crate::scroll::render_vertical(frame, area, offset, visible, rows.len(), theme);
 }
 
 #[cfg(test)]

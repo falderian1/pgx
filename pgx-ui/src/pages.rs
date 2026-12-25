@@ -1017,6 +1017,7 @@ pub fn render_history_sidebar(
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
+    crate::scroll::render_vertical(frame, area, start, visible, entries.len(), theme);
 }
 
 /// History main: detail view for the selected sidebar entry, not a second list.
@@ -1094,10 +1095,12 @@ pub fn render_history_page(
             Style::new().fg(theme.foreground()),
         ),
     ]));
+    let total = lines.len();
     frame.render_widget(
         Paragraph::new(lines).scroll((top.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
+    crate::scroll::render_vertical(frame, area, top, usize::from(inner.height), total, theme);
 }
 
 fn highlight_sql_spans(line: &str, theme: &Theme) -> Vec<Span<'static>> {

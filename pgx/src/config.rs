@@ -49,6 +49,9 @@ pub struct Config {
     /// Hide the contextual hint bar for dense layouts.
     #[serde(default)]
     pub compact: bool,
+    /// Hide the schema sidebar.
+    #[serde(default)]
+    pub tree_hidden: bool,
     /// Name of the last successfully used saved connection.
     pub last_connection: Option<String>,
     /// Persisted result-grid column widths keyed by normalized query hash.
@@ -80,6 +83,7 @@ impl Default for Config {
             row_numbers: false,
             casual: true,
             compact: false,
+            tree_hidden: false,
             last_connection: None,
             column_widths: BTreeMap::new(),
             custom_theme: None,
@@ -182,6 +186,7 @@ mod tests {
             row_numbers: true,
             casual: true,
             compact: true,
+            tree_hidden: false,
             last_connection: Some("dev".into()),
             column_widths: std::collections::BTreeMap::from([("abc".into(), vec![12, 20])]),
             custom_theme: Some(pgx_ui::theme::Theme::builtin("nord")),

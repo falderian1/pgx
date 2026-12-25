@@ -3,11 +3,11 @@ source: pgx/src/tui_tests.rs
 expression: self.screen()
 ---
 ┌ pgx help [Keys] Commands Schema Cheat · Tab switch · / search ───────────────┐
-│ Space r                             run selection                            │
-│ Space R                             run buffer                               │
-│ Space / Ctrl-Space                  which-key menu (Ctrl-Space while typing) │
-│ Alt-Enter                           run selection                            │
-│ Enter / i (casual)                  start editing; Esc returns to idle       │
+│ Space r                             run selection                            ┃
+│ Space R                             run buffer                               ┃
+│ Space / Ctrl-Space                  which-key menu (Ctrl-Space while typing) ┃
+│ Alt-Enter                           run selection                            ┃
+│ Enter / i (casual)                  start editing; Esc returns to idle       ┃
 │ Ctrl-w h/j/k/l                      focus pane                               │
 │ Shift ←/→ (editor)                  scroll wide lines horizontally; tree ←/→,│
 │ Ctrl-w z / Space z                  maximize / restore pane                  │

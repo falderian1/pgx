@@ -19,14 +19,14 @@ expression: self.screen()
 │                  │└──────────────────────────────────────────────────────────────────────────────┘
 │                  │▌DATA  MESSAGES                                                    3 rows · 7 ms
 │                  │┌results───────────────────────────────────────────────────────────────────────┐
-│                  ││── result 1 · 3 rows ──                                                       │
-│                  ││  id name   note                                                              │
-│                  ││   1 Ada    {"role":"admin","active":true}                                    │
-│                  ││   2 Grace  null                                                              │
-│                  ││   3 Linus  日本語                                                            │
-│                  ││                                                                              │
-│                  ││── result 2 · 2 rows ──                                                       │
-│                  ││   x y                                                                        │
+│                  ││── result 1 · 3 rows ──                                                       ┃
+│                  ││  id name   note                                                              ┃
+│                  ││   1 Ada    {"role":"admin","active":true}                                    ┃
+│                  ││   2 Grace  null                                                              ┃
+│                  ││   3 Linus  日本語                                                            ┃
+│                  ││                                                                              ┃
+│                  ││── result 2 · 2 rows ──                                                       ┃
+│                  ││   x y                                                                        ┃
 │                  ││  10 ten                                                                      │
 └──────────────────┘└──────────────────────────────────────────────────────────────────────────────┘
  j/k move · l/h expand · ←/→ scroll · Enter detail · / filter · s select · r refresh                

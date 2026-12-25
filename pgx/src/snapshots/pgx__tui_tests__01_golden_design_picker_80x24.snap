@@ -16,9 +16,9 @@ expression: self.screen()
 │                 │╰─╰─────────────────────────────────────────────────────────╯
 │                 │▌DATA  MESSAGES                                 3 rows · 7 ms
 │                 │╭results────────────────────────────────────────────────────╮
-│                 ││── result 1 · 3 rows ──                                    │
-│                 ││ # │  id name   note                                       │
-│                 ││ 1 │   1 Ada    {"role":"admin","active":true}             │
+│                 ││── result 1 · 3 rows ──                                    ┃
+│                 ││ # │  id name   note                                       ┃
+│                 ││ 1 │   1 Ada    {"role":"admin","active":true}             ┃
 │                 ││ 2 │   2 Grace  null                                       │
 │                 ││ 3 │   3 Linus  日本語                                     │
 │                 ││                                                           │

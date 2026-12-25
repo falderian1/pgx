@@ -10,6 +10,32 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+/// Compute the centered modal rect without rendering it.
+pub fn rect_for(
+    area: Rect,
+    line_count: usize,
+    preferred_width: u16,
+    preferred_height: u16,
+    has_hint: bool,
+) -> Rect {
+    let width = preferred_width
+        .min(area.width.saturating_sub(2))
+        .max(20.min(area.width));
+    let inner_height = line_count.min(usize::from(area.height.saturating_sub(6))) as u16;
+    let height = (inner_height + 4 + u16::from(has_hint))
+        .min(preferred_height.max(3))
+        .min(area.height)
+        .max(3.min(area.height));
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
 /// Render a centered modal and return the inner content area.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -22,22 +48,13 @@ pub fn render(
     preferred_height: u16,
     theme: &Theme,
 ) -> Rect {
-    let width = preferred_width
-        .min(area.width.saturating_sub(2))
-        .max(20.min(area.width));
-    let inner_height = lines.len().min(usize::from(area.height.saturating_sub(6))) as u16;
-    let height = (inner_height + 4 + u16::from(!hint.is_empty()))
-        .min(preferred_height.max(3))
-        .min(area.height)
-        .max(3.min(area.height));
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let rect = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
+    let rect = rect_for(
+        area,
+        lines.len(),
+        preferred_width,
+        preferred_height,
+        !hint.is_empty(),
+    );
     frame.render_widget(Clear, rect);
     let mut block = Block::default()
         .borders(Borders::ALL)

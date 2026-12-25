@@ -1,4 +1,4 @@
-use super::{Action, AppState, Mode, PickerMode};
+use super::{Action, AppState, Mode, PickerMode, parse_row_assignments};
 use pgx_db::config::SslMode;
 use pgx_db::connections::SavedConnection;
 use pgx_db::exec::DbEvent;
@@ -3061,4 +3061,71 @@ fn server_notice_surfaces_in_notifications_and_toast() {
     assert_eq!(state.notifications_unseen, 1);
     assert!(state.status_message.contains("relation"));
     assert!(!state.toasts.history().is_empty());
+}
+
+#[test]
+fn toggle_sidebar_and_keyboard_resize_steps() {
+    let mut state = AppState::default();
+    let before = state.layout.tree_width;
+    state.reduce(Action::ResizeTreeStep(1));
+    assert!(state.layout.tree_width > before);
+    state.reduce(Action::ToggleTree);
+    assert!(state.layout.tree_hidden);
+    let rects = pgx_ui::layout::compute(ratatui::layout::Rect::new(0, 0, 100, 40), &state.layout);
+    assert_eq!(rects.tree.width, 0);
+    assert_eq!(rects.main.width, 100);
+    state.reduce(Action::ToggleTree);
+    assert!(!state.layout.tree_hidden);
+}
+
+#[test]
+fn range_selection_copies_tsv_block_and_escape_clears() {
+    let mut state = AppState::default();
+    let mut set = pgx_db::result::ResultSet::new("select".into(), std::time::Duration::ZERO);
+    set.columns = vec!["a".into(), "b".into()];
+    set.rows = vec![
+        vec![Some("1".into()), Some("x".into())],
+        vec![Some("2".into()), Some("y".into())],
+    ];
+    state.results = vec![set];
+    state.grid.selection_anchor = Some((0, 0));
+    state.grid.row = 1;
+    state.grid.col = 1;
+    state.reduce(Action::GridCopyCell);
+    assert_eq!(state.pending_clipboard.as_deref(), Some("1\tx\n2\ty"));
+    assert_eq!(state.status_message, "2×2 selection copied");
+    state.reduce(Action::GridCancel);
+    assert_eq!(state.grid.selection_anchor, None);
+}
+
+#[test]
+fn header_sort_column_sets_cursor_and_toggles_direction() {
+    let mut state = AppState::default();
+    let mut set = pgx_db::result::ResultSet::new("select".into(), std::time::Duration::ZERO);
+    set.columns = vec!["a".into(), "b".into()];
+    set.rows = vec![
+        vec![Some("2".into()), Some("b".into())],
+        vec![Some("1".into()), Some("a".into())],
+    ];
+    state.results = vec![set];
+    state.reduce(Action::GridSortColumn(0));
+    assert_eq!(state.grid.col, 0);
+    assert_eq!(state.grid.sort, Some((0, true)));
+    assert_eq!(state.results[0].rows[0][0].as_deref(), Some("2"));
+    state.reduce(Action::GridSortColumn(0));
+    assert_eq!(state.grid.sort, Some((0, false)));
+    assert_eq!(state.results[0].rows[0][0].as_deref(), Some("1"));
+}
+
+#[test]
+fn duplicate_row_parses_quoted_values_and_nulls() {
+    let parsed = parse_row_assignments(r#"id=3 name="Ada Lovelace" note=NULL"#);
+    assert_eq!(
+        parsed,
+        vec![
+            ("id".to_owned(), "3".to_owned()),
+            ("name".to_owned(), "\"Ada Lovelace\"".to_owned()),
+            ("note".to_owned(), "NULL".to_owned()),
+        ]
+    );
 }
