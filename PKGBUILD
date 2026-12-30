@@ -1,30 +1,29 @@
-# Maintainer: your name <you@example.com>
+# Maintainer: local build
+# Prebuilt package: installs the Codeberg release archive built by Woodpecker.
+# Source build recipe lives in PKGBUILD.source:
+#
+#   makepkg -si -p PKGBUILD.source
+
 pkgname=pgx
 pkgver=0.1.0
-pkgrel=20
-pkgdesc="Fast keyboard-first PostgreSQL TUI and GUI: Helix-style editing, results grid, schema browser, native psql commands"
-arch=('x86_64' 'aarch64')
-url="https://example.invalid/pgx"
+pkgrel=21
+pkgdesc="Fast keyboard-first PostgreSQL TUI and GUI: Helix-style editing, results grid, schema browser, native psql commands (prebuilt)"
+arch=('x86_64')
+url='https://codeberg.org/falderian/pgx'
 license=('custom')
 depends=('glibc')
-makedepends=('cargo')
-options=('!lto' '!debug')
-source=()
-sha256sums=()
+options=('!strip' '!debug')
 
-build() {
-  cd "$startdir"
-  cargo build --release --locked --bin pgx --bin pgx-gui
+_asset="pgx-$pkgver-x86_64.tar.gz"
+_url="https://codeberg.org/falderian/pgx/releases/download/v$pkgver"
+source=("$_url/$_asset" "$_url/$_asset.sha256")
+sha256sums=('SKIP' 'SKIP')
+
+prepare() {
+  cd "$srcdir"
+  sha256sum -c "$_asset.sha256"
 }
 
 package() {
-  cd "$startdir"
-  install -Dm755 "target/release/pgx" "$pkgdir/usr/bin/pgx"
-  install -Dm755 "target/release/pgx-gui" "$pkgdir/usr/bin/pgx-gui"
-  install -Dm644 packaging/pgx.1 "$pkgdir/usr/share/man/man1/pgx.1"
-  install -Dm644 completions/pgx.bash "$pkgdir/usr/share/bash-completion/completions/pgx"
-  install -Dm644 completions/pgx.zsh "$pkgdir/usr/share/zsh/site-functions/_pgx"
-  install -Dm644 completions/pgx.fish "$pkgdir/usr/share/fish/vendor_completions.d/pgx.fish"
-  install -Dm644 packaging/pgx-gui.desktop \
-    "$pkgdir/usr/share/applications/pgx-gui.desktop"
+  cp -a "$srcdir/${_asset%.tar.gz}/." "$pkgdir/"
 }

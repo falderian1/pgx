@@ -1,0 +1,80 @@
+stages:
+  - build
+  - publish
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+
+build:
+  stage: build
+  image: archlinux:base-devel
+  script:
+    - |
+      set -eu
+      pacman -Syu --noconfirm --needed git sudo
+      useradd -m builder
+      printf '%s\n' 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+      chmod 440 /etc/sudoers.d/builder
+      chown -R builder:builder "$CI_PROJECT_DIR"
+      runuser -u builder -- env HOME=/home/builder WORKSPACE="$CI_PROJECT_DIR" TAG="$CI_COMMIT_TAG" REPO="pgx" SUFFIX="x86_64" bash -eu <<'BUILD'
+      cd "$WORKSPACE"
+      version=$(printf '%s' "$TAG" | sed 's/^v//')
+      for f in PKGBUILD PKGBUILD.source; do
+        pkgver=$(sed -n 's/^pkgver=//p' "$f")
+        if [ "$pkgver" != "$version" ]; then
+          echo "$f pkgver=$pkgver does not match tag $TAG" >&2
+          exit 1
+        fi
+      done
+      makepkg -p PKGBUILD.source -s --noconfirm --cleanbuild --nocheck
+      pkg=$(ls "$PWD"/*.pkg.tar.zst | head -n 1)
+      asset="$REPO-$version-$SUFFIX"
+      mkdir -p "$PWD/dist"
+      stage_root=$(mktemp -d)
+      stage="$stage_root/$asset"
+      mkdir -p "$stage"
+      bsdtar -xf "$pkg" -C "$stage"
+      rm -f "$stage/.BUILDINFO" "$stage/.MTREE" "$stage/.PKGINFO" "$stage/.INSTALL"
+      tar -C "$stage_root" -czf "$PWD/dist/$asset.tar.gz" "$asset"
+      (cd "$PWD/dist" && sha256sum "$asset.tar.gz" > "$asset.tar.gz.sha256")
+      BUILD
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 week
+
+publish:
+  stage: publish
+  image: alpine:3.22
+  needs:
+    - build
+  script:
+    - |
+      set -eu
+      apk add --no-cache curl jq
+      tag="$CI_COMMIT_TAG"
+      version=$(printf '%s' "$tag" | sed 's/^v//')
+      asset="pgx-$version-x86_64"
+      base="https://codeberg.org/api/v1/repos/falderian/pgx"
+      auth="Authorization: token $CODEBERG_TOKEN"
+      release_id=$(curl -fsS -H "$auth" "$base/releases/tags/$tag" 2>/dev/null | jq -r '.id // empty' || true)
+      if [ -z "$release_id" ]; then
+        release_id=$(curl -fsS -X POST -H "$auth" -H "Content-Type: application/json" \
+          -d "{\"tag_name\":\"$tag\",\"name\":\"$tag\"}" "$base/releases" | jq -r '.id')
+      fi
+      if [ -z "$release_id" ] || [ "$release_id" = "null" ]; then
+        echo "failed to find or create release $tag" >&2
+        exit 1
+      fi
+      upload() {
+        ids=$(curl -fsS -H "$auth" "$base/releases/$release_id/assets" | \
+          jq -r --arg n "$1" '.[] | select(.name == $n) | .id')
+        for id in $ids; do
+          curl -fsS -X DELETE -H "$auth" "$base/releases/$release_id/assets/$id" >/dev/null
+        done
+        curl -fsS -X POST -H "$auth" -F "attachment=@$2" \
+          "$base/releases/$release_id/assets?name=$1" >/dev/null
+      }
+      upload "$asset.tar.gz" "dist/$asset.tar.gz"
+      upload "$asset.tar.gz.sha256" "dist/$asset.tar.gz.sha256"
