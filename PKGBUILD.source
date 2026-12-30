@@ -12,8 +12,13 @@ options=('!lto' '!debug')
 source=()
 sha256sums=()
 
+if [[ -z ${BUILDDIR:-} || $BUILDDIR == "$startdir" ]]; then
+  BUILDDIR="$startdir/target/makepkg"
+fi
+
 build() {
   cd "$startdir"
+  export CARGO_TARGET_DIR="$startdir/target"
   cargo build --release --locked --bin pgx --bin pgx-gui
 }
 
