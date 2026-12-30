@@ -1,29 +1,35 @@
-# Maintainer: local build
-# Prebuilt package: installs the GitHub release archive built by GitHub Actions.
-# Source build recipe lives in PKGBUILD.source:
-#
-#   makepkg -si -p PKGBUILD.source
-
+# Maintainer: your name <you@example.com>
 pkgname=pgx
 pkgver=0.1.0
 pkgrel=21
-pkgdesc="Fast keyboard-first PostgreSQL TUI and GUI: Helix-style editing, results grid, schema browser, native psql commands (prebuilt)"
-arch=('x86_64')
-url='https://github.com/falderian1/pgx'
+pkgdesc="Fast keyboard-first PostgreSQL TUI and GUI: Helix-style editing, results grid, schema browser, native psql commands"
+arch=('x86_64' 'aarch64')
+url="https://example.invalid/pgx"
 license=('custom')
 depends=('glibc')
-options=('!strip' '!debug')
+makedepends=('cargo')
+options=('!lto' '!debug')
+source=()
+sha256sums=()
 
-_asset="pgx-$pkgver-x86_64.tar.gz"
-_url="https://github.com/falderian1/pgx/releases/download/v$pkgver"
-source=("$_url/$_asset" "$_url/$_asset.sha256")
-sha256sums=('SKIP' 'SKIP')
+if [[ -z ${BUILDDIR:-} || $BUILDDIR == "$startdir" ]]; then
+  BUILDDIR="$startdir/target/makepkg"
+fi
 
-prepare() {
-  cd "$srcdir"
-  sha256sum -c "$_asset.sha256"
+build() {
+  cd "$startdir"
+  export CARGO_TARGET_DIR="$startdir/target"
+  cargo build --release --locked --bin pgx --bin pgx-gui
 }
 
 package() {
-  cp -a "$srcdir/${_asset%.tar.gz}/." "$pkgdir/"
+  cd "$startdir"
+  install -Dm755 "target/release/pgx" "$pkgdir/usr/bin/pgx"
+  install -Dm755 "target/release/pgx-gui" "$pkgdir/usr/bin/pgx-gui"
+  install -Dm644 packaging/pgx.1 "$pkgdir/usr/share/man/man1/pgx.1"
+  install -Dm644 completions/pgx.bash "$pkgdir/usr/share/bash-completion/completions/pgx"
+  install -Dm644 completions/pgx.zsh "$pkgdir/usr/share/zsh/site-functions/_pgx"
+  install -Dm644 completions/pgx.fish "$pkgdir/usr/share/fish/vendor_completions.d/pgx.fish"
+  install -Dm644 packaging/pgx-gui.desktop \
+    "$pkgdir/usr/share/applications/pgx-gui.desktop"
 }
