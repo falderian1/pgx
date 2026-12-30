@@ -3461,7 +3461,18 @@ fn visual_golden_surfaces_at_standard_small_and_tiny_sizes() {
     h.tick();
     h.snap("golden_export_dialog_80x24");
 
+    let fixture_dir = std::path::Path::new("target/golden-copy-wizard");
+    std::fs::create_dir_all(fixture_dir).unwrap();
+    std::fs::write(
+        fixture_dir.join("export.csv"),
+        "id,name,note\n\
+         1,Ada,\"{\"\"role\":\"\"admin\",\"\"active\":true}\"\n\
+         2,Grace,\n\
+         3,Linus,日本語\n",
+    )
+    .unwrap();
     let mut h = Harness::new(database_app(), 80, 24);
+    h.app.recent_export_dirs = vec!["target/golden-copy-wizard".into()];
     h.app.reduce(Action::CopyWizardOpen);
     h.tick();
     h.snap("golden_copy_wizard_80x24");

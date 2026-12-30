@@ -10,12 +10,12 @@ expression: self.screen()
 ││> direction (i/e): import (file → table)                                    ││
 ││  format (f): CSV                                                           ││
 ││  table: ▌                                                                  ││
-││  path: export.csv▌                                                         ││
+││  path: target/golden-copy-wizard/export.csv▌                               ││
 ││  columns (optional mapping): ▌                                             ││
 ││preview:                                                                    ││
 ││mapping: id, name, note → table columns (auto)                              │┘
 ││file columns (3): id, name, note                                            │s
-││row: 1,Ada,"{""role"":""admin"",""active"":true}"                           │┐
+││row: 1,Ada,"{""role":""admin",""active":true}"                              │┐
 ││row: 2,Grace,                                                               │┃
 ││row: 3,Linus,日本語                                                         │┃
 ││                                                                            │┃
