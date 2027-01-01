@@ -71,3 +71,29 @@ connection or fixture failure fails the test loudly instead of skipping.
 - [`docs/BACKLOG.md`](docs/BACKLOG.md) — deferred work.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — prioritized roadmap.
 - [`docs/milestones/README.md`](docs/milestones/README.md) — milestone index.
+
+## Releasing
+
+Releases are tag-triggered by `.github/workflows/release.yml`:
+
+```sh
+scripts/release.sh          # bump patch, test, commit, tag vX.Y.Z, push
+scripts/release.sh minor
+scripts/release.sh 0.3.0
+scripts/release.sh --no-push
+```
+
+The script updates `PKGBUILD`, the workspace `Cargo.toml` version, and all
+workspace member entries in `Cargo.lock`, runs
+`cargo test --locked --workspace --all-targets`, creates a release commit,
+tags `vX.Y.Z`, and pushes the branch and tag atomically. The workflow then
+builds the package, `.sha256`, and `pakt.json`.
+
+Enable the local pre-push guard once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+It refuses `master` pushes unless the matching `v<pkgver>` tag is included,
+so forgotten version bumps cannot silently skip a release.
