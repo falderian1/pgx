@@ -1,7 +1,7 @@
 # Maintainer: your name <you@example.com>
 pkgname=pgx
-pkgver=0.1.0
-pkgrel=21
+pkgver=0.1.1
+pkgrel=1
 pkgdesc="Fast keyboard-first PostgreSQL TUI and GUI: Helix-style editing, results grid, schema browser, native psql commands"
 arch=('x86_64' 'aarch64')
 url="https://example.invalid/pgx"
